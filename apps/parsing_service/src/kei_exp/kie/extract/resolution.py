@@ -8,7 +8,10 @@ with the pages and source text it was read from, and asks which reading is the d
 NONE when none is, UNSURE when the source does not settle it) and, for every list item, first the work or entity its
 source gives it to, as printed (`of`), then whether it is the document's own, another work's or entity's (or a group's
 summary given to one item), a repeat, or UNSURE. A chosen or NONE place replaces assembly's null-on-conflict; UNSURE
-keeps the Value Disagreement. A list keeps every item not labelled another's or a repeat, in reading order. An item
+keeps the Value Disagreement. NONE empties a place only when the question showed the source of every reading and the
+readings are different texts. When it could not show one's source, NONE changes nothing, like UNSURE
+(`resolution_not_applied`). When the parts read one text, whole or in part, that text stays whole (`_one_text`), as it
+does when they read it alike. A list keeps every item not labelled another's or a repeat, in reading order. An item
 labelled another's leaves only when its `of` is printed in the part it was read from (one that reached its length
 limit: up to its last word, which may be cut): a bare label is a weak, order-dependent call that once emptied a
 paper's own list, so without that attribution the item stays and, like an UNSURE one, is named for review
@@ -49,6 +52,7 @@ LIST_CHUNK = 60
 SNIPPET = 160  # characters of source shown on each side of a reading: enough to show a citation beside a value
 OF_CHARS = 100  # an item's `of`: a citation, reference or name, copied as printed
 PRINTED = 3  # places shown of a value printed several times in its part
+UNSEEN = " (not printed verbatim)"  # ends a reading shown without its source
 VALUE_CHARS = 200
 OPENING_CHARS = 1500  # the document's opening, shown so the model knows which document is its own
 # Not inside a longer word or number: 10 is not printed in 210, 10.5 or 1,100.
@@ -183,10 +187,13 @@ class _Snippets:
         # Unlike semantic deduplication, the prompt and ties between equally rare leaves follow field order.
         kept, key = self.kept[unit], (json.dumps(value, ensure_ascii=False, separators=(",", ":")), whole)
         if key not in kept:
-            if unit not in self.sources:
-                self.sources[unit] = _source(self.groups[unit])
-            kept[key] = _shown(value, self.groups[unit], whole=whole, source=self.sources[unit])
+            kept[key] = _shown(value, self.groups[unit], whole=whole, source=self.source(unit))
         return kept[key]
+
+    def source(self, unit: int) -> tuple[str, str | None]:
+        if unit not in self.sources:
+            self.sources[unit] = _source(self.groups[unit])
+        return self.sources[unit]
 
 
 def _source(context: Context) -> tuple[str, str | None]:
@@ -211,7 +218,7 @@ def _shown(value: Any, context: Context, *, whole: bool = False, source: tuple[s
         if places and (not found or len(places) < len(found)):
             found = places
     shown = " | ".join(f"…{text[max(0, start - SNIPPET):end + SNIPPET]}…" for start, end in found[:PRINTED])
-    around = (" (not printed verbatim)" if not found else f": {shown}" if len(found) == 1
+    around = (UNSEEN if not found else f": {shown}" if len(found) == 1
               else f" (printed {len(found)} times; which one was read is not known): {shown}")
     printed = (json.dumps(_compact(value), ensure_ascii=False) if whole
                else json.dumps(value, ensure_ascii=False)[:VALUE_CHARS])
@@ -274,6 +281,22 @@ def _form_of(item: Any, earlier: Any) -> bool:
             if cut:
                 return True
     return False
+
+
+def _one_text(section: dict, shown: _Snippets) -> str | None:
+    """The text that every reading of a scalar place is, whole or in part: the longest one, when each other is printed
+    inside it and was read from a part that prints the longest too (a footnote read without its mark, a line without
+    its prefix). None for a lone reading, for different texts, and for an enum's labels: a label inside another is not
+    that label read in part."""
+    readings = [(value, section["units"][label]) for label, value in section["options"].items()]
+    if (section["enum"] or len(readings) < 2
+            or not all(isinstance(value, str) and value.strip() for value, _ in readings)):
+        return None
+    longest = max((value for value, _ in readings), key=len)
+    text = " ".join(longest.split())
+    same = all(value == longest or (_printed(" ".join(value.split()), text) and _found(text, *shown.source(unit)))
+               for value, unit in readings)
+    return longest if same else None
 
 
 def _list_part(key: str, name: str, path: tuple[str, ...], items: Sequence[tuple[int, Any]], start: int, size: int,
@@ -350,10 +373,13 @@ def _sections(readings: Sequence[dict], shown: _Snippets, nodes: Sequence[Node],
             continue
         labels = [f"C{number}" for number in range(1, len(found) + 1)]
         key = f"S{sum(section['kind'] == 'scalar' for section in sections) + 1}"
-        lines = [f"{key} · {name}"] + [f"  {label} = {shown(alternative['value'], alternative['readings'][0])}"
-                                       for label, alternative in zip(labels, found)]
+        texts = [shown(alternative["value"], alternative["readings"][0]) for alternative in found]
+        lines = [f"{key} · {name}"] + [f"  {label} = {text}" for label, text in zip(labels, texts)]
         sections.append({"key": key, "kind": "scalar", "path": path,
                          "options": {label: alternative["value"] for label, alternative in zip(labels, found)},
+                         "units": {label: alternative["readings"][0] for label, alternative in zip(labels, found)},
+                         "enum": node.allowed_values is not None,
+                         "unseen": any(text.endswith(UNSEEN) for text in texts),
                          "text": "\n".join(lines),
                          "schema": {"type": "string", "enum": [*labels, NONE, UNSURE]}})
     return sections
@@ -378,7 +404,8 @@ def resolve(readings: Sequence[dict], groups: Sequence[Context], root: dict, con
     """`root`, its remaining conflicts, repeats and overlap joins, the calls and the issues once each part's readings
     (`readings`, one per value context in `groups`, in source order) are resolved: sections are packed into as few
     reasoning calls as `counter`'s context fits, each call's labels settle its places, and a place left unsettled
-    (UNSURE, a failed call, an answer outside its labels, a list part unsettled) keeps assembly's result.
+    (UNSURE, NONE when a reading's source was not shown, a failed call, an answer outside its labels, a list part
+    unsettled) keeps assembly's result.
     The requests are fixed before the first call and none depends on another's reply, so a planning round captures every
     unanswered one (`NeedsCall`) and they run beside each other; nothing is applied until all have replied.
     Kept list occurrences remap `item_sources` and overlap joins to their new positions, without matching by value."""
@@ -478,7 +505,12 @@ def resolve(readings: Sequence[dict], groups: Sequence[Context], root: dict, con
                               [index for label, index in section["indices"].items() if label not in gone],
                               doubted))
             elif isinstance(choice, str) and (choice in section["options"] or choice == NONE):
-                value = section["options"].get(choice)
+                value = _one_text(section, shown) if choice == NONE else section["options"][choice]
+                if choice == NONE and value is None and section["unseen"]:
+                    issues.append(Issue("resolution_not_applied", json.dumps(
+                        {"path": list(path), "reason": "none_without_source"}, ensure_ascii=False),
+                        0, ("records", 0, *path)))
+                    continue
                 _put(root, path, value)
                 settled.add(path)
                 issues.append(Issue("resolved_value", json.dumps(

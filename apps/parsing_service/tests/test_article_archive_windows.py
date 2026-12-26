@@ -179,7 +179,7 @@ def test_multipage_source_spans_triggers_bounded_recall_sweep_while_two_page_sta
     counter_multi.context_tokens = 32_768
     res_multi = run.dispatch(None, multi, request(), Router(fields_multi, reason_multi),
                              counter={"fields": counter_multi, "reasoning": counter_multi})
-    assert res_multi["article_version"] == ARTICLE_VERSION == 23
+    assert res_multi["article_version"] == ARTICLE_VERSION == 24
     assert res_multi["method_version"] == 1
     assert len(res_multi["contexts"]) > 1 and len(fields_multi.calls) > 1
     assert any(issue["code"] == "context_fallback" for issue in res_multi["issues"])

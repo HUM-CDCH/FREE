@@ -259,6 +259,139 @@ def test_a_disagreeing_scalar_settled_to_a_reading_or_none_replaces_its_conflict
     assert [issue.code for issue in issues] == ["resolved_value"]
 
 
+def one_field(kind, **attributes):
+    return Schema(schemaNodes=[{"id": "f", "name": "field", "type": kind, **attributes}],
+                  recordDescription="One report")
+
+
+def answered(choice, values, texts, schema):
+    """The field, its conflicts, the issues as (code, detail) and the question once `choice` answered it."""
+    chat = valid(lambda *_: {"S1": choice})
+    (root, contested, _, _, _, issues), _ = assembled([{"field": value} for value in values], chat, texts=texts,
+                                                      schema=schema)
+    return root["field"], contested, [(issue.code, json.loads(issue.detail)) for issue in issues], chat.calls[0]["user"]
+
+
+MARKED, UNMARKED = "a Dates are in calendar years.", "Dates are in calendar years."
+KEY, KEYLESS = "KEY: ND = not dated; NF = no find.", "ND = not dated; NF = no find."
+
+
+@pytest.mark.parametrize("values,texts,kept", [
+    # A footnote read with its mark, and without it by a part whose pages print the mark legibly or not.
+    ([MARKED, UNMARKED], [f"Table 1. {MARKED}", f"Table 2. {MARKED} Table 3. * {UNMARKED}"], MARKED),
+    # A line read first without the prefix it is printed with, then with it.
+    ([KEYLESS, KEY], [f"Page 1. {KEY}", f"Page 2. {KEY}"], KEY),
+    # Read whole by one part only, and cut at either end by the others.
+    (["Ada Lovelace,", "Dr Ada Lovelace, FRS", "Lovelace, FRS"], ["Lead: Dr Ada Lovelace, FRS"] * 3,
+     "Dr Ada Lovelace, FRS"),
+])
+def test_none_over_one_text_read_whole_and_in_part_keeps_it_whole(values, texts, kept):
+    """Parts that read one text, some without its mark or prefix, agree on it. Read alike it is never asked about, so
+    NONE cannot empty it; a reading chosen and UNSURE do what they always did."""
+    schema = one_field("string")
+    field, contested, issues, _ = answered("NONE", values, texts, schema)
+    assert field == kept and contested == []
+    assert issues == [("resolved_value", {"path": ["field"], "chosen": kept, "alternatives": values})]
+    for number, value in enumerate(values, 1):
+        assert answered(f"C{number}", values, texts, schema)[:2] == (value, [])
+    assert answered("UNSURE", values, texts, schema)[:3] == (None, [{"path": ["field"], "candidates": values}], [])
+
+
+@pytest.mark.parametrize("values,texts,attributes", [
+    # The part that read the shorter name does not print the longer one: they are two journals.
+    (["Nature", "Nature Communications"], ["Nature, volume 4.", "Cited: Nature Communications 9."], {}),
+    # One text and another one: not every reading is part of the longest.
+    (["Iron Age", "Early Iron Age", "Bronze Age"], ["Early Iron Age. Bronze Age."] * 3, {}),
+    # A form prints every label of a choice, so a label inside another is not that label read in part.
+    (["excavated", "partly excavated"], ["[ ] excavated [ ] partly excavated"] * 2,
+     {"allowedValues": ["excavated", "partly excavated"]}),
+])
+def test_none_over_different_texts_leaves_the_place_empty(values, texts, attributes):
+    field, contested, issues, _ = answered("NONE", values, texts, one_field("string", **attributes))
+    assert field is None and contested == []
+    assert issues == [("resolved_value", {"path": ["field"], "chosen": None, "alternatives": values})]
+
+
+UNSEEN = [("resolution_not_applied", {"path": ["field"], "reason": "none_without_source"})]
+
+
+@pytest.mark.parametrize("kind,value,text", [
+    ("number", 1234567, "Total investments 104.2% 1,234,567"),
+    ("date", "2021-05-03", "Excavated on 3 May 2021."),
+    ("boolean", False, "[ ] Human remains"),
+])
+def test_none_does_not_empty_a_lone_reading_the_question_shows_no_source_for(kind, value, text):
+    """The question calls such a value not printed, though its part may print it in another form, so NONE settles
+    nothing there: the reading stays, as after UNSURE, and the place is named."""
+    field, contested, issues, question = answered("NONE", [value, None], [text, "Notes."], one_field(kind))
+    assert "(not printed verbatim)" in question
+    assert field == value and type(field) is type(value) and contested == []
+    assert issues == UNSEEN
+
+
+def test_none_empties_a_lone_reading_shown_in_its_source():
+    """A cited work's year, read by the bibliography's part alone, is not the document's own (ADR 0019)."""
+    field, contested, issues, question = answered("NONE", [None, 1999], ["Our survey of the hill.", "Smith 1999."],
+                                                  one_field("integer"))
+    assert "Smith 1999." in question and "(not printed verbatim)" not in question
+    assert field is None and contested == []
+    assert issues == [("resolved_value", {"path": ["field"], "chosen": None, "alternatives": [1999]})]
+
+
+TOTALS = [1007 * page for page in range(1, 32)]
+
+
+@pytest.mark.parametrize("printed,left", [("{}", []), ("{:,}", [{"path": ["field"], "candidates": TOTALS}])])
+def test_none_over_the_totals_of_31_pages_never_makes_one_of_them_the_documents(printed, left):
+    """A document that prints a total on each page and none of its own. Shown each total, the model settles the place
+    as empty; not shown, it cannot, and the place stays empty as a disagreement for the researcher."""
+    field, contested, issues, _ = answered("NONE", TOTALS, [f"Page total {printed.format(total)}" for total in TOTALS],
+                                           one_field("number"))
+    assert field is None and contested == left
+    assert issues == (UNSEEN if left else [("resolved_value", {"path": ["field"], "chosen": None,
+                                                               "alternatives": TOTALS})])
+
+
+def test_what_none_does_not_settle_reaches_grounding_or_review_through_durable_completion_and_replay(monkeypatch):
+    """A durable Article read in two parts whose places are all answered NONE: a total read once and printed with
+    thousands separators, a footnote read with and without its mark, and each page's own total. The first two are
+    linked to their source like any value; the page totals are saved as a Value Disagreement, none of them chosen."""
+    texts = [f"Total investments 1,234,567. Page total 1,111. Table 1. {MARKED}",
+             f"Page total 2,222. Table 2. {MARKED}"]
+    source = replace(evidence([p for page, text in enumerate(texts, 1) for p in passages([text], page=page)]),
+                     page_count=2)
+    contexts = [Context((p,)) for p in source.passages]
+    monkeypatch.setattr(article, "source_contexts", lambda *_: contexts)
+    monkeypatch.setattr(article, "partition", lambda *_args, **_kwargs: contexts)
+    request = run.ExtractRequest(schema={"recordDescription": "One report.", "recordScope": "document", "schemaNodes": [
+        {"id": "investments", "name": "investments", "type": "number"},
+        {"id": "note", "name": "note", "type": "string"}, {"id": "total", "name": "total", "type": "number"}]},
+        options={"strategy": "article", "article": {"context": "bounded", "grounding": "semantic"}})
+    def reply(system, user, schema):
+        if resolving(user):
+            return dict.fromkeys(schema["properties"], "NONE")
+        if "### Claims" in user:
+            return occurrence_reply(system, user, schema)
+        return ({"investments": 1234567, "note": MARKED, "total": 1111} if texts[0] in user
+                else {"investments": None, "note": UNMARKED, "total": 2222})
+    lease = MemoryLease(request.schema_.model_dump(by_alias=True, exclude_none=True))
+    chat = valid(reply)
+    def extract(router, counter):
+        return run.dispatch(None, source, request, router, counter={"fields": counter, "reasoning": counter})
+    result = finish(lease, chat, extract)
+    assert result["records"] == [{"investments": 1234567, "note": MARKED, "total": None}]
+    assert {tuple(link["path"][2:]): link["segment"] for link in result["evidence"]} == {
+        ("investments",): "p1_s0", ("note",): "p1_s0"}
+    assert [json.loads(issue["detail"])["path"] for issue in result["issues"]
+            if issue["code"] == "resolution_not_applied"] == [["investments"], ["total"]]
+    saved = {value["fieldId"]: value for value in final_snapshot(lease)["values"]}
+    assert (saved["investments"]["modelValue"], saved["note"]["modelValue"]) == (1234567, MARKED)
+    assert saved["total"]["modelValue"] is None
+    assert [each["value"] for each in saved["total"]["disagreement"][0]["alternatives"]] == [1111, 2222]
+    count = len(chat.calls)
+    assert finish(lease, chat, extract)["records"] == result["records"] and len(chat.calls) == count
+
+
 @pytest.mark.parametrize("value,text,printed", [
     # A page number or a range's endpoint is the number itself.
     (10, "See pp. 5-10 of the report.", True),

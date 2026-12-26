@@ -479,7 +479,7 @@ the support judgment is `unavailable` if there are Evidence links and
   in the same windows that read the ordinary fields. Proposal and verification receive only those source blocks.
   A numeric derived field with a declared calculation stores its computed value only when two readers agree on
   the printed operands. See [Calculations and summaries](docs/extraction-experiments.md#calculations-and-summaries-in-article).
-  Article version 23 grounds in one call the remaining claims that fit its input and reply budgets.
+  Article version 24 grounds in one call the remaining claims that fit its input and reply budgets.
   Standard semantic verification checks numbers and nonblank strings. Durable review retains boolean values
   without evidence as ungrounded. The experimental `form_layout: "spatial"` also checks boolean claims.
   A claim answers with its
