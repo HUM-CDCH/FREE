@@ -14,7 +14,8 @@ aggregation's explicit scalar proposals, review binding); amended by
 > Amended by [0019](0019-article-parts-are-resolved-by-the-model.md): an Article
 > read in parts has its readings resolved by the model first. A place it settles
 > with a reading or NONE is no longer a Value Disagreement. A contested place
-> stays one if resolution answers UNSURE, fails or returns an invalid answer.
+> stays one if resolution answers UNSURE, fails or returns an invalid answer,
+> or answers NONE without having been shown the source of every reading.
 
 ## Context
 

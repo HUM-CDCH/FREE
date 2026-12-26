@@ -92,7 +92,9 @@ PROMPT_VERSION = 18
 # primary evidence; the model's evidence stays primary: a word a hyphen splits across passages is cited with its
 # other half as context, whichever half was chosen, and a page end without a hyphen joins nothing.
 # 23: verify the first reading's settled scalar values during later reads and split truncated multi-passage roots.
-ARTICLE_VERSION = 23
+# 24: NONE empties a scalar place only when the question showed the source of every reading and the readings are
+# different texts; otherwise the place keeps what assembly made of it, or the one text its parts read.
+ARTICLE_VERSION = 24
 
 
 def fingerprint(result: dict, request, model: dict) -> str:

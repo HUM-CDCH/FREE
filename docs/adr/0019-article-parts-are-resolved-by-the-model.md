@@ -89,6 +89,18 @@ settle what it can.
   fails or gives an invalid answer, it keeps what assembly produced.** A contested place stays null with
   its Value Disagreement. A lone non-null reading stays as the model value, marked not checked.
   An item labelled UNSURE stays in the list. A failed or invalid list answer keeps the list.
+- **Since version 24, NONE empties a scalar place only when the question showed
+  the source of every reading and the readings are different texts.** A reading
+  its part does not print as such (a number printed with thousands separators,
+  an ISO date, a boolean) is shown as "not printed verbatim", without its
+  source, so NONE settles nothing there: the place keeps what assembly
+  produced, as after UNSURE, and is named in `resolution_not_applied`
+  (`none_without_source`). Parts that read one text, whole or in part (a
+  footnote with and without its mark, a line with and without its prefix),
+  agree on it like parts that read it alike, which are not asked: NONE keeps
+  the longest reading when each other is printed inside it and comes from a
+  part that prints the longest too (`_one_text`). An enum's labels are never
+  one text. A reading the model chooses stands as before.
 - List resolution filters the assembled occurrences after overlap joins. Kept items
   retain their original reply coordinates, including nested positions; overlap
   diagnostics follow their retained indices. A failed resolution stays visible in
@@ -116,6 +128,22 @@ settle what it can.
   first author's running-header initials (REPEAT was offered only to equal items) and a cited reference's three
   authors, labelled OTHER with an `of` that reached the 100-character limit and ended in a mark the source does not
   print there.
+- Version 24 came from the ExtractBench pilot: NONE had emptied a fund's two
+  totals, each read once, and a footnote read with and without its mark. The
+  question had called the totals not printed: it looks for 1234567 where the
+  page prints 1,234,567. Replaying the saved answers of 72 attempts asks the
+  same 8,711 scalar questions and changes 3,753 outcomes: 3,707 lone readings
+  and 15 texts are kept, and 31 empty places keep their Value Disagreement. Of
+  the 3,053 numbers among those readings, 3,051 are printed, with separators or
+  decimals, in the part that read them. Grounding then looks for the source of
+  every kept value, which adds calls. The effect on scores is not measured.
+- A lone reading shown in its source is still emptied by NONE, because a cited
+  work's value is read that way. That answer is unstable too: of 1,341
+  questions about a lone reading, in requests the pilot sent again byte for
+  byte, 456 got different answers, as often with the source shown (133 of 402)
+  as without (323 of 939). Asking a scalar for its `of`, as a list item is
+  asked, or showing a number where it is printed with separators, changes the
+  question and has not been measured.
 - What the runtime guarantees: an item leaves only labelled OTHER with an `of` printed in its part (one at its
   length limit: up to its last word), or as a REPEAT beside an equal item, or the one earlier value it is a form
   of, labelled OWN or OTHER (never beside UNSURE alone); every item that leaves is in
@@ -152,3 +180,8 @@ settle what it can.
   table caption names a group the model wrongly gives it to, which no measured
   run did, but on the PR #277 evaluation readings it kept 14 of 55 cited or
   foreign items whose work the part prints away from their values.
+- Rejected for version 24: joining the readings of one text before the question
+  (it changes every question of the same request and overrides a reading the
+  model chose), keeping every lone reading whatever NONE says (a cited work's
+  year would come back), and a required mark on the field (no FREE schema sets
+  one, and null is valid for every field).
