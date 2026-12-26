@@ -137,13 +137,31 @@ settle what it can.
   the 3,053 numbers among those readings, 3,051 are printed, with separators or
   decimals, in the part that read them. Grounding then looks for the source of
   every kept value, which adds calls. The effect on scores is not measured.
+- Keeping a reading whose source was not shown has a cost, measured on
+  2026-12-26 by applying the rules of versions 23 and 24 to the same new
+  replies (both versions ask the same questions). The questions came from saved
+  readings of nine ExtractBench PDFs and from 24 invented documents whose right
+  answers are known. In the five PDFs that are tax forms, version 23 left empty
+  53.2% of the numbers read by one part alone and printed there, version 24
+  12.7% (mean of the five). Of 84 invented fields with a value of the
+  document's own, 79 were right under version 23 and 84 under version 24. Of 68
+  whose readings all belong to another work or entity, 66 and 55 were right:
+  the 11 lost are lone readings whose source the question had not shown, which
+  version 23 emptied and version 24 keeps. The invented texts do not say how
+  often real documents do this.
 - A lone reading shown in its source is still emptied by NONE, because a cited
   work's value is read that way. That answer is unstable too: of 1,341
   questions about a lone reading, in requests the pilot sent again byte for
   byte, 456 got different answers, as often with the source shown (133 of 402)
-  as without (323 of 939). Asking a scalar for its `of`, as a list item is
-  asked, or showing a number where it is printed with separators, changes the
-  question and has not been measured.
+  as without (323 of 939).
+- Not adopted: a question that shows a number where it is printed with
+  separators and asks a scalar for its `of`, as a list item is asked. In the
+  same test it left empty 1.0% of the numbers above, but only 23 of the 68
+  invented fields without a value of their own were right, against 55. In 331
+  of the 340 answers about those fields the model named the other work or
+  entity, and in 227 of the 331 it still chose the reading. No list item of the
+  invented documents was named another's and kept: its label, OWN or OTHER,
+  says whose the item is.
 - What the runtime guarantees: an item leaves only labelled OTHER with an `of` printed in its part (one at its
   length limit: up to its last word), or as a REPEAT beside an equal item, or the one earlier value it is a form
   of, labelled OWN or OTHER (never beside UNSURE alone); every item that leaves is in
