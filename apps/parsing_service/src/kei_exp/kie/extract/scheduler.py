@@ -48,9 +48,9 @@ def estimate_inflight_tokens(
     system: str = "",
     user: str = "",
 ) -> int:
-    """Estimate active KV-cache tokens for worker-boundary backpressure and LPT queue ordering."""
+    """Count the prompt (estimated without a counter) and the entire supplied output budget."""
     base = counted if counted is not None else max(1, (len(system) + len(user)) // 4)
-    reserve = min(max(0, int(max_tokens)), 4096) if max_tokens is not None else 0
+    reserve = max(0, int(max_tokens)) if max_tokens is not None else 0
     return max(0, int(base)) + reserve
 
 
@@ -382,16 +382,16 @@ class LocalCallScheduler:
 
         hint = _SCHEDULING_HINT.get()
         group_idx = hint[0] if hint is not None else 0
-        est_tokens = (
-            hint[1]
-            if (hint is not None and hint[1] is not None)
-            else estimate_inflight_tokens(counted_input, reserve, system=system, user=user)
-        )
+
         exec_chat = (
             chat._inner
             if (hasattr(chat, "_should_stop") and hasattr(chat, "_inner"))
             else chat
         )
+        # A row batch may expect a short reply but still send the whole remaining context as max_tokens.
+        output_budget = reserve if reserve is not None else getattr(exec_chat, "max_tokens", None)
+        inflight_tokens = estimate_inflight_tokens(counted_input, output_budget, system=system, user=user)
+        queue_tokens = hint[1] if hint is not None and hint[1] is not None else inflight_tokens
         endpoint_url = getattr(exec_chat, "url", None) or ""
         ep_cap = (
             0
@@ -409,7 +409,7 @@ class LocalCallScheduler:
         )
 
         def _invoke() -> tuple[Any, list[Call]]:
-            with self._backpressure.slot(endpoint_url, est_tokens, max_inflight=ep_cap, max_tokens=tok_cap):
+            with self._backpressure.slot(endpoint_url, inflight_tokens, max_inflight=ep_cap, max_tokens=tok_cap):
                 return execute_local(
                     exec_chat,
                     stage=stage,
@@ -426,7 +426,7 @@ class LocalCallScheduler:
             seq = len(self._pending)
             ahead_rank = 0 if self._ahead_depth > 0 else 1
             self._pending[key] = (role, priority, _invoke)
-            self._queue_meta[key] = (ahead_rank, priority, group_idx, -est_tokens, seq)
+            self._queue_meta[key] = (ahead_rank, priority, group_idx, -queue_tokens, seq)
             self.roles[key] = role
             self.priorities[key] = priority
         raise NeedsCall()

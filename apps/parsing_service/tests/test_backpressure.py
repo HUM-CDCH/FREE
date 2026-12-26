@@ -22,6 +22,7 @@ from kei_exp.kie.extract.scheduler import (
     EndpointBackpressure,
     LocalCallScheduler,
     SHARED_BACKPRESSURE,
+    estimate_inflight_tokens,
     scheduling_hint,
 )
 from kei_exp.kie.passages import Evidence, Passage
@@ -96,6 +97,51 @@ def test_captured_provider_and_tokens_session_pooling_preserves_monkeypatches(mo
     assert len(patched_calls) == 2
 
 
+def test_inflight_tokens_include_the_entire_output_budget():
+    assert estimate_inflight_tokens(5500, 27268) == 32768
+    assert estimate_inflight_tokens(1200, None) == 1200
+    assert estimate_inflight_tokens(1200, -50) == 1200
+    assert estimate_inflight_tokens(None, 5000, system="a" * 400, user="b" * 400) == 5200
+
+
+@pytest.mark.parametrize("hint", [None, 256, 50000])
+def test_local_admission_uses_the_served_budget_independently_of_queue_order(hint):
+    gate = EndpointBackpressure()
+    scheduler = LocalCallScheduler(backpressure=gate, max_inflight_tokens=32768)
+    counter = SimpleNamespace(context_tokens=32768, request_tokens=lambda *args: 5500)
+
+    def complete(*, max_tokens, **kwargs):
+        assert max_tokens == 27268
+        assert gate.snapshot(chat.url) == (1, 32768)
+        return Reply("{}", 5500, 1, "stop", 0.01)
+
+    chat = SimpleNamespace(model="test", url="http://local", complete=complete)
+
+    def plan():
+        with scheduling_hint(est_tokens=hint):
+            return scheduler.complete(chat, stage="record", record=0, system="S", user="U", schema={},
+                                      counter=counter, max_tokens=30000, minimum_reply_tokens=256)
+
+    assert scheduler.run(plan)[0] == {}
+    assert gate.snapshot(chat.url) == (0, 0)
+
+
+def test_local_admission_without_counter_includes_the_provider_default():
+    gate = EndpointBackpressure()
+    scheduler = LocalCallScheduler(backpressure=gate, max_inflight_tokens=8192)
+
+    def complete(*, max_tokens, **kwargs):
+        assert max_tokens is None
+        assert gate.snapshot(chat.url) == (1, 8194)
+        return Reply("{}", 2, 1, "stop", 0.01)
+
+    chat = SimpleNamespace(model="test", url="http://local", max_tokens=8192, complete=complete)
+    assert scheduler.run(lambda: scheduler.complete(
+        chat, stage="record", record=0, system="abcd", user="efgh", schema={},
+    ))[0] == {}
+    assert gate.snapshot(chat.url) == (0, 0)
+
+
 def test_endpoint_backpressure_enforces_token_cap_per_endpoint_and_inflight_zero_bypass():
     bp = EndpointBackpressure()
     # 1) inflight == 0 bypass lets a 32,768-token request run even when max_tokens == 16,384,
@@ -143,9 +189,10 @@ def test_endpoint_backpressure_enforces_token_cap_per_endpoint_and_inflight_zero
     assert bp.snapshot("http://ep-b") == (0, 0)
 
 
-def test_durable_invoke_capture_applies_worker_boundary_backpressure(monkeypatch):
+@pytest.mark.parametrize(("reserve", "limit"), [(100, 1000), (12000, 16000)])
+def test_durable_invoke_capture_applies_worker_boundary_backpressure(monkeypatch, reserve, limit):
     url = "http://127.0.0.1:18999/v1/chat/completions"
-    monkeypatch.setattr(worker.config, "MAX_INFLIGHT_TOKENS", 1000)
+    monkeypatch.setattr(worker.config, "MAX_INFLIGHT_TOKENS", limit)
     monkeypatch.setattr(worker.config, "MAX_ENDPOINT_INFLIGHT", 4)
 
     active = 0
@@ -164,14 +211,14 @@ def test_durable_invoke_capture_applies_worker_boundary_backpressure(monkeypatch
                         "request": {
                             "composer": 1,
                             "provider": {"url": url, "model": "fake/m", "adapter": "instruct", "timeout": 10.0},
-                            "budget": {"counted": 600, "context": 8192},
+                            "budget": {"counted": 600, "context": 32768},
                             "body": {
                                 "stage": "record",
                                 "record": 0,
                                 "system": "sys",
                                 "user": f"usr-{cap}",
                                 "schema": {"type": "object", "properties": {"a": {"type": "string"}}},
-                                "max_tokens": 100,
+                                "max_tokens": reserve,
                                 "httpRequest": {"model": "fake/m", "messages": [{"role": "user", "content": "hi"}]},
                             },
                         },
@@ -207,6 +254,7 @@ def test_durable_invoke_capture_applies_worker_boundary_backpressure(monkeypatch
             active += 1
             peak = max(peak, active)
         try:
+            assert SHARED_BACKPRESSURE.snapshot(url) == (1, 600 + reserve)
             time.sleep(0.06)
             return {"a": "ok"}, [calls.Call("record", 0, 600, 5, 0.06, "stop", True)]
         finally:
@@ -218,7 +266,7 @@ def test_durable_invoke_capture_applies_worker_boundary_backpressure(monkeypatch
     with ThreadPoolExecutor(max_workers=3) as pool:
         results = list(pool.map(lambda c: raw_invoke("ext-bp", "att-bp", c), ["c0", "c1", "c2"]))
     assert all(r["ok"] for r in results)
-    # 600 + 100 = 700 tokens per call; max_inflight_tokens = 1000 -> at most 1 active at a time!
+    # Both budgets allow one request. Capping the long reply at 4096 would admit all three.
     assert peak == 1
     assert SHARED_BACKPRESSURE.snapshot(url) == (0, 0)
 
