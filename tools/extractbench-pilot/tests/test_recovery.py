@@ -58,16 +58,15 @@ def test_rows_and_limits():
     assert encode("Read", nested).schema == nested
 
 
-def test_grounding_retains_choices_and_keys():
+def test_grounding_passes_unchanged():
     claim = {"type": "string", "enum": ["E1", "NONE"]}
     group = {"type": "array", "items": {"enum": ["E1"]}, "maxItems": 2}
     schema = obj({"C1": claim, "G1": group, "C2": claim, "C3": claim, "G2": group, "C4": claim},
                  **{"x-free-hidden": True})
-    compact = {"C1": "NONE", "G1": [["E1"], "NONE", "E1"], "G2": [[], "E1"]}
-    wire = round_trip(RECORD_GROUNDING, schema, compact,
-                      {"C1": "NONE", "G1": ["E1"], "C2": "NONE", "C3": "E1", "G2": [], "C4": "E1"})
-    assert "Output order" in wire.system
-    assert not Draft202012Validator(wire.schema).is_valid({**compact, "G2": [[], "E2"]})
+    wire = encode(RECORD_GROUNDING, schema)
+    assert wire.system == RECORD_GROUNDING and json.dumps(wire.schema) == json.dumps(schema)
+    answer = reply({"C1": "NONE", "G1": ["E1"], "C2": "NONE", "C3": "E1", "G2": [], "C4": "E1"})
+    assert wire.decode(answer) is answer
 
 
 def test_resolution_preserves_each_attribution():

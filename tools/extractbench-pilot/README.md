@@ -257,9 +257,13 @@ the result. Start each measured attempt in a new private directory.
   Allow room for prompt overhead and evidence. The target only affects
   partitioning. The served context still determines generation capacity.
 - Flat object rows with at least three columns use column order on the
-  wire. Groups of evidence labels and arbitration pairs use fixed-width
-  arrays. The tokenizer sees the same instructions as generation. The
-  client restores named fields before assembly and verification.
+  wire. Arbitration pairs use fixed-width arrays. The tokenizer sees the
+  same instructions as generation. The client restores named fields before
+  assembly and verification.
+- Evidence requests and replies keep the service's own format. An earlier
+  version wrote each group of evidence labels as one array. In a single
+  exploratory run on nine documents, that lowered the share of correct
+  values with the right box from 72% to 53%.
 - `run.json` reports the attempt. Score only an in-budget `native.json`
   with status `complete` or `partial`. Incomplete preparations stay partial.
   Keep a separate count of public schema failures and retain missing cases
