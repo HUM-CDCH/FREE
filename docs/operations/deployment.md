@@ -371,8 +371,10 @@ provider restored or a supported input change before retry.
 | `compose.spark-benchmark.yaml` | 0.66 | 8 |
 
 The worker defaults to `KEI_CATALOG_CHUNKS=8`, `KEI_MAX_ENDPOINT_INFLIGHT=8`
-and `KEI_MAX_INFLIGHT_TOKENS=131072` per endpoint. The token budget uses
-estimates. Long requests may reduce effective concurrency. DBOS still admits
+and `KEI_MAX_INFLIGHT_TOKENS=131072` per endpoint. Each request reserves the
+prompt plus the full output allowance sent to the model. Four requests of
+32,768 tokens fill the default budget. An idle endpoint can start one request
+even if it exceeds the budget. DBOS still admits
 two extraction attempts. Both parsing processes set `KEI_OCR_PREFETCH=1`.
 
 For measurements of the deployed ordinary profile, keep the same overlay
