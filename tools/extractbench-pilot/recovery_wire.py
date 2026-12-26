@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, replace
 
-from kei_exp.kie.extract.grounding import RECORD_GROUNDING
 from kei_exp.kie.extract.llm import ModelOutputError, Reply
 
 
@@ -24,11 +23,10 @@ class Wire:
     system: str
     schema: dict | None
     rows: dict[str, list[str]]
-    groups: dict[str, list[str]]
     lists: dict[str, list[str]]
 
     def decode(self, reply: Reply) -> Reply:
-        if reply.finish != "stop" or not (self.rows or self.groups or self.lists):
+        if reply.finish != "stop" or not (self.rows or self.lists):
             return reply
         try:
             result = json.loads(reply.text)
@@ -40,8 +38,6 @@ class Wire:
                     if not isinstance(values, list):
                         raise ModelOutputError("Expected rows")
                     result[key] = [_row(names, row) for row in values]
-            for group, names in self.groups.items():
-                result.update(_row(names, result[group]))
             for key, labels in self.lists.items():
                 items = result[key]
                 if not isinstance(items, dict) or items.keys() != set(labels):
@@ -64,10 +60,14 @@ def _flat_rows(spec: dict) -> bool:
 
 
 def encode(system: str, schema: dict | None) -> Wire:
-    """Keep claim groups and arbitration labels explicit. Only the values inside them are positional."""
-    rows, groups, lists = {}, {}, {}
+    """Write flat rows and arbitration pairs by position, under their own field and item labels.
+
+    Evidence requests pass unchanged: answering each group as one array pointed many more correct values to the
+    wrong evidence.
+    """
+    rows, lists = {}, {}
     if not schema or not _closed(schema):
-        return Wire(system, schema, rows, groups, lists)
+        return Wire(system, schema, rows, lists)
     properties = dict(schema["properties"])
     if not schema.get("x-free-hidden"):
         for key, spec in properties.items():
@@ -78,28 +78,6 @@ def encode(system: str, schema: dict | None) -> Wire:
             system += ("\nWrite each item of these arrays as a fixed-width JSON row in the given column order. "
                        "Use null for missing cells. Do not omit, add or shift cells. Columns by field: "
                        + json.dumps(rows, ensure_ascii=False))
-    elif system == RECORD_GROUNDING:
-        # Keep singleton claims and group addresses. Each claim retains its own eligible evidence enum.
-        group = None
-        for key in properties:
-            if key.startswith("G"):
-                group = key
-                groups[group] = [key]
-            elif group is not None:
-                groups[group].append(key)
-        for group, names in groups.items():
-            cells = {key: properties[key] for key in names}
-            properties[group] = _tuple(cells)
-            for name in names[1:]:
-                del properties[name]
-        if groups:
-            system = system.replace(
-                "a key for every group label and every claim label.",
-                "the keys below. For each listed key write an array of answers in exactly the specified label "
-                "order. The first is a group evidence array, followed by one answer per claim, even for claims "
-                "outside that group. Use NONE for unsupported claims. Other claims retain their individual keys. "
-                "Output order: " + json.dumps(groups, separators=(",", ":")) + ".",
-            )
     else:
         for key, spec in properties.items():
             if key.startswith("L") and _closed(spec) and all(
@@ -111,4 +89,4 @@ def encode(system: str, schema: dict | None) -> Wire:
                 }}
         if lists:
             system = system.replace('Answer each item as {"of": ..., "label": ...}', 'Answer each item as [of, label]')
-    return Wire(system, {**schema, "properties": properties, "required": list(properties)}, rows, groups, lists)
+    return Wire(system, {**schema, "properties": properties, "required": list(properties)}, rows, lists)
