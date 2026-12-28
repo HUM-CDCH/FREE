@@ -356,3 +356,56 @@ repairs retain the original prediction. A transport or token count failure
 aborts the run. Seal the predictions before scoring. Include unchanged
 cases in both arms and report schema validity separately from completion
 and accuracy.
+
+## Add boxes to a saved development prediction
+
+`ground_prediction.py` processes **one PDF offline**. It locates printed
+values on the physical pages already cited by the prediction. It preserves
+the extraction, citation order, paths, pages and existing boxes. It writes
+a separate development result. FREE's stored Evidence and the original
+prediction remain unchanged.
+
+Use the locked Parsing Service environment. Mount only the blind document
+directory (`input.pdf` and `schema.json`) and the parent case read-only.
+Keep labels and other runs outside the process. Choose a new private output
+directory outside both inputs. Process one case at a time.
+
+For an unfrozen `infer_pilot.py` case, set `CASE_RUN` to the directory
+containing `run.json` and `prediction.json`. Set `PREDICTION_SHA256` to the
+SHA-256 of the original prediction file recorded for this case when it was
+saved. The service pilot records hashes of the PDF and schema in `run.json`
+but does not pin the prediction itself.
+
+```sh
+umask 077
+uv run --project apps/parsing_service --no-sync python tools/extractbench-pilot/ground_prediction.py \
+  --document "$BLIND_CASE" --input "$CASE_RUN" --prediction-sha256 "$PREDICTION_SHA256" \
+  --output "$FRESH_CASE"
+```
+
+A first-stage visual prediction uses `sealed.json` and `<key>.json.gz`
+in place of those two files. Omit `--prediction-sha256` for this layout.
+The seal identifies the document by integer `id`, raw PDF and schema
+digests (`x` and `schema`), prediction digest (`key`), `status` and elapsed
+`duration` in seconds. The key hashes the uncompressed prediction as
+compact, key-sorted UTF-8 JSON with Unicode characters left unescaped.
+Keep the original metadata and its hash with the private evaluation record.
+
+The default uses PDF text. Add `--ocr` for a single-threaded Tesseract pass
+on cited pages with missing text. This requires local Tesseract with English
+data. Repeated matches require a unique printing on the same line as a
+sibling in that row. A tie stays unresolved. Nulls, booleans and generated
+page indices are skipped. A printed match is a location candidate and
+cannot establish that the original reading is correct.
+
+A successful service-pilot replay writes `prediction.json` and
+`grounding.json`. A successful visual replay writes a new compressed
+prediction and `sealed.json`. Both retain the parent digest and add the
+replay time to the original duration. The budget is 30 minutes per document,
+or the parent's smaller service-pilot limit. The final metadata file marks
+completion. Discard any directory without it. `evidence.json.gz` lists the
+method for each citation in order (`existing`, `pdf`, `tesseract` or
+`unresolved`). Boxes are normalized `[left, top, width, height]` relative
+to the displayed crop, with the origin at top left. Keep outputs private.
+Report replay and original results separately and retain every failed case
+in the denominator.
