@@ -17,56 +17,69 @@ def text_key(value):
 def number(text):
     """Match printed decimal amounts without dropping signs or accepting broken grouping."""
     raw = text.replace("−", "-")
-    if len(raw) > 64 or sum(raw.count(c) for c in "$€£") > 1:
+    if len(raw) > 64 or sum(raw.count(c) for c in "$€£¥") > 1:
         return None
-    if raw.startswith(("$", "€", "£")):
+    if raw.startswith(("$", "€", "£", "¥")):
         raw = raw[1:]
     if raw.startswith("(") and raw.endswith(")"):
         raw = "-" + raw[1:-1]
     if raw.endswith("-"):
         raw = "-" + raw[:-1]
-    if not re.fullmatch(r"[+-]?[$€£]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)", raw):
+    if not re.fullmatch(r"[+-]?[$€£¥]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)", raw):
         return None
-    return Decimal(raw.translate(str.maketrans("", "", ",$€£")))
+    return Decimal(raw.translate(str.maketrans("", "", ",$€£¥")))
 
 
 def same_line(a, b):
     return abs(a.y - b.y) <= max(a.height, b.height) * 0.55
 
 
-def by_position(words):
+def lines_by_position(words):
     lines = []
     for word in sorted(words, key=lambda w: (w.y, w.left)):
         if not lines or not same_line(lines[-1][0], word):
             lines.append([word])
         else:
             lines[-1].append(word)
-    return [word for line in lines for word in sorted(line, key=lambda w: w.left)]
+    for line in lines:
+        yield sorted(line, key=lambda w: w.left)
 
 
-def join_signs(words):
-    """Keep adjacent signs and accounting parentheses attached even when split by OCR."""
+NUMERIC_PART = re.compile(r"[\d$€£¥()+−–—%.,/:_-]+")
+
+
+def join_numeric_parts(words):
+    """Treat adjacent numeric fragments on one line as a unit, including dates and ranges."""
     stream = []
     i = 0
     while i < len(words):
-        group = [words[i]]
+        first = words[i]
         i += 1
-        while i < len(words) and len(group) < 5:
+        if not NUMERIC_PART.fullmatch(first.text):
+            stream.append(first)
+            continue
+        group = [first]
+        while i < len(words):
             following = words[i]
-            last = group[-1]
-            if not same_line(last, following) or not -.003 < following.left - last.right < .018:
-                break
-            raw = "".join(w.text for w in group)
-            prefix = re.fullmatch(r"[($€£+−-]+", raw)
-            # Do not let a split thousands separator or a range prove either endpoint.
-            punctuation = following.text.startswith((")", "-", "−", "%", ",", "."))
-            continuation = raw.endswith((",", ".", "-", "−")) and following.text[:1].isdecimal()
-            if not (prefix or continuation or (punctuation and any(c.isdigit() for c in raw))):
+            if not -.003 < following.left - group[-1].right < .018 or not NUMERIC_PART.fullmatch(following.text):
                 break
             group.append(following)
             i += 1
-        stream.append(bound("".join(w.text for w in group), group))
+        # Keep a space between two digit groups. Joining "1 001" would invent "1001".
+        raw = " ".join(w.text for w in group)
+        stream.append(bound(re.sub(r"(?<!\d) | (?!\d)", "", raw), group))
     return stream
+
+
+def magnitudes(text):
+    """A lossy OCR pass can drop a sign, detach a fragment or split off the cents."""
+    if " " in text and (combined := number(text.replace(" ", ""))) is not None:
+        yield combined.copy_abs()
+    for token in re.findall(r"\d+(?:,\d{3})*(?:\.\d+)?|\.\d+", text):
+        whole, dot, fraction = token.partition(".")
+        for piece in {token, whole, dot + fraction, fraction}:
+            if piece and (amount := number(piece)) is not None:
+                yield amount
 
 
 def page_label(stream, index):
@@ -89,8 +102,11 @@ def occurrences(words, values):
         parts = text.split()
         prefixes.update(" ".join(parts[:i]) for i in range(1, len(parts)))
     index = defaultdict(list)
-    stream = join_signs(by_position(words))
+    printed = set()
+    stream = [word for line in lines_by_position(words) for word in join_numeric_parts(line)]
     for i, first in enumerate(stream):
+        if NUMERIC_PART.fullmatch(first.text.replace(" ", "")):
+            printed.update(magnitudes(first.text))
         if page_label(stream, i):
             continue
         amount = number(first.text)
@@ -108,7 +124,7 @@ def occurrences(words, values):
             phrase += " " + text_key(following.text)
             if phrase in strings:
                 index[phrase].append(bound(phrase, stream[i:j + 1]))
-    return index
+    return index, printed
 
 
 def record(path):
@@ -128,7 +144,7 @@ def eligible(path, value):
 
 def locate(values, words, anchors):
     """Repeated printings need a unique match on the row of a known sibling."""
-    index = occurrences(words, values.values())
+    index, printed = occurrences(words, values.values())
     options = {path: index.get(text_key(v) if isinstance(v, str) else Decimal(str(v)), [])
                for path, v in values.items()}
     rows = defaultdict(list)
@@ -146,7 +162,13 @@ def locate(values, words, anchors):
             group = [w for w in group if all(same_line(w, sibling) for sibling in siblings)]
         if len(group) == 1:
             matches[path] = group[0]
-    # A missing sign in an OCR pass must not turn a printed debit into a credit.
-    missing = {path for path, group in options.items() if not group and
-               (isinstance(values[path], str) or Decimal(str(values[path])).copy_negate() not in index)}
+    # Only request OCR for missing text, never for a conflicting printed amount.
+    missing = set()
+    for path, group in options.items():
+        if group:
+            continue
+        value = values[path]
+        amount = number("".join(value.split())) if isinstance(value, str) else Decimal(str(value))
+        if amount is None or amount.copy_abs() not in printed:
+            missing.add(path)
     return matches, missing

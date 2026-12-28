@@ -12,7 +12,7 @@ import time
 import pypdfium2
 import pytest
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject, RectangleObject
 
 import ground_prediction as ground
 import grounding_words
@@ -284,10 +284,11 @@ def test_hidden_characters_are_not_evidence():
             page.close()
 
 
-def test_split_numeric_fragments_and_ties_cannot_trigger_ocr_for_a_wrong_sign():
-    def row(*values):
-        return [Word(v, .1 + i * .04, .2, .136 + i * .04, .22) for i, v in enumerate(values)]
+def row(*values):
+    return [Word(v, .1 + i * .04, .2, .136 + i * .04, .22) for i, v in enumerate(values)]
 
+
+def test_split_numeric_fragments_and_ties_cannot_trigger_ocr_for_a_wrong_sign():
     hits, absent = locate({"debit": -1234.5, "credit": 1234.5, "piece": 1},
                           row("(", "1,", "234.50", ")"), {})
     assert set(hits) == {"debit"}
@@ -308,3 +309,91 @@ def test_multiple_regions_and_derived_values_keep_their_original_citations():
         result, methods = ground.annotate(pdf, prediction, time.monotonic() + 10)
     assert result == prediction
     assert methods == ["existing", "unresolved", "unresolved", "unresolved"]
+
+
+@pytest.mark.parametrize(("predicted", "printed"), [
+    ("19.00", "-19.00"), ("19.00", "(19.00)"), ("-19.00", "19.00"),
+    ("($19.00)", "19.00"), ("€19.00", "−€19.00"), ("¥19", "-¥19"), (19.0, "-19.00"),
+])
+def test_ocr_cannot_reverse_a_sign_even_for_string_amounts(monkeypatch, predicted, printed):
+    values = {"amount": predicted, "label": "Item"}
+    prediction = {"extracted_data": values,
+                  "field_citations": [{"field_path": key, "page": 1, "bbox": None} for key in values]}
+    monkeypatch.setattr(ground, "native", lambda page: row(printed))
+    monkeypatch.setattr(ground, "ocr", lambda page, deadline: row(str(predicted), "Item"))
+    with pypdfium2.PdfDocument(make_pdf([])) as pdf:
+        result, methods = ground.annotate(pdf, prediction, time.monotonic() + 10, use_ocr=True)
+    assert methods == ["unresolved", "tesseract"]
+    assert result["field_citations"][0]["bbox"] is None
+
+
+def test_split_currency_keeps_all_pieces_in_one_box():
+    words = row("-", "$", "1", ",", "234", ".50")
+    values = {"debit": -1234.5, "credit": "1234.50", "truncated": -1234, "tail": .5}
+    hits, absent = locate(values, words, {})
+    assert set(hits) == {"debit"}
+    assert hits["debit"].left == words[0].left and hits["debit"].right == words[-1].right
+    assert not absent
+
+
+@pytest.mark.parametrize("pieces", [
+    ("–", "12"), ("—", "$", "12"), ("12", "/", "30"), ("12", ":", "30"),
+    ("12", "–", "30"), ("12", "001"), ("12", "–30"), ("12/", "30"),
+])
+def test_nearby_numeric_fragments_do_not_prove_a_standalone_value(pieces):
+    values = {"first": 12, "second": "30", "suffix": 1, "joined": 12001}
+    hits, absent = locate(values, row(*pieces), {})
+    assert not hits
+    assert "first" not in absent
+    if pieces == ("12", "001"):
+        assert "joined" not in absent
+
+
+def test_separated_numeric_columns_are_independent():
+    words = [Word("12", .1, .2, .14, .22), Word("001", .24, .2, .27, .22)]
+    hits, _ = locate({"first": 12, "second": "001"}, words, {})
+    assert hits == {"first": words[0], "second": words[1]}
+
+
+def test_transparent_text_and_clipped_figure_are_not_evidence():
+    writer = PdfWriter()
+    page = writer.add_page(PdfReader(io.BytesIO(make_pdf([]))).pages[0])
+    resources = page["/Resources"]
+    resources[NameObject("/ExtGState")] = DictionaryObject({
+        NameObject("/NoFill"): DictionaryObject({NameObject("/ca"): NumberObject(0)}),
+        NameObject("/NoStroke"): DictionaryObject({NameObject("/CA"): NumberObject(0)}),
+    })
+    figure = DecodedStreamObject()
+    figure.set_data(b"BT /F1 12 Tf 25 120 Td (Discarded) Tj ET\nBT /F1 12 Tf 25 25 Td (Printed) Tj ET")
+    figure.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Form"),
+                   NameObject("/BBox"): RectangleObject([0, 0, 180, 90]),
+                   NameObject("/Resources"): DictionaryObject({NameObject("/Font"): resources["/Font"]})})
+    resources[NameObject("/XObject")] = DictionaryObject({NameObject("/Figure"): writer._add_object(figure)})
+    stream = DecodedStreamObject()
+    stream.set_data(b"q /NoFill gs BT /F1 12 Tf 25 350 Td (Ghost) Tj ET Q\n"
+                    b"q /NoStroke gs BT /F1 12 Tf 1 Tr 25 320 Td (Blank) Tj ET Q\n"
+                    b"q /NoFill gs BT /F1 12 Tf 2 Tr 25 280 Td (Outline) Tj ET Q\n"
+                    b"q 1 0 0 1 30 55 cm /Figure Do Q")
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    buf = io.BytesIO()
+    writer.write(buf)
+    with pypdfium2.PdfDocument(buf.getvalue()) as pdf:
+        page = pdf[0]
+        try:
+            assert {w.text for w in grounding_words.native(page)} == {"Printed", "Outline"}
+        finally:
+            page.close()
+
+
+def test_native_split_currency_uses_the_line_of_the_digits():
+    # The minus sits above the comma even though they are on the same baseline.
+    with pypdfium2.PdfDocument(make_pdf([(30, 300, "- $ 1 , 234 . 50")])) as pdf:
+        page = pdf[0]
+        try:
+            words = grounding_words.native(page)
+        finally:
+            page.close()
+    values = {"debit": -1234.5, "piece": -1, "other": 234.5, "cents": 50}
+    hits, absent = locate(values, words, {})
+    assert set(hits) == {"debit"}
+    assert "cents" not in absent

@@ -7,7 +7,10 @@ import io
 import os
 import subprocess
 import time
+from ctypes import c_uint
 from dataclasses import dataclass
+
+from pypdfium2 import raw
 
 
 @dataclass(frozen=True)
@@ -36,9 +39,25 @@ def bound(text, group):
                 max(t.right for t in group), max(t.bottom for t in group))
 
 
+def painted(text, index):
+    """Skip invisible text and leave uncertain clipping to the optional rendered pass."""
+    glyph = raw.FPDFText_GetTextObject(text, index)
+    if not glyph:
+        return False
+    clip = raw.FPDFPageObj_GetClipPath(glyph)
+    if clip and raw.FPDFClipPath_CountPaths(clip) > 0:
+        return False
+    mode = raw.FPDFTextObj_GetTextRenderMode(glyph)
+    r, g, b, alpha = c_uint(), c_uint(), c_uint(), c_uint()
+    if mode in (0, 2, 4, 6) and raw.FPDFText_GetFillColor(text, index, r, g, b, alpha) and alpha.value:
+        return True
+    if mode in (1, 2, 5, 6) and raw.FPDFText_GetStrokeColor(text, index, r, g, b, alpha) and alpha.value:
+        return True
+    return False
+
+
 def native(page):
     """Retain the printed order, and map PDF user space into the displayed crop."""
-    from pypdfium2 import raw
 
     x0, y0, x1, y1 = page.get_bbox()
     rotation = (page.get_rotation() % 360) // 90
@@ -65,9 +84,7 @@ def native(page):
             if not code or code > 0x10ffff or chr(code).isspace():
                 finish()
                 continue
-            glyph = raw.FPDFText_GetTextObject(text, index)
-            # PDF render modes 3 (invisible) and 7 (clip only) do not paint the glyph.
-            if not glyph or raw.FPDFTextObj_GetTextRenderMode(glyph) in (3, 7):
+            if not painted(text, index):
                 finish()
                 continue
             try:
