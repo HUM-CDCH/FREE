@@ -314,6 +314,8 @@ def test_multiple_regions_and_derived_values_keep_their_original_citations():
 @pytest.mark.parametrize(("predicted", "printed"), [
     ("19.00", "-19.00"), ("19.00", "(19.00)"), ("-19.00", "19.00"),
     ("($19.00)", "19.00"), ("€19.00", "−€19.00"), ("¥19", "-¥19"), (19.0, "-19.00"),
+    ("19,00", "-19,00"), ("-19,25", "19,25"), ("1.234,56", "(1.234,56)"),
+    ("€1.234,56", "−€1.234,56"), (1234.56, "-1.234,56"), ("19,25", "-19.25"),
 ])
 def test_ocr_cannot_reverse_a_sign_even_for_string_amounts(monkeypatch, predicted, printed):
     values = {"amount": predicted, "label": "Item"}
@@ -325,6 +327,13 @@ def test_ocr_cannot_reverse_a_sign_even_for_string_amounts(monkeypatch, predicte
         result, methods = ground.annotate(pdf, prediction, time.monotonic() + 10, use_ocr=True)
     assert methods == ["unresolved", "tesseract"]
     assert result["field_citations"][0]["bbox"] is None
+
+
+def test_decimal_comma_can_veto_ocr_without_establishing_a_numeric_match():
+    values = {"text": "1.234,56", "decimal": 1234.56, "opposite": -1234.56, "absent": 999}
+    hits, absent = locate(values, row("1.234,56"), {})
+    assert set(hits) == {"text"}
+    assert absent == {"absent"}
 
 
 def test_split_currency_keeps_all_pieces_in_one_box():

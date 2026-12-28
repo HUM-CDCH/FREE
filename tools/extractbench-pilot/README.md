@@ -394,12 +394,16 @@ Keep the original metadata and its hash with the private evaluation record.
 The default uses PDF text. It skips nonpainting glyphs and text objects
 with an explicit clipping path reported by PDFium. Add `--ocr` for a
 single-threaded Tesseract pass on cited pages with missing text. This
-requires local Tesseract with English data. A conflicting printed amount
-blocks OCR recovery even for an amount stored as a string. Repeated
-matches require a unique printing on the same line as a sibling in that
-row. A tie stays unresolved. Nulls, booleans and generated page indices
-are skipped. A box is a location candidate. The replay cannot rule out
-overlaid content or establish that the original reading is correct.
+requires local Tesseract with English data. Numeric matches use a decimal
+point and optional comma thousands separators. The check for conflicting
+printed amounts also considers a decimal comma and dot thousands separators,
+including for amounts stored as strings. This extra interpretation can
+only prevent an OCR retry. It cannot establish a numeric match.
+
+Repeated matches require a unique printing on the same line as a sibling
+in that row. A tie stays unresolved. Nulls, booleans and generated page
+indices are skipped. A box is a location candidate. The replay cannot
+rule out overlaid content or establish that the original reading is correct.
 
 A successful service-pilot replay writes `prediction.json` and
 `grounding.json`. A successful visual replay writes a new compressed

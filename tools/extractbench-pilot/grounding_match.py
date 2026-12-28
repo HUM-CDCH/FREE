@@ -45,6 +45,7 @@ def lines_by_position(words):
         yield sorted(line, key=lambda w: w.left)
 
 
+SWAP_SEPARATORS = str.maketrans(".,", ",.")
 NUMERIC_PART = re.compile(r"[\d$€£¥()+−–—%.,/:_-]+")
 
 
@@ -71,10 +72,20 @@ def join_numeric_parts(words):
     return stream
 
 
+def ocr_magnitudes(value):
+    """Either decimal convention can veto a second reading. Use number() directly for numeric matches."""
+    if not isinstance(value, str):
+        yield Decimal(str(value)).copy_abs()
+        return
+    compact = "".join(value.split())
+    for form in {compact, compact.translate(SWAP_SEPARATORS)}:
+        if (amount := number(form)) is not None:
+            yield amount.copy_abs()
+
+
 def magnitudes(text):
     """A lossy OCR pass can drop a sign, detach a fragment or split off the cents."""
-    if " " in text and (combined := number(text.replace(" ", ""))) is not None:
-        yield combined.copy_abs()
+    yield from ocr_magnitudes(text)
     for token in re.findall(r"\d+(?:,\d{3})*(?:\.\d+)?|\.\d+", text):
         whole, dot, fraction = token.partition(".")
         for piece in {token, whole, dot + fraction, fraction}:
@@ -167,8 +178,6 @@ def locate(values, words, anchors):
     for path, group in options.items():
         if group:
             continue
-        value = values[path]
-        amount = number("".join(value.split())) if isinstance(value, str) else Decimal(str(value))
-        if amount is None or amount.copy_abs() not in printed:
+        if printed.isdisjoint(ocr_magnitudes(values[path])):
             missing.add(path)
     return matches, missing
