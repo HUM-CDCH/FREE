@@ -1491,16 +1491,17 @@ export async function resolveBatchEstimateInput(input: {
     })
   const method = accountMethod(storedConfig, input.strategy)
   if (!input.force) {
-    const selId = batchSelectionId({
+    const selection = {
       projectContextId: input.projectContextId,
       schemaRevisionId: input.schemaRevisionId,
       strategy: input.strategy,
       sourceDocumentIds: input.sourceDocumentIds,
       method,
-    })
+    }
+    const selId = batchSelectionId(selection)
     const checkSelection =
       input.selectionExists ??
-      ((projectId: string, selectionId: string) => batchSelectionExists(defaultDb, projectId, selectionId))
+      ((projectId: string, selectionId: string) => batchSelectionExists(defaultDb, projectId, selectionId, selection))
     const replayed = await checkSelection(input.projectContextId, selId).catch((cause) => {
       throw persistenceUnavailable(cause)
     })

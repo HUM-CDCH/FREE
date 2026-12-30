@@ -412,6 +412,24 @@ function SchemaPanel({
               </div>
             </div>
           )}
+          {ready && !editorReadOnly && snap.noteRewrites?.length > 0 && (
+            <section aria-label="Suggested field notes" className="mb-3 space-y-3 rounded-md border border-line p-3 text-compact">
+              <h3 className="m-0 font-semibold">Suggested field notes</h3>
+              <p>Your notes stay in use until you accept a suggestion.</p>
+              {snap.noteRewrites.map(rewrite => (
+                <fieldset key={rewrite.id} className="min-w-0 space-y-2 border-0 p-0 [overflow-wrap:anywhere]"
+                  disabled={Boolean(snap.useBlockedReason) || snap.save?.status === 'conflict'}>
+                  <legend className="font-semibold">{rewrite.path.join(' › ')}</legend>
+                  <p className="whitespace-pre-wrap"><strong>Current</strong> {rewrite.original}</p>
+                  <p className="whitespace-pre-wrap"><strong>Suggested</strong> {rewrite.proposed}</p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button onClick={() => schema.resolveNoteRewrite(rewrite, 'discard')}>Keep my note</Button>
+                    <Button variant="positive" onClick={() => schema.resolveNoteRewrite(rewrite, 'accept')}>Accept suggestion</Button>
+                  </div>
+                </fieldset>
+              ))}
+            </section>
+          )}
           {ready && snap.generating && (
             <div className="mb-3 flex items-center justify-between gap-3 rounded-md border border-amber-300 bg-amber-50 px-3 py-2" role="status">
               <p className="text-compact text-ink">

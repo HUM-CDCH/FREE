@@ -5,7 +5,7 @@ import { COMPONENT_KINDS, OCR_MODEL_LABELS, OCR_MODELS, models, ocrModelKind, ty
 import type { ComponentInventory, ComponentKind, Status } from '../src/preparation.ts'
 import { fallbackInventory, formatBytes } from './SetupWizard.tsx'
 import { call } from './native.ts'
-import { useSession, type DesktopSource } from './session.ts'
+import { useSession, type DesktopSource, type pdfReadingSettings } from './session.ts'
 
 const LABELS: Record<ComponentKind, string> = {
   layout: 'Layout · Heron-101',
@@ -20,7 +20,7 @@ const LABELS: Record<ComponentKind, string> = {
 
 const PURPOSE: Record<ComponentKind, string> = {
   layout: 'Docling uses Heron-101 to read text and page layout.',
-  table: 'Optional. Read cells in text-based PDF tables locally. Reprocess existing PDFs to use it.',
+  table: 'Reads cells in text-based tables automatically when installed. Reprocess existing PDFs to use it.',
   embedding: 'Optional. Flag unusual values for review on this computer using the CPU.',
   support: 'Optional. Check Catalog values against their source passages locally using the CPU.',
   surya: 'Surya 2 reads scans and missing text locally (recommended OCR engine).',
@@ -61,6 +61,43 @@ export function ocrEngineOptions(inventory: readonly ComponentInventory[]) {
       installed,
     }
   })
+}
+
+export function PdfReadingControls({
+  inventory, reading, onOcrChange, onModelChange,
+}: {
+  inventory: readonly ComponentInventory[]
+  reading: ReturnType<typeof pdfReadingSettings>
+  onOcrChange: (enabled: boolean) => void
+  onModelChange: (model: OcrModel) => void
+}) {
+  const options = ocrEngineOptions(inventory)
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="flex cursor-pointer items-center gap-1.5">
+          <input type="checkbox" className="accent-accent" checked={reading.ocr}
+            onChange={event => onOcrChange(event.target.checked)} />
+          Local OCR
+        </label>
+        {(reading.ocr || options.some(option => option.installed)) && (
+          <select
+            aria-label="OCR model"
+            className="h-8 rounded-control border border-line-strong bg-surface px-2 text-compact text-ink"
+            value={reading.ocrModel}
+            onChange={event => onModelChange(event.target.value as OcrModel)}
+          >
+            {options.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
+          </select>
+        )}
+      </div>
+      {reading.missing.length > 0 && (
+        <p role="status" className="max-w-sm text-compact text-ink-muted">
+          Missing PDF models — {reading.missing.join(', ')}. Manage them in PDF models.
+        </p>
+      )}
+    </div>
+  )
 }
 
 export function shouldSuggestSuryaFallback(

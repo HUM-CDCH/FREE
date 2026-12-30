@@ -16,6 +16,7 @@ export default function ProjectStatus({
   batch, summary, ...props
 }: ProjectStatusProps & { batch?: ProjectBatchActions | null }) {
   const [exporting, setExporting] = useState(false)
+  const canExport = (summary.exportableSourceDocumentCount ?? summary.reviewedSourceDocumentCount) > 0
   const exportButton = useRef<HTMLButtonElement>(null)
   return (
     <ProjectStatusView
@@ -34,8 +35,8 @@ export default function ProjectStatus({
               <Button variant={lead === 'review' ? 'positive' : 'secondary'} size="md" onClick={batch.review}>Review in grid</Button>
             )}
             <Button ref={exportButton} variant={lead === 'export' ? 'positive' : 'secondary'} size="md"
-              disabled={summary.reviewedSourceDocumentCount === 0} onClick={() => setExporting(true)}
-              title={summary.reviewedSourceDocumentCount === 0 ? 'Export once a document is reviewed' : 'Every reviewed document, in one file'}>
+              disabled={!canExport} onClick={() => setExporting(true)}
+              title={!canExport ? 'Export once a document is reviewed' : 'Every reviewed document, in one file'}>
               Export results…
             </Button>
           </>

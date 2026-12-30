@@ -36,7 +36,9 @@ import {
   probeProviderConnection,
   readBoundedText,
   resetTransportCapabilityCaches,
+  tokenize,
 } from '../src/transport.ts'
+import { SchemaAssistant } from '../src/schema-assistant.ts'
 import { start as startWorker } from '../src/worker.ts'
 import { Workspace } from '../src/workspace.ts'
 import { definition, fixture, legacyFixture } from './archive.mts'
@@ -384,6 +386,124 @@ test('Google Gemini: fixed host, strict model-ID rejecting / and .., x-goog-api-
   assert.equal(calls[4]!.body.generationConfig.responseJsonSchema, undefined)
 })
 
+test('NuExtract uses native template generation for direct and chat edits', async t => {
+  const target: Target = {
+    id: randomUUID(), provider: 'vllm', model: 'numind/NuExtract3-FP8', baseUrl: 'https://example.invalid/v1',
+    credential: 'none', contextTokens: 32_768, maxTokens: 8192,
+  }
+  const interaction = { ...target, id: randomUUID(), model: 'general' }
+  const bodies: any[] = []
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const body = JSON.parse(String(init.body))
+    bodies.push(body)
+    const result = body.model === interaction.model
+      ? { intent: 'edit', focus: null }
+      : { template: { _description: 'Article', title: 'string', year: 'integer' }, fieldDescriptions: [] }
+    return Response.json({
+      choices: [{ message: { role: 'assistant', content: JSON.stringify(result) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 120, completion_tokens: 40 },
+    })
+  })
+  const assistant = new SchemaAssistant({
+    documentMarkdown: () => ({ markdown: 'Title: Atlas, year 2000' }),
+    loadExtraction: () => { throw Error('unused') },
+    resolveTarget: role => role === 'schema' ? target : role === 'chat' ? interaction : undefined,
+    loadConnection: async t => ({
+      id: t.model, providerId: t.provider, baseUrl: t.baseUrl, contextTokens: t.contextTokens, maxTokens: t.maxTokens,
+    }),
+  })
+  for (const direct of [true, false]) {
+    const result = await assistant.editSchema({
+      projectId: randomUUID(), activeSourceRevisionId: randomUUID(), currentSchema: definition,
+      instruction: 'Add year', operationId: randomUUID(), direct,
+    })
+    assert.equal(result.status, 'proposed')
+    const payload = bodies.at(-1)
+    assert.equal(payload.model, target.model)
+    assert.deepEqual(payload.messages.map((item: any) => item.role), ['user'])
+    assert.match(payload.messages[0].content, /Add year/)
+    assert.match(payload.messages[0].content, /year 2000/)
+    assert.equal(payload.max_tokens, 8192)
+    assert.equal(payload.temperature, 0.2)
+    assert.deepEqual(payload.chat_template_kwargs, { mode: 'template-generation', enable_thinking: false })
+    assert.equal(payload.response_format, undefined)
+  }
+  assert.deepEqual(bodies.map(body => body.model), [target.model, interaction.model, target.model])
+})
+
+test('NuExtract uses the same native fields template for counting and dispatch, with no generic retry', async t => {
+  const config: ModelConfig = {
+    providerId: 'vllm', id: 'nuMind/NuExtract3-FP8', baseUrl: 'https://example.invalid/v1',
+    contextTokens: 32_768, maxTokens: 8192,
+  }
+  const request = {
+    ...SIMPLE_REQ,
+    schema: {
+      type: 'object', additionalProperties: false, required: ['items', 'quote', 'date', 'category'],
+      properties: {
+        items: { type: 'array', items: SIMPLE_SCHEMA },
+        quote: { type: ['string', 'null'] },
+        date: { type: ['string', 'null'], 'x-free-type': 'date' },
+        category: { type: ['string', 'null'], enum: ['A', 'B', null] },
+      },
+    },
+  }
+  const sent: any[] = []
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    sent.push(JSON.parse(String(init.body)))
+    if (String(url).endsWith('/tokenize')) return Response.json({ count: 40, max_model_len: 32_768 })
+    return Response.json({
+      choices: [{ message: { role: 'assistant', content: JSON.stringify({ items: [], quote: null, date: null, category: 'A' }) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 40, completion_tokens: 18 },
+    })
+  })
+  const signal = new AbortController().signal
+  await tokenize(config, { ...request, probe: false }, signal)
+  await complete(config, request)
+  const [count, body] = sent
+  assert.equal(count.add_generation_prompt, true)
+  assert.equal(body.temperature, 0)
+  assert.equal(body.max_tokens, request.max_tokens)
+  assert.deepEqual(count.messages, body.messages)
+  assert.deepEqual(body.messages, [{ role: 'user', content: request.user }])
+  assert.deepEqual(count.chat_template_kwargs, body.chat_template_kwargs)
+  assert.equal(body.chat_template_kwargs.instructions, request.system)
+  assert.equal(body.chat_template_kwargs.enable_thinking, false)
+  assert.deepEqual(JSON.parse(body.chat_template_kwargs.template), {
+    items: [{ title: 'string' }], quote: 'verbatim-string', date: 'verbatim-string', category: ['A', 'B'],
+  })
+  assert.equal(body.response_format, undefined)
+  const invalid = { ...SIMPLE_SCHEMA, properties: { title: { type: 'string', enum: ['A'] } } }
+  await assert.rejects(complete(config, { ...request, schema: invalid }), err =>
+    err instanceof Error && err.message === 'incompatible_schema' && isUnbilledFailure(err))
+  await assert.rejects(complete({ ...config, verifyBeforeDispatchSync() { throw Error('connection_changed') } }, request), /connection_changed/)
+  assert.equal(sent.length, 2)
+})
+
+test('NuExtract can read fields only alongside an explicitly chosen instruction model', async t => {
+  const { q } = fixture(t)
+  const conns = new Connections(q, 'native-roles', async () => { throw Error('unused') })
+  const baseUrl = 'https://example.invalid/v1'
+  const native = await conns.add({ provider: 'vllm', model: 'NuMind/NuExtract3-FP8', baseUrl })
+  const revision = conns.getConfigRevision()
+  assert.throws(() => conns.assign({ extract: native.id }), /reasoning_model_required/)
+  assert.equal(conns.getConfigRevision(), revision)
+  assert.equal(conns.effectiveRouteTarget('fields'), undefined)
+  const fields = { connectionId: native.id, modelId: native.model }
+  const apply = (reasoning: typeof fields | null) => conns.applyProviderConfig({
+    expectedConfigRevision: revision,
+    connections: [{ id: native.id, name: 'Lab', provider: 'vllm', baseUrl, hasKey: false }],
+    keys: [], removedKeys: [],
+    routes: { interaction: null, schemaSuggestion: null, fields, reasoning },
+  })
+  await assert.rejects(apply(null), /reasoning_model_required/)
+  await assert.rejects(apply(fields), /reasoning_model_required/)
+  assert.equal(conns.getConfigRevision(), revision)
+  await apply({ connectionId: native.id, modelId: 'instruction-model' })
+  assert.equal(conns.effectiveRouteTarget('fields')?.model, native.model)
+  assert.equal(conns.effectiveRouteTarget('reasoning')?.model, 'instruction-model')
+})
+
 test('vLLM: chat_template_kwargs enable_thinking:false, NuExtract template-generation single-user temperature:0.2 via suggestSchema, and post-submission timeout is unknown-outcome (not unbilled)', async (t) => {
   resetTransportCapabilityCaches()
   const bodies: any[] = []
@@ -601,7 +721,10 @@ process.stdout.write(JSON.stringify({
     maxTokens: 64_000,
     claudeAccountPin: pin,
   }
-  const reply = await complete(cfg, SIMPLE_REQ, undefined, undefined, undefined, fakeClaude)
+  let chunks = 0
+  const reply = await complete(cfg, { ...SIMPLE_REQ, onProviderData: () => { chunks++ } },
+    undefined, undefined, undefined, fakeClaude)
+  assert.ok(chunks > 0, 'a CLI response must extend the extraction inactivity clock')
   assert.equal(reply.text, JSON.stringify({ title: 'Atlante' }))
   assert.equal(reply.inputTokens, 50)
   assert.equal(reply.outputTokens, 14)
@@ -983,11 +1106,22 @@ process.stdout.write(JSON.stringify({
     'useStoredKey: true MUST refuse to send stored key to a different provider/baseUrl',
   )
 
-  // 5) providerConfigApply rejects unsupported Article non-source_spans settings & oversized Catalog budgets!
+  // Article preferences use the same coherent combinations as the Web editor.
+  for (const article of [
+    { context: 'bounded', context_tokens: 16384, overlap_passages: 1, grouping: 'structural' },
+    { grounding: 'off' }, { rendering: 'structured' }, { grounding: 'quoted', evidence_policy: 'schema' },
+    { grounding: 'spans', grounding_overflow: 'windows' }, loaded1.config.extractionSettings.article,
+  ]) {
+    await ws.call('providerConfigApply', {
+      expectedConfigRevision: conns.getConfigRevision(),
+      config: { ...loaded1.config, extractionSettings: { ...loaded1.config.extractionSettings, article } },
+      keys: [], removedKeys: [],
+    })
+  }
   for (const badArticle of [
     { reading: 'source_batch' },
-    { context: 'bounded', context_tokens: 16384 },
-    { grounding: 'off' },
+    { context: 'full', overlap_passages: 1 },
+    { grounding: 'off', grounding_overflow: 'windows' },
   ]) {
     await assert.rejects(
       () =>
@@ -7002,6 +7136,23 @@ test('P4R6-3, P4R6-6, P4R6-11, P4R6-12: restored job Change-inputs clean-restart
     'P4R6-6: legacy v7 batch hashed with unnormalized %3b digest MUST replay via compatibility lookup without new paid admission',
   )
   assert.equal(replayV7.batchExtraction.batchExtractionId, v7UnnormBatchId)
+
+  // Case (c): new PDF reading, canonical digest, original member still stores a legacy escaped URL.
+  const reread = await lib.reprocess(srcA.id, true)
+  assert.notEqual(reread.id, srcA.id)
+  const canonicalDigest = computeBatchSelectionDigest({
+    projectId: projA.id, schemaRevisionId: revA.id, strategy: 'CATALOG', sourceRevisionIds: [srcA.id],
+    options: batchOpts, targetId: idEscBatch, target: liveCanonBatchTarget, startPage: null, catalogConcurrency: 1,
+  })
+  q.write(() => {
+    q.db.prepare('UPDATE batch_extraction SET selectionDigest=? WHERE id=?').run(canonicalDigest, v7UnnormBatchId)
+  })
+  const historical = await wsA.call('openBatchExtraction', {
+    projectId: projA.id, schemaRevisionId: revA.id, strategy: 'CATALOG',
+    sourceDocumentIds: [srcA.documentId], target: liveCanonBatchTarget,
+  }) as { disposition: string; batchExtraction: { batchExtractionId: string } }
+  assert.equal(historical.disposition, 'replayed')
+  assert.equal(historical.batchExtraction.batchExtractionId, v7UnnormBatchId)
 
   // --- P4R6-11: `Invalid parameter response_format: json_schema name must match ^[A-Z]+$` MUST NOT trigger prompt-only fallback or poison capability cache ---
   resetTransportCapabilityCaches()

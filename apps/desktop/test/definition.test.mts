@@ -80,7 +80,11 @@ for (const [i, raw] of [
 
 test('validateExecutableDefinition enforces recordScope, leaf fields, non-empty groups, unique names, and forbidden keys', () => {
   assert.deepEqual(validateExecutableDefinition(definition), definition)
-  assert.deepEqual(validateExecutableDefinition(nested), { ...nested, recordDescription: 'Book' })
+  assert.throws(() => validateExecutableDefinition(nested), /invalid_extraction_method/)
+  const article = { ...nested, recordScope: 'document' as const }
+  assert.deepEqual(validateExecutableDefinition(article), { ...article, recordDescription: 'Book' })
+  const catalog = { ...nested, schemaNodes: nested.schemaNodes.slice(0, -1) }
+  assert.deepEqual(validateExecutableDefinition(catalog), { ...catalog, recordDescription: 'Book' })
 
   assert.throws(() => validateExecutableDefinition({ ...definition, recordScope: null }), /missing_scope/)
   assert.throws(() => validateExecutableDefinition({ ...definition, schemaNodes: [] }), /invalid_schema/)
@@ -190,6 +194,43 @@ function setupTemplate(t, options: { mode?: 'sample' | 'single' | 'batch'; schem
 
   return { lib, q, db, file, store, reviews, project, rev, runExtraction }
 }
+
+test('changing inputs on a finished run leaves a newer run on the same PDF untouched', t => {
+  const { runExtraction, q } = setupTemplate(t)
+  const older = runExtraction({ final: true })
+  const newer = q.admit(randomUUID(), { ...older.inputs, selectionId: randomUUID() })
+  const edit = q.stageSelection(older.id, q.get(older.id).controlVersion, {
+    ...older.inputs, selectionId: randomUUID(),
+  })
+  q.adoptSelection(older.id, edit.controlVersion, edit.selectionId, [])
+  assert.equal(q.get(older.id).state, 'paused')
+  assert.deepEqual(q.get(newer.id), newer)
+})
+
+test('discarded inputs no longer pin a template, pending and adopted selections still do', t => {
+  const { q, store, project, rev } = setupTemplate(t)
+  const make = (name: string) => store.initializeSchemaRevision({ projectId: project.id, name, definition: catalog })
+  const draft = make('Draft')
+  const job = q.admit(randomUUID(), {
+    projectId: project.id, sourceRevisionId: randomUUID(), schemaRevisionId: rev.id,
+    selectionId: randomUUID(), strategy: 'CATALOG', generation: 'g', model: 'm', schema: rev.definition,
+  })
+  const stage = (other: typeof rev) => q.stageSelection(job.id, q.get(job.id).controlVersion, {
+    ...job.inputs, selectionId: randomUUID(), schemaRevisionId: other.id, schema: other.definition,
+  })
+  const staged = stage(draft)
+  assert.throws(() => store.deleteExtractionSchema(draft.extractionSchemaId), /extraction_schema_has_extractions/)
+  q.durableCommand(job.id, { id: randomUUID(), action: 'discard', expectedVersion: staged.controlVersion })
+  const count = () => store.listExtractionSchemas(project.id).find(item => item.id === draft.extractionSchemaId)?.extractionCount
+  assert.equal(count(), 0)
+  store.deleteExtractionSchema(draft.extractionSchemaId)
+  assert.equal(q.selection(job.id, staged.selectionId), undefined)
+  const adopted = make('Adopted')
+  const next = stage(adopted)
+  q.adoptSelection(job.id, next.controlVersion, next.selectionId, [])
+  assert.throws(() => store.deleteExtractionSchema(adopted.extractionSchemaId), /extraction_schema_has_extractions/)
+  assert.throws(() => store.deleteExtractionSchema(rev.extractionSchemaId), /extraction_schema_has_extractions/)
+})
 
 test('DefinitionStore CRUD: multi-template list, revisions, idempotent init, optimistic concurrency, rename, delete guard', (t) => {
   const { q, lib } = fixture(t)
@@ -372,17 +413,35 @@ for (const mode of ['single', 'sample', 'batch'] as const) {
   })
 }
 
-test('first approval rejects review invalidated by subsequent correction after finalization', (t) => {
-  const { store, reviews, rev, runExtraction } = setupTemplate(t, { mode: 'single', withValue: true })
-  const job = runExtraction()
+test('first approval rejects review invalidated by subsequent correction after finalization', async (t) => {
+  const { store, lib, db, file, project, reviews, rev, runExtraction } = setupTemplate(t, { mode: 'single', withValue: true })
+  const source = await lib.importPDF(project.id, file)
+  const job = runExtraction({ sourceRevisionId: source.id })
   reviews.decide(job.id, 1, 0, 'val-1', { action: 'APPROVED' })
   reviews.finalize(job.id, 1, 1)
+  assert.equal(directory(db).projects[0]!.summary.reviewedSourceDocumentCount, 1)
   // Subsequent edit invalidates the finalized review until re-finalized.
   reviews.decide(job.id, 1, 1, 'val-1', { action: 'PENDING' })
+  assert.equal(directory(db).projects[0]!.summary.reviewedSourceDocumentCount, 0)
   assert.throws(() => store.stabiliseSchemaRevision(rev.id), /schema_not_ready_to_stabilise/)
 
   reviews.decide(job.id, 1, 2, 'val-1', { action: 'EDITED', value: 'Corrected' })
   reviews.finalize(job.id, 1, 3)
+  assert.equal(store.stabiliseSchemaRevision(rev.id).approved, true)
+})
+
+test('a finalized empty result is not a pilot, while a stopped and reviewed result with saved values is', t => {
+  const { db, store, reviews, rev, runExtraction, project } = setupTemplate(t)
+  const summary = () => directory(db).projects.find(item => item.id === project.id)!.summary
+  const empty = runExtraction()
+  reviews.finalize(empty.id, 1, 0)
+  assert.equal(summary().currentSchemaRevisionReviewed, false)
+  assert.throws(() => store.stabiliseSchemaRevision(rev.id), /schema_not_ready_to_stabilise/)
+  const kept = runExtraction({ withValue: true, final: false })
+  db.prepare("UPDATE job SET state='stopped',intent='STOP' WHERE id=?").run(kept.id)
+  reviews.decide(kept.id, 1, 0, 'val-1', { action: 'APPROVED' })
+  reviews.finalize(kept.id, 1, 1)
+  assert.equal(summary().currentSchemaRevisionReviewed, true)
   assert.equal(store.stabiliseSchemaRevision(rev.id).approved, true)
 })
 
@@ -400,12 +459,16 @@ for (const kind of [
     const { lib, db, store, reviews, project, rev, runExtraction } = setupTemplate(t, { mode: 'single' })
     const otherRev = store.initializeSchemaRevision({ projectId: project.id, definition: catalog })
     const j = runExtraction({
+      withValue: true,
       schemaRevisionId: kind === 'wrong revision' ? otherRev.id : rev.id,
       projectId: kind === 'wrong project' ? lib.create('Other').id : project.id,
       schema: kind === 'bad schema' ? { ...catalog, recordDescription: 'Changed' } : catalog,
       final: kind !== 'partial',
     })
-    if (kind !== 'partial') reviews.finalize(j.id, 1, 0)
+    if (kind !== 'partial') {
+      reviews.decide(j.id, 1, 0, 'val-1', { action: 'APPROVED' })
+      reviews.finalize(j.id, 1, 1)
+    }
     if (kind === 'without head') db.prepare('UPDATE job SET version=0 WHERE id=?').run(j.id)
     if (kind === 'different selection')
       db.prepare("UPDATE selection SET inputs=json_set(inputs,'$.selectionId','other') WHERE job=?").run(j.id)
@@ -480,7 +543,7 @@ test('directory returns stable documentId across reprocess and reflects finalize
   assert.notEqual(source2.id, source1.id)
 })
 
-test('directory does not let an unrelated unapproved draft mask an approved template and returns per-schema summaries', async (t) => {
+test('directory remembers the explicitly selected template, then falls back to the newest created draft', async (t) => {
   const { lib, db, file, store, reviews, project, rev: revA, runExtraction } = setupTemplate(t, { mode: 'single', withValue: true })
   const source1 = await lib.importPDF(project.id, file)
   // Create second template B AFTER A so B has a higher revision ordinal, and leave B unapproved.
@@ -496,10 +559,20 @@ test('directory does not let an unrelated unapproved draft mask an approved temp
   reviews.finalize(jobA.id, 1, 1)
   store.stabiliseSchemaRevision(revA.id)
 
-  // Template A's approved status MUST NOT be masked by unapproved draft B with higher ordinal.
   let dir = directory(db)
+  assert.equal(dir.projects[0].summary.currentSchemaRevisionId, revB.id)
+  assert.equal(dir.projects[0].summary.schemaStabilised, false)
+  assert.equal(dir.projects[0].summary.phase, 'pilot')
+  assert.equal(dir.projects[0].summary.lastActivityAt, store.getSchemaRevision(revA.id).stabilisedAt)
+  assert.ok(dir.recentActivity.some(e => e.kind === 'review_decisions_stored' && e.projectContextId === project.id))
+  assert.ok(dir.recentActivity.some(e => e.kind === 'schema_revision_appended' && e.projectContextName === project.name))
+  assert.ok(dir.recentActivity.some(e => e.kind === 'extraction_appended'))
+  assert.ok(dir.recentActivity.length <= 5 && dir.recentActivity.every((e, i) =>
+    !i || e.occurredAt <= dir.recentActivity[i - 1]!.occurredAt))
+  assert.throws(() => store.selectProjectTemplate(randomUUID(), revA.extractionSchemaId), /unknown_schema/)
+  store.selectProjectTemplate(project.id, revA.extractionSchemaId)
+  dir = directory(db)
   assert.equal(dir.projects[0].summary.currentSchemaRevisionId, revA.id)
-  assert.equal(dir.projects[0].summary.schemaStabilised, true)
   assert.equal(dir.projects[0].summary.phase, 'review')
   assert.equal(dir.projects[0].schemaSummaries?.length, 2)
   const summaryA = dir.projects[0].schemaSummaries!.find((s) => s.extractionSchemaId === revA.extractionSchemaId)!
@@ -513,8 +586,8 @@ test('directory does not let an unrelated unapproved draft mask an approved temp
   assert.equal(summaryB.pendingExtractionSourceDocumentCount, 1)
   assert.equal(summaryB.phase, 'pilot')
 
-  // Creating a third unapproved draft C after approving A still keeps A as the approved project status.
-  store.initializeSchemaRevision({
+  // Creating another draft preserves the explicit choice.
+  const revC = store.initializeSchemaRevision({
     projectId: project.id,
     name: 'Unapproved Draft C',
     definition: { ...catalog, recordDescription: 'Draft C' },
@@ -523,7 +596,12 @@ test('directory does not let an unrelated unapproved draft mask an approved temp
   assert.equal(dir.projects[0].summary.currentSchemaRevisionId, revA.id)
   assert.equal(dir.projects[0].summary.schemaStabilised, true)
 
-  // Now approve B later than A -> B becomes most recently approved.
+  // Deleting an explicitly selected template restores the creation-order fallback.
+  store.selectProjectTemplate(project.id, revC.extractionSchemaId)
+  assert.equal(directory(db).projects[0].summary.currentSchemaRevisionId, revC.id)
+  store.deleteExtractionSchema(revC.extractionSchemaId)
+  assert.equal(directory(db).projects[0].summary.currentSchemaRevisionId, revB.id)
+  // Now approve B.
   const jobB = runExtraction({ schemaRevisionId: revB.id, sourceRevisionId: source1.id, schema: revB.definition })
   reviews.decide(jobB.id, 1, 1, 'val-1', { action: 'APPROVED' })
   reviews.finalize(jobB.id, 1, 2)
@@ -532,7 +610,7 @@ test('directory does not let an unrelated unapproved draft mask an approved temp
   assert.equal(dir.projects[0].summary.currentSchemaRevisionId, revB.id)
   assert.equal(dir.projects[0].summary.schemaStabilised, true)
 
-  // Re-approving a new revision of A later than B selects A's new approved revision.
+  // Re-approving an earlier template leaves the chosen template alone.
   const revA2 = store.appendSchemaRevision({
     projectId: project.id,
     extractionSchemaId: revA.extractionSchemaId,
@@ -541,8 +619,10 @@ test('directory does not let an unrelated unapproved draft mask an approved temp
   })
   store.stabiliseSchemaRevision(revA2.id)
   dir = directory(db)
-  assert.equal(dir.projects[0].summary.currentSchemaRevisionId, revA2.id)
+  assert.equal(dir.projects[0].summary.currentSchemaRevisionId, revB.id)
   assert.equal(dir.projects[0].summary.schemaStabilised, true)
+  store.selectProjectTemplate(project.id, revA.extractionSchemaId)
+  assert.equal(directory(db).projects[0].summary.currentSchemaRevisionId, revA2.id)
 })
 
 test('stabiliseSchemaRevision validates executable schema on both first approval and sibling re-approval', (t) => {
@@ -748,6 +828,11 @@ test('schema definition size cap rejects definitions over 4 MiB with schema_too_
   assert.equal(store.listSchemaRevisions(initial.extractionSchemaId).length, 1)
 })
 
+function reviewArticleText(reviews: Reviews, jobId: string) {
+  const page = reviews.decide(jobId, 1, reviews.read(jobId, 1).revision, 'text', { action: 'APPROVED' })
+  reviews.finalize(jobId, 1, page.revision)
+}
+
 test('directory scopes pendingExtractionSourceDocumentCount per template so another template run does not mark a completed PDF pending again (#8)', async (t) => {
   const { q, lib, db, file } = fixture(t)
   const store = new DefinitionStore(q)
@@ -792,10 +877,13 @@ test('directory scopes pendingExtractionSourceDocumentCount per template so anot
       mode: 'single',
     })
     const claimed = q.claim()!
+    const node = rev.definition.schemaNodes[0]!
     q.publish(claimed, 1, {
       snapshot: {
-        values: [],
-        records: [{ title: 'Ok' }],
+        values: [{ id: 'text', recordId: 'article', fieldId: node.id, path: [node.name], modelValue: 'Ok',
+          selectionId: claimed.inputs.selectionId, schemaRevisionId: rev.id, processing: 'saved', grounding: 'ungrounded',
+          node, evidence: [], lineage: [] }],
+        records: [{ [node.name]: 'Ok' }],
         coverage: { processingComplete: true, sourceGeneration: source.generation },
       },
       answers: {},
@@ -805,7 +893,7 @@ test('directory scopes pendingExtractionSourceDocumentCount per template so anot
 
   // Complete & finalize Template A on PDF 1, then approve Template A.
   const jobA1 = runComplete(s1, revA)
-  reviews.finalize(jobA1.id, 1, 0)
+  reviewArticleText(reviews, jobA1.id)
   store.stabiliseSchemaRevision(revA.id)
 
   // Now run Template B on PDF 1 (globally newer job on PDF 1!).
@@ -865,10 +953,13 @@ test('Round 18 (#9 & #10): directory scopes reviewed/extracted counts to the def
       mode: 'single',
     })
     const claimed = q.claim()!
+    const node = rev.definition.schemaNodes[0]!
     q.publish(claimed, 1, {
       snapshot: {
-        values: [],
-        records: [{ title: 'Ok' }],
+        values: [{ id: 'text', recordId: 'article', fieldId: node.id, path: [node.name], modelValue: 'Ok',
+          selectionId: claimed.inputs.selectionId, schemaRevisionId: rev.id, processing: 'saved', grounding: 'ungrounded',
+          node, evidence: [], lineage: [] }],
+        records: [{ [node.name]: 'Ok' }],
         coverage: { processingComplete: true, sourceGeneration: source.generation },
       },
       answers: {},
@@ -880,14 +971,16 @@ test('Round 18 (#9 & #10): directory scopes reviewed/extracted counts to the def
   // First finalize a trial on revA R1, approve R1, then append revA R2, run unreviewed on R2, and approve R2 — or simply approve revA directly on DB
   // and run a newer unreviewed extraction on s1 under revA, then a newer reviewed trial under draft revB!
   const jobA1 = runComplete(project1.id, s1, revA)
-  reviews.finalize(jobA1.id, 1, 0)
+  reviewArticleText(reviews, jobA1.id)
   store.stabiliseSchemaRevision(revA.id)
   // Run a fresh unreviewed extraction under approved Template A (so Template A's latest extraction on s1 is unreviewed).
   runComplete(project1.id, s1, revA)
   // Now run and finalize a newer trial under draft Template B on the exact same PDF!
   const jobB1 = runComplete(project1.id, s1, revB)
-  reviews.finalize(jobB1.id, 1, 0)
+  reviewArticleText(reviews, jobB1.id)
 
+  assert.equal(directory(db).projects.find(p => p.id === project1.id)!.summary.defaultExtractionSchemaId, revB.extractionSchemaId)
+  store.selectProjectTemplate(project1.id, revA.extractionSchemaId)
   const dir1 = directory(db)
   const p1 = dir1.projects.find(p => p.id === project1.id)!
   assert.equal(p1.summary.defaultExtractionSchemaId, revA.extractionSchemaId)
@@ -904,7 +997,7 @@ test('Round 18 (#9 & #10): directory scopes reviewed/extracted counts to the def
   assert.equal(p1SumB.extractedSourceDocumentCount, 1)
   assert.equal(p1SumB.reviewedSourceDocumentCount, 1)
 
-  // #10: With no approved template, reviewed draft A ready for approval beats newer untouched draft B!
+  // A newer untouched draft remains the default after a different draft is reviewed.
   const project2 = lib.create('Reviewed Draft + Newer Untouched Draft')
   const s2 = await lib.importPDF(project2.id, file)
   const draftA = store.initializeSchemaRevision({
@@ -917,7 +1010,7 @@ test('Round 18 (#9 & #10): directory scopes reviewed/extracted counts to the def
     },
   })
   const jobDA = runComplete(project2.id, s2, draftA)
-  reviews.finalize(jobDA.id, 1, 0)
+  reviewArticleText(reviews, jobDA.id)
   const draftB = store.initializeSchemaRevision({
     projectId: project2.id,
     name: 'Newer Untouched Draft B',
@@ -930,21 +1023,17 @@ test('Round 18 (#9 & #10): directory scopes reviewed/extracted counts to the def
 
   const dir2 = directory(db)
   const p2 = dir2.projects.find(p => p.id === project2.id)!
-  assert.equal(
-    p2.summary.defaultExtractionSchemaId,
-    draftA.extractionSchemaId,
-    'defaultExtractionSchemaId MUST pick reviewed draft A over newer untouched draft B (#10)',
-  )
-  assert.equal(p2.summary.currentSchemaRevisionId, draftA.id)
-  assert.equal(p2.summary.phase, 'approve')
-  assert.equal(p2.summary.extractedSourceDocumentCount, 1)
-  assert.equal(p2.summary.reviewedSourceDocumentCount, 1)
+  assert.equal(p2.summary.defaultExtractionSchemaId, draftB.extractionSchemaId)
+  assert.equal(p2.summary.currentSchemaRevisionId, draftB.id)
+  assert.equal(p2.summary.phase, 'pilot')
+  assert.equal(p2.summary.extractedSourceDocumentCount, 0)
+  assert.equal(p2.summary.reviewedSourceDocumentCount, 0)
   const p2SumB = p2.schemaSummaries!.find(s => s.extractionSchemaId === draftB.extractionSchemaId)!
   assert.equal(p2SumB.phase, 'pilot')
   assert.equal(p2SumB.extractedSourceDocumentCount, 0)
   assert.equal(p2SumB.reviewedSourceDocumentCount, 0)
 
-  // Round 19 #10: listExtractionSchemas exposes latestRevisionOrdinal & latestRevisionCreatedAt matching directory()'s latest-revision tie-breaker!
+  // Editing an older template does not make it the newest creation.
   const project3 = lib.create('Edited Draft Tie-Break')
   await lib.importPDF(project3.id, file)
   const tieA = store.initializeSchemaRevision({
@@ -973,6 +1062,6 @@ test('Round 18 (#9 & #10): directory scopes reviewed/extracted counts to the def
   assert.equal(listedB.latestRevisionCreatedAt, tieB.createdAt)
   const dir3 = directory(db)
   const p3 = dir3.projects.find(p => p.id === project3.id)!
-  assert.equal(p3.summary.defaultExtractionSchemaId, tieA.extractionSchemaId)
-  assert.equal(p3.summary.currentSchemaRevisionId, tieA2.id)
+  assert.equal(p3.summary.defaultExtractionSchemaId, tieB.extractionSchemaId)
+  assert.equal(p3.summary.currentSchemaRevisionId, tieB.id)
 })

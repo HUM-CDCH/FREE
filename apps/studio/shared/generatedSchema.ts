@@ -24,12 +24,19 @@ export function normalizeSchemaDefinition(
   }
 }
 
-/** The writer can retain the original researcher notes before sending a compact template to
- * the editor. When adopting a template, only matching notes carry researcher provenance. */
+export type NoteRewrite = Readonly<{
+  id: string
+  path: readonly string[]
+  original: string
+  proposed: string
+}>
+
+/** Matching researcher notes survive generation verbatim. Keep proposed text outside
+ * the saved definition until the researcher explicitly chooses it. */
 export function reconcileGeneratedSchema(
   generated: SchemaDefinition,
   base: SchemaDefinition | null,
-  notes: 'retain' | 'match',
+  rewrites: NoteRewrite[],
 ): SchemaDefinition {
   if (!base) return normalizeSchemaDefinition(generated)
   const definition = normalizeSchemaDefinition({
@@ -41,14 +48,17 @@ export function reconcileGeneratedSchema(
   }
   for (const { path, node } of enumerateFieldPaths(definition.schemaNodes)) {
     const original = researcherNotes.get(JSON.stringify(path))
-    if (original && (notes === 'retain' || node.description?.trim() === original.trim())) {
-      if (notes === 'retain') node.description = original
-      delete node.descriptionSource
-    }
+    if (!original) continue
+    const proposed = node.description?.trim()
+    if (proposed && proposed !== original.trim()) rewrites.push({ id: node.id, path, original, proposed })
+    node.description = original
+    delete node.descriptionSource
   }
   return definition
 }
 
 export function generatedDefinition(template: unknown, notes: readonly FieldNote[], base: SchemaDefinition | null) {
-  return reconcileGeneratedSchema(templateToSchemaDefinition(template, notes), base, 'match')
+  const rewrites: NoteRewrite[] = []
+  const definition = reconcileGeneratedSchema(templateToSchemaDefinition(template, notes), base, rewrites)
+  return { definition, rewrites }
 }

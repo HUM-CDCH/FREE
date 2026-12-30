@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { strToU8, zipSync } from 'fflate'
 import { reading } from './reading.mts'
-import { fixture, definition } from './archive.mts'
+import { fixture, definition, restorePreV11Index } from './archive.mts'
 import { Connections, sameModelConfig } from '../src/connections.ts'
 import { Engine } from '../src/engine.ts'
 import { Library } from '../src/library.ts'
@@ -45,7 +45,15 @@ function start(
           1,
           {
             answers: {},
-            snapshot: { records: [{ title: 'Atlante' }], values: [], coverage: { processingComplete: true } },
+            snapshot: {
+              records: [{ title: 'Atlante' }],
+              values: [{
+                id: 'text', recordId: 'article', fieldId: 'one', path: ['title'], modelValue: 'Atlante',
+                selectionId: job.inputs.selectionId, schemaRevisionId: job.inputs.schemaRevisionId,
+                node: definition.schemaNodes[0], processing: 'saved', grounding: 'ungrounded', evidence: [], lineage: [],
+              }],
+              coverage: { processingComplete: true, sourceGeneration: job.inputs.generation },
+            },
           },
           true,
         ),
@@ -78,6 +86,12 @@ function start(
   )
   const call = (m, p = {}) => app.call(m, p)
   return { call, q, lib, file, root, c, engine, probes, starts, reviews, weightCalls }
+}
+async function approveTitle(call: ReturnType<typeof start>['call'], id: string) {
+  const page = await call('decide', {
+    id, version: 1, revision: 0, valueId: 'text', decision: { action: 'APPROVED' },
+  })
+  await call('finalize', { id, version: 1, revision: page.revision })
 }
 async function project(t, options?: Parameters<typeof start>[3]) {
   const service = start(t, undefined, undefined, options),
@@ -173,7 +187,7 @@ test('home lists the current source for each project without exposing its conten
   const [jobId] = await call('admit', request)
   await engine.idle()
   assert.equal((await summary()).phase, 'pilot')
-  await call('finalize', { id: jobId, version: 1, revision: 0 })
+  await approveTitle(call, jobId)
   assert.equal((await summary()).phase, 'approve')
   await call('stabiliseSchemaRevision', { schemaRevisionId: schemaId })
   assert.equal((await summary()).phase, 'review')
@@ -266,7 +280,7 @@ test('single/pilot before approval, finalised-review first approval, sibling re-
   // Unfinalized completion still blocks first approval and reports reviewed: false
   assert.equal((await call('state', { projectId })).jobs[0].reviewed, false)
   await assert.rejects(call('stabiliseSchemaRevision', { schemaRevisionId: schemaId }), /schema_not_ready_to_stabilise/)
-  await call('finalize', { id: ids[0], version: 1, revision: 0 })
+  await approveTitle(call, ids[0])
   assert.equal((await call('state', { projectId })).jobs[0].reviewed, true)
   const approved = await call('stabiliseSchemaRevision', { schemaRevisionId: schemaId })
   assert.equal(approved.approved, true)
@@ -971,6 +985,7 @@ test('recovered generation keeps notes, coverage and scope through v9 upgrade, b
       fieldDescriptions: [{ path: ['title'], description: 'Main heading' }],
     }), inputTokens: 10, outputTokens: 10 }),
   })
+  restorePreV11Index(q.db)
   q.db.exec('DROP TRIGGER retire_schema_operations; DROP TABLE schema_operation; PRAGMA user_version=9')
   migrate(q.db)
   assert.equal(q.db.prepare('PRAGMA user_version').get().user_version, CURRENT_VERSION)
@@ -1051,7 +1066,7 @@ test('recovery records neither a mismatched template nor a secret in a provider 
   assert.equal(q.db.prepare('SELECT count(*) n FROM schema_operation').get().n, 0)
 })
 
-test('PDF-grounded generateSchema (0 instructions + role fallback), schemaChat, editSchema, and proposeCorrections', async (t) => {
+test('PDF-grounded generateSchema (0 instructions + Assistant routing), schemaChat, editSchema, and proposeCorrections', async (t) => {
   const seenStages: Array<{ stage: string; model: string; user: string }> = []
   const replies: string[] = []
   const fakeSend: typeof complete = async (config, req) => {
@@ -1061,10 +1076,14 @@ test('PDF-grounded generateSchema (0 instructions + role fallback), schemaChat, 
     return { text: next, inputTokens: 10, outputTokens: 10 }
   }
   const { call, q, projectId, id: sourceId, file, target } = await project(t, { send: fakeSend })
-  // Assign ONLY extract so chat/schema verify role fallback (schema -> chat -> extract)
+  // A model that was assigned only to extraction cannot receive questions or template edits.
   await call('assign', { chat: null, schema: null, extract: target.id })
   const st = await call('state', { projectId })
-  assert.deepEqual(st.effectiveRoles, { chat: target.id, schema: target.id, extract: target.id })
+  assert.deepEqual(st.effectiveRoles, { chat: null, schema: null, extract: target.id })
+  await assert.rejects(call('schemaChat', { projectId, message: 'What is on page 1?', operationId: randomUUID() }), /connection_missing/)
+  assert.equal(seenStages.length, 0)
+  await call('assign', { chat: target.id, schema: null, extract: target.id })
+  assert.deepEqual((await call('state', { projectId })).effectiveRoles, { chat: target.id, schema: target.id, extract: target.id })
   assert.equal(st.roles.chat, undefined)
   assert.equal(st.roles.schema, undefined)
 
@@ -2121,7 +2140,7 @@ test('Workspace catches externally rotated remembered credentials on persistence
   assert.equal(generated.definition.recordDescription, 'Catalog entry')
 })
 
-test('Workspace proposeCorrections drops un-saveable whole-table proposals while individual cell decisions exist', async (t) => {
+test('Chat replaces cell decisions only on explicit save, with per-value concurrency checks', async (t) => {
   let replyJson = ''
   const { call, q, projectId, id: sourceId, target } = await project(t, {
     send: async () => ({ text: replyJson, inputTokens: 10, outputTokens: 10 }),
@@ -2209,20 +2228,23 @@ test('Workspace proposeCorrections drops un-saveable whole-table proposals while
     instruction: 'Reject the rows table and change title to Corrected title',
     operationId: randomUUID(),
   })
-  assert.equal(proposedWithCell.corrections.length, 1, 'cell-locked table MUST be omitted from saveable corrections')
-  assert.equal(proposedWithCell.corrections[0].valueId, titleValue.id)
-  assert.ok(
-    proposedWithCell.dropped.some((note: string) => note.includes('undo its cell decisions first.')),
-    `expected dropped note explaining cell decisions, got: ${JSON.stringify(proposedWithCell.dropped)}`,
-  )
+  assert.equal(proposedWithCell.corrections.length, 2)
+  const replacement = proposedWithCell.corrections.find((c: any) => c.valueId === tableValue.id)
+  assert.equal(replacement.expectedRevision, 1)
+  assert.match(replacement.reason, /replaces the individual cell decisions/)
+  assert.equal((await call('review', { id: jobId })).revision, page.revision)
+  const save = (expectedRevision: number) => call('durableSaveCorrection', {
+    id: jobId, valueId: tableValue.id, snapshotVersion: 1, action: 'REJECTED', expectedRevision,
+  })
+  await assert.rejects(async () => save(0), /revision_conflict/)
+  await save(replacement.expectedRevision)
+  page = await call('review', { id: jobId })
+  assert.equal(page.values.find((v: any) => v.id === tableValue.id)?.correction?.decision.action, 'REJECTED')
+  await assert.rejects(async () => save(replacement.expectedRevision), /revision_conflict/)
 
-  // Undo the individual cell decision -> whole-table rejection is now proposed AND saveable!
-  page = await call('decide', {
-    id: jobId,
-    version: page.version,
-    revision: page.revision,
-    valueId: tableValue.id,
-    decision: { action: 'PENDING', path: ['records', 0, 'rows', 0, 'year'] },
+  // A subsequent undo must also advance the revision used by new proposals.
+  await call('durableSaveCorrection', {
+    id: jobId, valueId: tableValue.id, snapshotVersion: 1, action: 'PENDING', expectedRevision: 2,
   })
   replyJson = JSON.stringify({
     items: [
@@ -2249,13 +2271,9 @@ test('Workspace proposeCorrections drops un-saveable whole-table proposals while
   assert.equal(proposedAfterUndo.corrections.length, 1)
   assert.equal(proposedAfterUndo.corrections[0].valueId, tableValue.id)
   assert.equal(proposedAfterUndo.corrections[0].action, 'REJECTED')
-  const saved = await call('decide', {
-    id: jobId,
-    version: page.version,
-    revision: page.revision,
-    valueId: tableValue.id,
-    decision: { action: 'REJECTED' },
-  })
+  assert.equal(proposedAfterUndo.corrections[0].expectedRevision, 3)
+  await save(3)
+  const saved = await call('review', { id: jobId })
   assert.equal(saved.values.find((v: any) => v.id === tableValue.id)?.correction?.decision.action, 'REJECTED')
 })
 
@@ -3308,7 +3326,7 @@ test('Workspace admit rejects superseded approved schema revisions with stale_sc
   // Run single doc, finalize, and approve R1.
   const [singleId] = await call('admit', { ...request, mode: 'single' }) as string[]
   await engine.idle()
-  await call('finalize', { id: singleId, version: 1, revision: 0 })
+  await approveTitle(call, singleId)
   await call('stabiliseSchemaRevision', { schemaRevisionId: schemaId })
 
   // Append unapproved R2 -> admitting R1 on batch/single/sample MUST reject with stale_schema.

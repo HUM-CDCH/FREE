@@ -17,7 +17,7 @@ import ProjectTemplates from '../../studio/src/projectContexts/ProjectTemplates'
 import { desktopDurableApi } from './desktopDurableApi.ts'
 import { desktopProjectApi } from './desktopProjectApi.ts'
 import { defaultSchemaName, UNTITLED_SCHEMA_NAME } from '../../studio/src/schemaNames'
-import { Button, DeleteDialog } from '../../studio/src/ui'
+import { Button, DeleteSourceDialog } from '../../studio/src/ui'
 import type { NavigableRoute, ProjectResource } from '../../studio/src/projectNavigation'
 import { extractionSchemaNameLimit } from '../../studio/shared/schemaRevision.contract'
 import { desktopPreviewWorkbook } from './desktopChat.ts'
@@ -26,7 +26,7 @@ import {
   listDesktopExtractionSchemas,
 } from './desktopSchema.ts'
 import { call } from './native.ts'
-import { isCurrentExtraction, phaseOf, preferredTemplate, summaryForHead, templateMetrics, type TemplateJob } from '../src/template-progress.ts'
+import { isCurrentExtraction, phaseOf, summaryForHead, templateMetrics, type TemplateJob } from '../src/template-progress.ts'
 import {
   destination,
   errorCodeOf,
@@ -89,8 +89,6 @@ type Props = Pick<ComponentProps<typeof BatchExtractionsPanel>,
   getNavLocation?: () => ProjectNavLocation
   /** Opens a template in a document's Template editor. */
   onOpenTemplate: (extractionSchemaId: string, origin?: ProjectNavLocation) => void
-  /** Admits a post-approval batch extraction over the pending project PDFs. */
-  onRunBatch: (schemaRevisionId: string, sourceRevisionIds: readonly string[]) => Promise<void>
   onStopJob?: (jobId: string) => Promise<unknown>
   onHome: () => void
   onImport: () => void
@@ -102,7 +100,7 @@ type Props = Pick<ComponentProps<typeof BatchExtractionsPanel>,
   resource?: ProjectResource
   onNavigate?: (next: NavigableRoute, replace?: boolean) => void
   ingestions?: readonly SourceIngestion[]
-  onRetryIngestion?: (workflowId: string) => Promise<void>
+  onRetryIngestion?: (workflowId: string, useCurrentSettings?: boolean) => Promise<void>
   onDismissIngestion?: (workflowId: string) => Promise<void>
   onDeleteSource?: (sourceDocumentId: string) => Promise<void>
   onDownloadSource?: (sourceDocumentId: string, name: string) => Promise<void>
@@ -152,9 +150,7 @@ export function defaultTemplateHintsForProject(
 
 /**
  * Resolves the active template for project-level status and batch extraction.
- * Honors explicit researcher selection first; otherwise matches Home (`directory.ts`) priority:
- * authoritative default template / head revision -> latest approved template -> reviewed draft ready
- * for approval -> newest untouched draft.
+ * Use an explicit selection, then the directory preference, then the newest template by creation.
  */
 export function resolveSelectedProjectTemplate(
   schemas: readonly DesktopExtractionSchemaSummary[],
@@ -173,27 +169,10 @@ export function resolveSelectedProjectTemplate(
     const matched = schemas.find(item => item.latestRevisionId === hints.currentSchemaRevisionId)
     if (matched) return matched
   }
-  const isReviewed = (schema: DesktopExtractionSchemaSummary): boolean => {
-    if (hints?.reviewedSchemaIds?.has(schema.id)) return true
-    if (!schema.latestStabilisedAt && schema.hasStabilisedRevision) return true
-    if (schema.latestRevisionId && hints?.jobs) {
-      return hints.jobs.some(
-        job =>
-          job.state === 'complete'
-          && job.version > 0
-          && Boolean(job.reviewed)
-          && job.inputs.schemaRevisionId === schema.latestRevisionId,
-      )
-    }
-    return false
-  }
-  return preferredTemplate(schemas, schema => ({
-    approved: Boolean(schema.latestStabilisedAt),
-    stabilisedAt: schema.latestStabilisedAt,
-    reviewed: !schema.latestStabilisedAt && isReviewed(schema),
-    ordinal: schema.latestRevisionOrdinal ?? undefined,
-    createdAt: schema.latestRevisionCreatedAt ?? schema.latestCreatedAt ?? schema.createdAt,
-  }))
+  // The backend supplies creation-descending order, including for equal timestamps.
+  return schemas.reduce<DesktopExtractionSchemaSummary | null>(
+    (best, item) => !best || item.createdAt > best.createdAt ? item : best, null,
+  )
 }
 
 /** Newer jobs carry the template ID. Historical jobs carry only a revision. */
@@ -241,6 +220,14 @@ export function projectSummaryForTemplate(
   if (!selectedSchema) return baseSummary
   const currentSchemaRevisionId = selectedSchema.latestRevisionId
   const schemaStabilised = Boolean(selectedSchema.latestStabilisedAt)
+  const { jobs: templateJobs, newest } = jobsForTemplate(data, selectedSchema.id, currentSchemaRevisionId)
+  const lead = stoppableActiveBatchJobs(templateJobs)[0]
+  const batchId = lead && (lead.inputs.batchId ?? lead.id)
+  const members = batchId ? templateJobs.filter(job => (job.inputs.batchId ?? job.id) === batchId) : []
+  const runningBatch = batchId ? {
+    batchId, memberCount: members.length,
+    completedMemberCount: members.filter(job => job.state === 'complete').length,
+  } : null
   // Prefer the same directory snapshot as Home. Local jobs are still needed for
   // a just-created or newly approved revision before the next refresh arrives.
   const status = data.projects?.find(project => project.id === selectedSchema.projectContextId)
@@ -251,9 +238,9 @@ export function projectSummaryForTemplate(
   if (status) return {
     ...baseSummary,
     ...summaryForHead(status),
+    runningBatch,
     extractionCount: selectedSchema.extractionCount,
   }
-  const { jobs: templateJobs, newest } = jobsForTemplate(data, selectedSchema.id, currentSchemaRevisionId)
   const currentSchemaRevisionReviewed = Boolean(
     (!schemaStabilised && selectedSchema.hasStabilisedRevision)
     || (
@@ -277,8 +264,14 @@ export function projectSummaryForTemplate(
     ...baseSummary,
     phase,
     extractionCount: templateJobs.length,
+    runningBatch,
     extractedSourceDocumentCount: metrics.extracted,
     reviewedSourceDocumentCount: metrics.reviewed,
+    hasStabilisedSibling: selectedSchema.hasStabilisedRevision,
+    exportableSourceDocumentCount: currentSchemaRevisionId === baseSummary.currentSchemaRevisionId
+      ? baseSummary.exportableSourceDocumentCount ?? metrics.reviewed
+      : new Set(templateJobs.filter(job => job.reviewed && job.inputs.schemaRevisionId === currentSchemaRevisionId)
+        .map(job => job.documentId)).size,
     staleSourceDocumentCount: metrics.stale,
     currentSchemaRevisionId,
     schemaStabilised,
@@ -322,7 +315,7 @@ export function pendingExtractSource(
 
 /**
  * Returns every project PDF that still needs batch extraction on the approved `schemaRevisionId`
- * (excluding PDFs that already have a non-terminal extraction open), inspecting each PDF's newest
+ * by inspecting each PDF's newest
  * extraction belonging to the selected template rather than unrelated templates.
  */
 export function pendingBatchSources(
@@ -341,13 +334,8 @@ export function pendingBatchSources(
     ?? null
   const { newest } = jobsForTemplate(data, resolvedSchemaId, schemaRevisionId)
   return data.sources.filter(source =>
-    !hasOpenJob(data.jobs, source.id) && !isCurrentExtraction(newest.get(source.documentId), source.id, schemaRevisionId),
+    !isCurrentExtraction(newest.get(source.documentId), source.id, schemaRevisionId),
   )
-}
-
-/** Caps project-level Run extraction submissions to the 50-document batch limit. */
-export function sliceBatchRunSources<T>(sources: readonly T[]): T[] {
-  return sources.slice(0, BATCH_EXTRACTION_SELECTION_LIMIT)
 }
 
 function fallbackSchemaSummaries(
@@ -386,7 +374,6 @@ export default function Project({
   openDocument,
   getNavLocation,
   onOpenTemplate,
-  onRunBatch,
   onStopJob,
   onHome,
   onImport,
@@ -442,7 +429,6 @@ export default function Project({
     selectSchema(id)
   }
   const runsTrigger = useRef<HTMLButtonElement>(null)
-  const [batchBusy, setBatchBusy] = useState(false)
   const [stoppingBatch, setStoppingBatch] = useState(false)
   const [batchError, setBatchError] = useState<string | null>(null)
 
@@ -507,29 +493,15 @@ export default function Project({
   const effectiveSummary = projectSummaryForTemplate(project.summary, data, activeSchema)
   const approvedRevisionId = effectiveSummary.schemaStabilised ? effectiveSummary.currentSchemaRevisionId : null
   const batchSources = pendingBatchSources(data, approvedRevisionId, activeSchema?.id ?? null)
-  const activeBatchJobs = stoppableActiveBatchJobs(data.jobs)
-
-  async function startBatch() {
-    if (batchBusy || !approvedRevisionId || !batchSources.length) return
-    const batchSlice = sliceBatchRunSources(batchSources)
-    setBatchBusy(true)
-    setBatchError(null)
-    try {
-      await onRunBatch(approvedRevisionId, batchSlice.map(s => s.id))
-      showRuns()
-    } catch (reason) {
-      setBatchError(explainDesktopError(reason))
-    } finally {
-      setBatchBusy(false)
-    }
-  }
+  const activeBatchId = effectiveSummary.runningBatch?.batchId
+  const activeBatchJobs = activeBatchId ? stoppableActiveBatchJobs(data.jobs, activeBatchId) : []
 
   async function stopProjectBatch() {
     if (stoppingBatch || activeBatchJobs.length === 0) return
     setStoppingBatch(true)
     setBatchError(null)
     try {
-      await stopActiveBatchJobs(data.jobs, onStopJob ?? (id => call('control', { id, intent: 'STOP' })))
+      await stopActiveBatchJobs(activeBatchJobs, onStopJob ?? (id => call('control', { id, intent: 'STOP' })))
     } catch (reason) {
       setBatchError(explainDesktopError(reason))
     } finally {
@@ -549,7 +521,7 @@ export default function Project({
     if (nextGuided) setGuidedRequest(nextGuided)
     handleTabChange('extractions')
     runsTrigger.current?.focus()
-    requestAnimationFrame(() => runsTrigger.current?.scrollIntoView({ block: 'start' }))
+    window.requestAnimationFrame(() => runsTrigger.current?.scrollIntoView?.({ block: 'start' }))
   }
 
   async function handleDownloadSource(sourceDocumentId: string, name: string) {
@@ -788,7 +760,7 @@ export default function Project({
     batchApi
     && durableApi
     && effectiveSummary.currentSchemaRevisionId
-    && effectiveSummary.reviewedSourceDocumentCount > 0,
+    && (effectiveSummary.exportableSourceDocumentCount ?? effectiveSummary.reviewedSourceDocumentCount) > 0,
   )
 
   const importSummary = parsingSummary(visibleIngestions, nowMs)
@@ -801,6 +773,7 @@ export default function Project({
         if (onRetryIngestion) await onRetryIngestion(id)
         else await projectApi?.retrySourceIngestion(projectId, id)
       }}
+      onRetryWithSettings={onRetryIngestion ? id => onRetryIngestion(id, true) : undefined}
       onDismiss={async id => {
         if (onDismissIngestion) await onDismissIngestion(id)
         else await projectApi?.dismissSourceIngestion(projectId, id)
@@ -839,9 +812,12 @@ export default function Project({
         }
         summary={{
           ...effectiveSummary,
-          lastActivityAt: project.createdAt ?? new Date(0).toISOString(),
+          lastActivityAt: effectiveSummary.lastActivityAt ?? project.createdAt ?? new Date(0).toISOString(),
         }}
+        activeTemplateId={activeSchema?.id}
+        onSelectTemplate={selectSchemaByUser}
         guidedRequest={guidedRequest}
+        guidedBatchSourceIds={batchSources.map(source => source.documentId)}
         onGuidedRequestHandled={handleGuidedRequestHandled}
         onNavigate={handleBatchNavigate}
         onProgressChange={handleBatchProgressChange}
@@ -872,12 +848,10 @@ export default function Project({
             controls: (workflow, lead) => (
               <>
                 {lead === 'extract' && approvedRevisionId && batchSources.length > 0 ? (
-                  <Button variant="positive" size="md" disabled={batchBusy || Boolean(workflow.waiting)} onClick={() => void startBatch()}>
-                    {batchBusy
-                      ? 'Starting batch…'
-                      : batchSources.length > BATCH_EXTRACTION_SELECTION_LIMIT
-                        ? `Run on first ${BATCH_EXTRACTION_SELECTION_LIMIT} pending PDFs`
-                        : 'Run extraction'}
+                  <Button variant="positive" size="md" disabled={Boolean(workflow.waiting)} onClick={() => showRuns('batch')}>
+                    {batchSources.length > BATCH_EXTRACTION_SELECTION_LIMIT
+                      ? `Select first ${BATCH_EXTRACTION_SELECTION_LIMIT} of ${batchSources.length} pending PDFs`
+                      : `Extract ${batchSources.length} ${batchSources.length === 1 ? 'document' : 'documents'}`}
                   </Button>
                 ) : null}
                 {(workflow.next?.step === 'review' || effectiveSummary.reviewedSourceDocumentCount < effectiveSummary.extractedSourceDocumentCount) && (
@@ -923,9 +897,9 @@ export default function Project({
             />
           )}
           {activeBatchJobs.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-line bg-canvas px-3 py-2 text-compact text-ink-muted">
+            <div key={activeBatchId} className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-line bg-canvas px-3 py-2 text-compact text-ink-muted">
               <span>
-                Batch extraction active ({activeBatchJobs.length} {activeBatchJobs.length === 1 ? 'document' : 'documents'} running or queued)
+                {activeSchema?.name} · Batch {activeBatchId?.slice(0, 8)} · Batch extraction active ({activeBatchJobs.length} {activeBatchJobs.length === 1 ? 'document' : 'documents'} running or queued)
               </span>
               <Button
                 variant="outline-danger"
@@ -949,7 +923,7 @@ export default function Project({
                 >
                   {schemas.map(schema => (
                     <option key={schema.id} value={schema.id}>
-                      {schema.name}{schema.latestStabilisedAt ? ' (Approved)' : ' (Draft)'}
+                      {schema.name}{schema.latestStabilisedAt ? ' (Approved)' : ' (Draft)'} · v{schema.latestRevisionNumber}
                     </option>
                   ))}
                 </select>
@@ -1008,13 +982,8 @@ export default function Project({
       runs={resolvedRuns}
     >
       {deletingSource && (
-        <DeleteDialog
-          title="Delete Source Document"
-          description={
-            <span className="[overflow-wrap:anywhere]">
-              Deleting “{deletingSource.name}” permanently removes its local copy, extractions, and reviews. This cannot be undone.
-            </span>
-          }
+        <DeleteSourceDialog
+          name={deletingSource.name}
           onConfirm={async () => {
             try {
               if (onDeleteSource) {

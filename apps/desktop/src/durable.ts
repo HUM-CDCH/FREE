@@ -1083,7 +1083,7 @@ export class DurableStore {
     }
   }
 
-  private documentWindow(projectId: string, sourceDocumentId: string) {
+  private documentWindow(projectId: string, sourceDocumentId: string, before?: string) {
     const owns = this.q.db
       .prepare('SELECT 1 FROM document WHERE id=? AND projectId=?')
       .get(sourceDocumentId, projectId)
@@ -1104,10 +1104,13 @@ export class DurableStore {
          JOIN source_revision r ON r.id = j.source
          JOIN selection s ON s.job = j.id AND s.id = j.selection
          WHERE j.project=? AND r.documentId=?
+           AND (? IS NULL OR (j.createdAt, j.rowid) < (
+             SELECT b.createdAt, b.rowid FROM job b JOIN source_revision br ON br.id = b.source
+             WHERE b.project=j.project AND br.documentId=r.documentId AND b.id=?))
          ORDER BY j.createdAt DESC, j.rowid DESC
          LIMIT ?`,
       )
-      .all(projectId, sourceDocumentId, DOCUMENT_HISTORY_LIMIT + 1)
+      .all(projectId, sourceDocumentId, before ?? null, before ?? null, DOCUMENT_HISTORY_LIMIT + 1)
 
     const truncated = rows.length > DOCUMENT_HISTORY_LIMIT
     const shown = rows.slice(0, DOCUMENT_HISTORY_LIMIT).map(row => {
@@ -1133,17 +1136,20 @@ export class DurableStore {
 
   /** Match Studio's loadDocumentExtractions across every source revision. A later edit can make
    * the live result unreviewed without invalidating the explicit result/decision pair. */
-  latestReviewedByDocument(projectId: string) {
+  latestReviewedByDocument(projectId: string, extractionSchemaId: string) {
     const rows = this.q.db.prepare(`
       SELECT documentId, extractionId, sourceRevisionId, version, revision FROM (
         SELECT r.documentId, j.id AS extractionId, j.source AS sourceRevisionId, f.version, f.revision,
           row_number() OVER (PARTITION BY r.documentId
             ORDER BY f.createdAt DESC, j.createdAt DESC, j.id DESC, f.rowid DESC) AS position
         FROM finalization f JOIN job j ON j.id=f.job
+        JOIN checkpoint c ON c.job=f.job AND c.version=f.version
+        JOIN selection s ON s.job=f.job AND s.id=c.selection
+        JOIN schema_revision sr ON sr.id=s.inputs->>'schemaRevisionId' AND sr.projectId=j.project
         JOIN source_revision r ON r.id=j.source
         JOIN document d ON d.id=r.documentId AND d.projectId=j.project
-        WHERE j.project=?
-      ) WHERE position=1`).all(projectId)
+        WHERE j.project=? AND sr.extractionSchemaId=?
+      ) WHERE position=1`).all(projectId, extractionSchemaId)
     return new Map(rows.map(row => [String(row.documentId), {
       extractionId: String(row.extractionId),
       sourceRepresentationRevisionId: String(row.sourceRevisionId),
@@ -1151,8 +1157,8 @@ export class DurableStore {
     }]))
   }
 
-  documentHistory(projectId: string, sourceDocumentId: string): DocumentHistory {
-    const { truncated, shown } = this.documentWindow(projectId, sourceDocumentId)
+  documentHistory(projectId: string, sourceDocumentId: string, before?: string): DocumentHistory {
+    const { truncated, shown } = this.documentWindow(projectId, sourceDocumentId, before)
     if (!shown.length) return documentHistoryResponseSchema.parse({ truncated, extractions: [] })
 
     const ids = shown.map(r => r.id)
@@ -1160,17 +1166,19 @@ export class DurableStore {
 
     const selRows = this.q.db
       .prepare(
-        `SELECT s.job, s.id, sr.id AS schemaRevisionId, sr.revisionNumber
+        `SELECT s.job, s.id, sr.id AS schemaRevisionId, sr.revisionNumber, t.name AS templateName
          FROM selection s
          JOIN schema_revision sr ON sr.id = json_extract(s.inputs, '$.schemaRevisionId')
+         JOIN extraction_schema t ON t.id=sr.extractionSchemaId AND t.projectId=?
          WHERE s.job IN (${placeholders})`,
       )
-      .all(...ids)
-    const selMap = new Map<string, { schemaRevisionId: string; revisionNumber: number }>()
+      .all(projectId, ...ids)
+    const selMap = new Map<string, { schemaRevisionId: string; revisionNumber: number; templateName: string }>()
     for (const r of selRows) {
       selMap.set(`${String(r.job)}:${String(r.id)}`, {
         schemaRevisionId: String(r.schemaRevisionId),
         revisionNumber: Number(r.revisionNumber),
+        templateName: String(r.templateName),
       })
     }
 
@@ -1229,8 +1237,9 @@ export class DurableStore {
     sourceDocumentId: string,
     anchorExtractionId: string,
     valueId: string,
+    before?: string,
   ): ValueHistory {
-    const { truncated, shown } = this.documentWindow(projectId, sourceDocumentId)
+    const { truncated, shown } = this.documentWindow(projectId, sourceDocumentId, before)
     const anchorRow = this.q.db
       .prepare(
         `SELECT j.source FROM job j
@@ -1244,7 +1253,8 @@ export class DurableStore {
     const { same, untraceableRevisions } = valueHistoryWindow(shown, anchorSourceId, row => row.sourceRevisionId)
 
     const latestFeedback = this.projectFeedbackVersion(projectId)
-    const revNumStmt = this.q.db.prepare('SELECT revisionNumber FROM schema_revision WHERE id=?')
+    const revision = this.q.db.prepare(`SELECT r.revisionNumber, t.name FROM schema_revision r
+      JOIN extraction_schema t ON t.id=r.extractionSchemaId AND t.projectId=? WHERE r.id=?`)
 
     let unmatched = 0
     const readings: ValueHistory['readings'] = []
@@ -1259,7 +1269,7 @@ export class DurableStore {
         unmatched++
         continue
       }
-      const revRow = revNumStmt.get(value.schemaRevisionId)
+      const revRow = revision.get(projectId, value.schemaRevisionId)
       const revisionNumber = revRow ? Number(revRow.revisionNumber) : 1
       // Whole-value decisions only (slot === '[]', ADR 0049).
       const wholeCorrections = this.loadCorrectionsUpTo(row.id, latestFeedback, valueId).filter(
@@ -1271,12 +1281,13 @@ export class DurableStore {
         createdAt: row.createdAt,
         status: durableStatusOf({ state: row.state, intent: row.intent }),
         snapshotVersion: row.version,
-        ...historyReading(value, revisionNumber, latestWhole, legacyMatch(latestWhole, value)),
+        ...historyReading(value, revisionNumber, latestWhole, legacyMatch(latestWhole, value), revRow ? String(revRow.name) : undefined),
       })
     }
 
     return valueHistoryResponseSchema.parse({
       truncated,
+      ...(truncated ? { nextBefore: shown.at(-1)!.id } : {}),
       untraceableRevisions,
       unmatched,
       readings,

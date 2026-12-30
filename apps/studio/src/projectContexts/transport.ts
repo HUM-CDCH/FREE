@@ -6,6 +6,7 @@ import {
 import { authenticatedFetch } from '../auth/authenticatedFetch.ts'
 import type { z } from 'zod'
 import {
+  canonicalUuidSchema,
   documentReopenResponseSchema,
   documentSearchResponseSchema,
   projectContextErrorResponseSchema,
@@ -23,6 +24,7 @@ import {
   type SourceIngestionListing,
 } from '../../shared/sourceDocumentIngestion.contract'
 import type { SourceLayout } from '../sourceIngestionMachine'
+import { selectedTemplateId } from './activeTemplate'
 import { awaitPendingSchemaWrites } from '../schemaRevisions'
 
 export type ProjectContext = z.output<typeof projectContextListItemSchema>
@@ -263,9 +265,11 @@ export async function getDocumentReopenSnapshot(
   extractionId?: string,
 ): Promise<DocumentSnapshot> {
   await awaitPendingSchemaWrites(projectContextId, signal)
-  const query = extractionId
-    ? `?${new URLSearchParams({ extractionId })}`
-    : ''
+  const template = selectedTemplateId(projectContextId)
+  const params = new URLSearchParams()
+  if (extractionId) params.set('extractionId', extractionId)
+  else if (template && canonicalUuidSchema.safeParse(template).success) params.set('extractionSchemaId', template)
+  const query = params.size ? '?' + params.toString() : ''
   return request(
     `/api/project-contexts/${projectContextId}/source-documents/${sourceDocumentId}/reopen${query}`,
     documentReopenResponseSchema,

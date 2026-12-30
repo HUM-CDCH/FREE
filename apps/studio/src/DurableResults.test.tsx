@@ -399,7 +399,7 @@ it('shows stored methods with their input selections, and names unresolved effec
     ],
     plans:[{id:'first-plan',generation:1,stage:'unified-execution:0123456789abcdef',
       manifest:{selectionId:'first',execution:{method:null,prompt_version:11}}}],
-    snapshots:[],finalizations:[],captures:[],
+    snapshots:[],finalizations:[],captures:[{id:'metadata',selectionId:'first',output:{inputTokens:2}}],
   }
   vi.mocked(readDurableHistorySummary).mockResolvedValue(history as never)
   vi.mocked(readDurableHistory).mockResolvedValue(history as never)
@@ -413,6 +413,8 @@ it('shows stored methods with their input selections, and names unresolved effec
   expect(readDurableHistory).not.toHaveBeenCalled()
   openDetails(screen.getByText('Technical details (for audit)'))
   await screen.findByText('Input selection 1 · template schema-f')
+  expect(screen.getByText('Recorded request and output details')).toBeInTheDocument()
+  expect(screen.queryByText('Exact producing request and output')).not.toBeInTheDocument()
   for (const ordinal of [1,2,3]) {
     const selection=screen.getByText(new RegExp(`^Input selection ${ordinal} · template `)).closest('details')!
     selection.open=true;fireEvent(selection,new Event('toggle'))
@@ -1420,6 +1422,40 @@ it('updates the live rail and JSON export to reviewed immediately after Mark as 
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
   }
+})
+
+it('hides live pending controls and input commands on a named cut until returning to live results', async () => {
+  const historical={...reviewPage(1,2),finalization:{id:'final',snapshotVersion:1,feedbackVersion:2,createdAt:'2026-10-05T09:00:00.000Z'}}
+  vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,snapshotVersion:3,pendingSelection:{id:'pending'}},page:reviewPage(3,4)} as never)
+  vi.mocked(readValues).mockResolvedValue(historical)
+  render(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt}
+    initialCut={{snapshotVersion:1,feedbackVersion:2}} document={null} currentSchema={null} onEvidence={()=>{}}/>)
+  await screen.findByText(/Showing saved results 1/)
+  expect(screen.queryByRole('button',{name:'Apply changes'})).toBeNull()
+  expect(screen.queryByRole('button',{name:'Discard changes'})).toBeNull()
+  fireEvent.click(screen.getByRole('button',{name:'More result actions'}))
+  expect(screen.queryByRole('menuitem',{name:'Change inputs'})).toBeNull()
+  fireEvent.click(screen.getByRole('button',{name:'More result actions'}))
+  fireEvent.click(screen.getByRole('button',{name:'Show the latest results'}))
+  expect(await screen.findByRole('button',{name:'Discard changes'})).toBeVisible()
+  expect(screen.getByRole('button',{name:'Apply changes'})).toBeVisible()
+})
+
+it('names and finalizes an older decision pair once without allowing value edits or marking the live pair', async () => {
+  const cut = { snapshotVersion: 1, feedbackVersion: 2 }
+  const older = { ...reviewPage(1, 2), reviewCounts: { required: 3, toCheck: 0, approved: 3, edited: 0, rejected: 0 } }
+  vi.mocked(readDurable).mockResolvedValue({ state: { ...pausedState, feedbackVersion: 4 }, page: reviewPage(1, 4) } as never)
+  vi.mocked(readValues).mockResolvedValueOnce(older).mockResolvedValue({
+    ...older, finalization: { ...cut, id: 'named', createdAt: '2026-10-05T09:00:00.000Z' },
+  })
+  vi.mocked(durableRequest).mockResolvedValue({})
+  render(<Results attempt={article} initialCut={cut} document={null} currentSchema={null} onEvidence={() => {}} />)
+  expect(await screen.findByText('Results 1 · decisions 2 · values locked.')).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Review one by one' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Mark as reviewed' }))
+  expect(await screen.findByText('Saved review, view only.')).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Mark as reviewed' })).toBeNull()
+  expect(durableRequest).toHaveBeenCalledExactlyOnceWith('/api/extractions/extraction/durable/finalize', cut)
 })
 
 it('opens an explicit finalized cut and names the later live work beside it',async()=> {

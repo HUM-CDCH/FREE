@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { recordScopeSchema, schemaDefinitionSchema, type RecordScope } from 'extraction/schema'
 import {
   appendSchemaRevision,
@@ -214,21 +214,38 @@ export function useDurableCurrentSchemaRevision(
     return created
   }, scope.projectContextId)
 
+  // A route can change while a field editor, proposal or autosave still owns
+  // the previous template. Keep the requested head pending until it is safe
+  // to adopt. Replacing the request cancels any retry for the old destination.
   const prevExtractionSchemaRef = useRef(scope.extractionSchema)
+  const editorTemplateId = useSyncExternalStore(controller.subscribe, () => controller.snapshot().extractionSchemaId)
+  const canSwitch = useSyncExternalStore(controller.subscribe, () => {
+    const snap = controller.snapshot()
+    return !snap.useBlockedReason && (!snap.save || snap.save.status === 'saved')
+  })
   useEffect(() => {
     const prev = prevExtractionSchemaRef.current
     const next = scope.extractionSchema
-    prevExtractionSchemaRef.current = next
     if (next === null) {
-      if (prev !== null) {
-        controller.reconcileServerState(null)
-      }
+      if (prev !== null) controller.reconcileServerState(null)
+      prevExtractionSchemaRef.current = null
       return
     }
-    if (schemaHeadChanged(prev, next)) {
-      controller.reconcileServerState(next, { allowSchemaSwitch: true })
+    if (!schemaHeadChanged(prev, next)) return
+    const switching = editorTemplateId !== next.extractionSchemaId
+    if (switching && !canSwitch) return
+    let cancelled = false
+    const adopt = () => {
+      if (cancelled) return
+      const outcome = controller.reconcileServerState(next, { allowSchemaSwitch: true })
+      if (outcome !== 'noop' || controller.snapshot().extractionSchemaId === next.extractionSchemaId)
+        prevExtractionSchemaRef.current = next
     }
-  }, [controller, scope.extractionSchema])
+    const saving = switching && controller.waitForInFlight()
+    if (saving) void saving.then(adopt, () => {})
+    else adopt()
+    return () => { cancelled = true }
+  }, [controller, scope.extractionSchema, canSwitch, editorTemplateId])
 
   useEffect(() => {
     let active = true
@@ -328,11 +345,16 @@ export function useDurableCurrentSchemaRevision(
     if (recordScope !== null) controller.setRecordScope(recordScope)
   }, [controller])
 
+  // Never save A's outstanding draft under B while a switch is deferred.
+  const recoveryKey = useRef(recoveryResourceId)
+  const requestedTemplateId = scope.extractionSchema?.extractionSchemaId ?? null
   useEffect(() => {
     if (scope.disableSessionRecovery) return
+    if (editorTemplateId === requestedTemplateId) recoveryKey.current = recoveryResourceId
+    const key = recoveryKey.current
     const unregister = registerSessionRecoveryCapture(
       'schema-draft',
-      recoveryResourceId,
+      key,
       () => {
         const save = controller.snapshot().save
         if (!save || save.status === 'saved') return null
@@ -346,7 +368,7 @@ export function useDurableCurrentSchemaRevision(
     )
     const removeWhenSaved = () => {
       if (controller.snapshot().save?.status === 'saved')
-        removeSessionRecovery('schema-draft', recoveryResourceId)
+        removeSessionRecovery('schema-draft', key)
     }
     const unsubscribe = controller.subscribe(removeWhenSaved)
     removeWhenSaved()
@@ -354,7 +376,7 @@ export function useDurableCurrentSchemaRevision(
       unsubscribe()
       unregister()
     }
-  }, [controller, recoveryResourceId, scope.disableSessionRecovery])
+  }, [controller, recoveryResourceId, scope.disableSessionRecovery, editorTemplateId, requestedTemplateId])
 
   // Warn before leaving with an unsaved durable draft, wherever the editor is.
   useEffect(() => {

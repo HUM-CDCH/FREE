@@ -85,7 +85,7 @@ export type ProviderConfigCapabilities = {
   /** `'browser'` (Web default, localStorage) vs `'keychain'` (Desktop OS keychain + Remember toggle). */
   keyPersistence?: 'browser' | 'keychain'
   /**
-   * Optional host capability predicate for Article settings (e.g. Desktop's `source_spans`-only reader).
+   * Optional host capability predicate for Article settings and historical reader versions.
    * Return an explanatory reason when an Article combination is unsupported, or `null` when allowed.
    */
   articleIssue?: (settings: ExtractionSettings) => string | null

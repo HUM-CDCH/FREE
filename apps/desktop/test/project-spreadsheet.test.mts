@@ -13,10 +13,16 @@ import { Workspace } from '../src/workspace.ts'
 import { createDesktopProjectApi } from '../ui/desktopProjectApi.ts'
 import { fixture } from './archive.mts'
 
+function columnLetter(index: number) {
+  let label = ''
+  for (let n = index + 1; n; n = Math.floor((n - 1) / 26)) label = String.fromCharCode(65 + (n - 1) % 26) + label
+  return label
+}
+
 function workbook(headers: string[], rows: string[][] = [], extra = '') {
   const xml = [headers, ...rows].map((row, i) => {
     const cells = row.map((value, j) =>
-      `<c r="${String.fromCharCode(65 + j)}${i + 1}" t="inlineStr"><is><t>${value}</t></is></c>`).join('')
+      `<c r="${columnLetter(j)}${i + 1}" t="inlineStr"><is><t>${value}</t></is></c>`).join('')
     return `<row r="${i + 1}">${cells}</row>`
   }).join('')
   return zipSync({
@@ -70,6 +76,7 @@ test('Excel project import is versioned, first-sheet only, distinct from codeboo
   assert.throws(() => validateSpreadsheetVersion({ ...first, rowsJson: '[{"title":"extra"}]' }), /invalid_spreadsheet/)
   await api.suggest(projectId, v1.projectSpreadsheetVersionId, '.', signal)
   const [created] = await call('listSchemaSuggestions', { projectId })
+  assert.deepEqual(await call('listSchemaSuggestions', { projectId, documentsOnly: true }), [])
   const result = batchSchemaSuggestionSchema.parse(created)
   assert.equal(result.projectSpreadsheetVersionId, v1.projectSpreadsheetVersionId)
   assert.equal(result.sourceKind, 'SPREADSHEET')
@@ -111,6 +118,65 @@ test('Excel project import is versioned, first-sheet only, distinct from codeboo
   await assert.rejects(current(), /unknown_project/)
 })
 
+test('project spreadsheets above the codebook dimensions save every row, reopen and generate from headers only', async t => {
+  const { db, current, upload, suggest } = await setup(t)
+  const rows = Array.from({ length: 5_001 }, (_, i) => [`私用-${i}`])
+  const tall = await upload(workbook(['名前'], rows))
+  const stored = () => db.prepare('SELECT * FROM project_spreadsheet_version ORDER BY revisionNumber DESC LIMIT 1').get()!
+  const original = stored()
+  assert.equal(validateSpreadsheetVersion(original).size, 1)
+  assert.deepEqual(JSON.parse(original.rowsJson).at(-1), { 名前: '私用-5000' })
+  const headers = Array.from({ length: 201 }, (_, i) => `col${i}`)
+  const wide = await upload(workbook(headers, [['first']], '<row r="1048576"><c r="GS1048576"><v>9</v></c></row>'),
+    tall.projectSpreadsheetVersionId)
+  assert.equal((await current()).columns.length, 201)
+  assert.equal(validateSpreadsheetVersion(stored()).size, 201)
+  assert.equal(JSON.parse(stored().rowsJson).at(-1).col200, '9')
+  const result = await suggest(wide.projectSpreadsheetVersionId)
+  assert.equal(result.proposal.schemaNodes.length, 201)
+  assert.equal(Object.keys(result.columnFieldMapping).length, 201)
+  assert.equal(validateSpreadsheetVersion(original).size, 1)
+})
+
+test('Desktop reports measured limits before publishing a version or disclosing workbook text', async t => {
+  const { call, current, projectId, upload } = await setup(t)
+  const api = createDesktopProjectApi(call).spreadsheet!
+  const saved = await upload(workbook(['keep']))
+  const submit = (data: Uint8Array) =>
+    api.upload(projectId, new File([data], 'test.xlsx'), saved.projectSpreadsheetVersionId, new AbortController().signal)
+  const rows = (n: number) => Array.from({ length: n }, () => ['x'])
+  const headers = Array.from({ length: 1_000 }, (_, i) => `c${i}`)
+  await assert.rejects(submit(workbook(headers, rows(1_001))), /1,001 nonblank rows × 1,000 columns.*1,001,000 cells.*1,000,000/)
+  await assert.rejects(submit(workbook(['A'], [], '<row r="1048577"/>')), /1048577.*1,048,575 data rows/)
+  await assert.rejects(submit(workbook(['A'], [], '<row r="2"><c r="XFE2"/></row>')), /column 16385.*16384 columns/)
+  await assert.rejects(submit(workbook(['A'], [['x'.repeat(65_537)]])), /64 KiB.*65,537 bytes/)
+  await assert.rejects(submit(new Uint8Array(5 * 1024 * 1024 + 1)), /5 MiB.*5,242,881 bytes/)
+  const label = '私'.repeat(21_844) + '"'
+  const rowBytes = Buffer.byteLength(JSON.stringify({ [label]: 'x' }))
+  const actual = 1 + (rowBytes + 1) * 400
+  await assert.rejects(submit(workbook([label], rows(400))), error => {
+    assert.ok(error instanceof Error)
+    assert.match(error.message, /25 MiB.*repeated headers/)
+    assert.ok(error.message.includes(actual.toLocaleString('en-US')))
+    assert.ok(!error.message.includes('私'))
+    return true
+  })
+  assert.deepEqual(await current(), saved)
+})
+
+test('legacy Unicode metadata and rows each keep their own 25 MiB storage budget', () => {
+  const columnName = '📚'.repeat(16_384)
+  const row = JSON.stringify({ [columnName]: 'é' })
+  const original = {
+    id: randomUUID(), projectId: randomUUID(), originalFilename: '本.xlsx', revisionNumber: 1,
+    columnsJson: JSON.stringify([{ columnName }]),
+    rowsJson: '[' + Array(399).fill(row).join(',') + ']', createdAt: new Date().toISOString(),
+  }
+  assert.ok(Buffer.byteLength(original.rowsJson) < 25 * 1024 * 1024)
+  assert.ok(Buffer.byteLength(original.columnsJson) + Buffer.byteLength(original.rowsJson) > 25 * 1024 * 1024)
+  assert.equal(validateSpreadsheetVersion(original).size, 1)
+})
+
 test('Untrusted workbooks fail closed without inserting a project version or sending answer rows to an assistant', async t => {
   const { call, current, upload, projectId } = await setup(t)
   const secret = 'fixture-credential-6281'
@@ -123,15 +189,26 @@ test('Untrusted workbooks fail closed without inserting a project version or sen
   await assert.rejects(upload(xlsx, null, secret + '.xlsx'), /secret_in_message/)
   for (const payload of [
     workbook([' ']), workbook(['title', ' title ']), workbook(['__proto__']),
-    workbook(['title'], [], '<row r="5002"><c r="A5002"/></row>'),
     workbook(['title'], [], '<row r="2"><c r="A2"><f>1+2</f></c></row>'),
-    workbook(['title'], [['x'.repeat(65537)]]), new Uint8Array([0x50, 0x4b]),
+    new Uint8Array([0x50, 0x4b]),
   ]) await assert.rejects(upload(payload), /invalid_spreadsheet/)
   await assert.rejects(upload(xlsx, null, '../outside.xlsx'))
   await assert.rejects(upload(xlsx, null, 'macro.xlsm'))
   await assert.rejects(call('uploadProjectSpreadsheet', { projectId, filename: 'data.xlsx', versionId: null,
     base64: 'AA==', columns: [{ columnName: 'injected' }] }))
   assert.equal(await current(), null)
+})
+
+test('A deep template is refused but the saved project sheet stays available with a different separator', async t => {
+  const { current, upload, suggest } = await setup(t)
+  const filenameOnly = await upload(workbook(['FileName']))
+  await assert.rejects(suggest(filenameOnly.projectSpreadsheetVersionId, '.'), /spreadsheet_no_fields/)
+  const deepest = await upload(workbook(['a.'.repeat(59) + 'field']), filenameOnly.projectSpreadsheetVersionId)
+  await suggest(deepest.projectSpreadsheetVersionId, '.')
+  const version = await upload(workbook(['a.'.repeat(60) + 'field']), deepest.projectSpreadsheetVersionId)
+  await assert.rejects(suggest(version.projectSpreadsheetVersionId, '.'), /spreadsheet_depth/)
+  assert.deepEqual(await current(), version)
+  await suggest(version.projectSpreadsheetVersionId, '/')
 })
 
 test('Conflicting paths and stale versions roll back without publishing a template or a suggestion', async t => {

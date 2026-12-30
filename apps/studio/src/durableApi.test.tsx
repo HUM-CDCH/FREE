@@ -1196,7 +1196,7 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
     expect(fetchSpy).not.toHaveBeenCalled()
   })
 
-  it('caps Catalog token budgets to connection limits and hides unsupported Article advanced options in localSelectionControls (#18)', async () => {
+  it('caps Catalog token budgets to connection limits and saves the advanced Article method in localSelectionControls (#18)', async () => {
     setDefaultDurableApiForbidden(true)
     const saveSelection = vi.fn(async () => undefined)
     const api = makeMockApi({
@@ -1237,7 +1237,7 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
     expect(screen.getByRole('button', { name: 'Save pending inputs' })).toBeDisabled()
     catalogView.unmount()
 
-    // 2. Article: omits unsupported AdvancedTab controls and explains local full-source semantic reading.
+    // Article uses the same controls locally and saves a changed context mode for this run.
     render(
       <DurableApiProvider api={api}>
         <DurableInputs
@@ -1257,10 +1257,18 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
         />
       </DurableApiProvider>,
     )
-    expect(await screen.findByText(/full-source semantic reading/i)).toBeVisible()
-    expect(screen.queryByText('Bounded source units')).toBeNull()
-    expect(screen.queryByText('Structured blocks and tables')).toBeNull()
-    expect(screen.getByRole('button', { name: 'Save pending inputs' })).toBeEnabled()
+    expect(await screen.findByRole('radio', { name: 'Full source' })).toBeChecked()
+    fireEvent.click(screen.getByRole('radio', { name: 'Bounded source units' }))
+    const settings = screen.getByRole('combobox', { name: 'One-record setting' })
+    const rendering = screen.getByRole('option', { name: /Source representation/ }) as HTMLOptionElement
+    fireEvent.change(settings, { target: { value: rendering.value } })
+    fireEvent.click(screen.getByRole('radio', { name: 'Structured blocks and tables' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save pending inputs' }))
+    await waitFor(() => expect(saveSelection).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      method: expect.objectContaining({ settings: expect.objectContaining({
+        article: expect.objectContaining({ context: 'bounded', rendering: 'structured' }),
+      }) }),
+    })))
     expect(fetchSpy).not.toHaveBeenCalled()
   })
 

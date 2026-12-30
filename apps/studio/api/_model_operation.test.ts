@@ -7,11 +7,19 @@ import { ApiError, asModelOperationError } from './_http.js'
 import { ModelKeyRequiredError } from './_model_keys.js'
 import {
   awaitOperation,
+  expectedModelRoutes,
   operationFailureOf,
   startOrJoinOperation,
   type ModelOperationClient,
   type OperationStart,
 } from './_model_operation.js'
+
+it('records only the digest of the displayed model destinations, preserving older operations', () => {
+  const form = new FormData()
+  expect(expectedModelRoutes(form)).toEqual({})
+  form.append('expected_models', 'public destinations')
+  expect(expectedModelRoutes(form)).toEqual({ expectedModels: expect.stringMatching(/^[\da-f]{64}$/) })
+})
 
 const OWNER = '51000000-0000-4000-8009-00000000000a'
 const OPERATION = '51000000-0000-4000-8009-0000000000f1'

@@ -24,6 +24,26 @@ it('keeps a trial review in its own round without assigning a standalone extract
   expect(reviewDocumentRoute('project', { ...target, batchExtractionId: null }).fromBatchExtractionId).toBeUndefined()
 })
 
+it('keeps focus on returning to live within Results but resets for external navigation and Back', () => {
+  const cut = { snapshotVersion: 1, feedbackVersion: 0 }
+  const live = { extractionId: 'a', snapshotVersion: 2, feedbackVersion: 3, readOnly: false, historical: false }
+  const { result, rerender } = renderHook((linked: boolean) => useDisplayedReview({
+    extractionId: 'a', initialCut: linked ? cut : null, readOnly: false,
+  }), { initialProps: true })
+  const first = result.current
+  act(() => first.handleDisplayedCut(live))
+  rerender(false)
+  expect(result.current.resultsKey).toBe(first.resultsKey)
+  rerender(true)
+  expect(result.current.resultsKey).not.toBe(first.resultsKey)
+  act(() => first.handleDisplayedCut(live))
+  expect(result.current.shownReadOnly).toBe(true)
+  const back = result.current
+  act(() => back.handleDisplayedCut({ ...live, pinnedCut: true }))
+  rerender(false)
+  expect(result.current.resultsKey).not.toBe(back.resultsKey)
+})
+
 it('rejects late callbacks from a previous visit to the same decision cut, then returns to live', () => {
   const onLive = vi.fn()
   const initialCut = { snapshotVersion: 4, feedbackVersion: 0 }

@@ -47,6 +47,27 @@ run, and the server refuses a superseded one with 409
 `source_representation_superseded`. Runs started from a Schema Suggestion are
 the one exception: they keep the revisions saved with the suggestion.
 
+## Project spreadsheets
+
+Studio and Desktop read the first worksheet of a project `.xlsx` file. The
+first row names the columns. Each version saves those headers and the rows
+with a nonblank value in a named column. Template generation uses only the
+headers and skips `filename`.
+
+- The file can contain up to 1,000 ZIP entries and 5 MiB of compressed data.
+  Expanded ZIP contents, decoded values, saved headers and saved rows must
+  each fit in 25 MiB. A decoded cell may use up to 64 KiB.
+- Within Excel's sheet dimensions, both the populated data cells and the
+  saved table are limited to 1,000,000 cells. The table counts every named
+  column in each retained row, including blank cells. Repeated column names
+  in the saved rows count toward the byte limit.
+- Generated paths may nest up to 60 levels. A template definition, including
+  its record scope, may use up to 4 MiB of UTF-8 JSON. Use **Visible fields**
+  to move through long templates in groups of 200. Parent fields stay visible
+  for context. The **Code** view shows the complete definition.
+
+Codebook preview has separate limits of 5,000 data rows and 200 columns.
+
 ## Schema Suggestion and editing
 
 Schema Suggestion cuts the source Markdown into gap-free windows of at most
@@ -85,10 +106,10 @@ combination) returns the same sidecar with one definition per scalar field, and
 asks for each group's definition in its `_description`; those definitions are
 saved as editable suggestions with each Schema Revision. A suggested note
 enters Extraction context once its text is changed, in the editor or by a chat
-proposal the researcher applies, and saved. Regenerating keeps a note the
-researcher wrote as theirs when the suggestion returns it with the same text at
-the same field path; returned reworded, it is a suggestion again. Clearing the
-note removes it from context. A suggestion's malformed
+proposal the researcher applies, and saved. Regenerating preserves the researcher's note
+at the same field path. The editor offers any rewrite separately. Accepting
+saves it as a manual edit. Keeping the original or closing the editor leaves
+the original in use. Clearing the note removes it from context. A suggestion's malformed
 or unmatched note is dropped rather than failing it, and a reply without the
 sidecar (as a NuExtract template-generation reply may be) has no scalar notes. Extraction
 templates keep their existing form. In the document workspace the chat

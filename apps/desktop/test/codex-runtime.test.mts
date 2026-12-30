@@ -416,7 +416,7 @@ test('Workspace exposes 4 Codex runtime IPCs, enforces in-use blocking, and inje
   )
   const proj = (await ws.call('createProject', { name: 'Codex Chat' })) as { id: string }
   const codexTarget = (await ws.call('addConnection', { provider: 'codex-cli', model: 'gpt-5' })) as { id: string }
-  await ws.call('assign', { extract: codexTarget.id })
+  await ws.call('assign', { extract: codexTarget.id, chat: codexTarget.id })
   await assert.rejects(
     () =>
       ws.call('schemaChat', {

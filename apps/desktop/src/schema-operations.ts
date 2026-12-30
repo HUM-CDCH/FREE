@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
+import { PROJECT_CHAT_TEXT_LIMIT } from '../../studio/shared/chatHistory.ts'
 import { modelOperationSchema, type ModelOperation } from '../../studio/shared/modelOperation.contract.ts'
 import { proposedSchemaEditSchema } from '../../studio/shared/schemaEdit.contract.ts'
 import { containsAuthUrl } from './connections.ts'
@@ -29,7 +30,7 @@ CREATE TRIGGER IF NOT EXISTS retire_schema_operations AFTER INSERT ON schema_rev
 END;`
 
 const generation = z.strictObject({ definition: z.unknown().transform(parseDraft), sourceCoverage: sourceCoverageSchema })
-const proposal = z.strictObject({ instruction: z.string().max(12_000), response: proposedSchemaEditSchema })
+const proposal = z.strictObject({ instruction: z.string().max(PROJECT_CHAT_TEXT_LIMIT), response: proposedSchemaEditSchema })
 type Result = z.infer<typeof generation> | z.infer<typeof proposal>
 type Scope = { projectId: string; sourceRevisionId: string }
 type Start = Scope & { operationId: string; kind: ModelOperation['kind']; baseRevisionId: string | null }

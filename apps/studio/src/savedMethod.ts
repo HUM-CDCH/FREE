@@ -1,12 +1,12 @@
 import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { activeMethod, type ExtractionMethodIntent } from 'extraction/extraction-method'
 import type { ExtractionStrategy } from '../shared/extraction.contract'
-import type { ModelConfig } from '../shared/modelConfig.contract'
+import type { DeploymentModels, ModelConfig } from '../shared/modelConfig.contract'
 import { assertDefaultBatchApiAllowed, BatchApiContext } from './batchApi'
 import { apiErrorText, getModelConfig, onModelConfigSaved } from './providerConfig/providerConfig.data'
 
 /** The account's saved configuration used by a start view. */
-export type SavedMethodSource = Readonly<{ config: ModelConfig }>
+export type SavedMethodSource = Readonly<{ config: ModelConfig; deployment?: DeploymentModels }>
 
 /** The saved method a start view shows and submits: the same function admission compares it with. */
 export function savedMethodFor(saved: SavedMethodSource, strategy: ExtractionStrategy): ExtractionMethodIntent {
@@ -25,16 +25,19 @@ export function useSavedMethod(): { state: SavedMethodState; refresh: () => Prom
   const batchApi = useContext(BatchApiContext)
   const [state, setState] = useState<SavedMethodState>({ status: 'loading' })
   const current = useRef<AbortController | null>(null)
+  const deployment = useRef<DeploymentModels | undefined>(undefined)
   const refresh = useCallback(async () => {
     current.current?.abort()
     const controller = new AbortController()
     current.current = controller
     setState({ status: 'loading' })
     try {
-      const ready = batchApi
+      const { config, deployment: defaults } = batchApi
         ? await batchApi.readSavedMethod(controller.signal)
-        : (assertDefaultBatchApiAllowed(), { config: (await getModelConfig(controller.signal)).config })
+        : (assertDefaultBatchApiAllowed(), await getModelConfig(controller.signal))
       if (controller.signal.aborted) return null
+      deployment.current = defaults?.defaultRoute || defaults?.connections.length ? defaults : undefined
+      const ready = { config, ...(deployment.current ? { deployment: deployment.current } : {}) }
       setState({ status: 'ready', ...ready })
       return ready
     } catch (cause) {
@@ -46,7 +49,7 @@ export function useSavedMethod(): { state: SavedMethodState; refresh: () => Prom
   useEffect(() => {
     const onSaved = (config: ModelConfig) => {
       current.current?.abort()
-      setState({ status: 'ready', config })
+      setState({ status: 'ready', config, ...(deployment.current ? { deployment: deployment.current } : {}) })
     }
     if (batchApi) {
       return batchApi.subscribeSavedMethod?.(onSaved)

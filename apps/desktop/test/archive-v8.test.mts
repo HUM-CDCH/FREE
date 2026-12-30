@@ -11,7 +11,7 @@ import { currentSpreadsheet, spreadsheetProposal } from '../src/project-spreadsh
 import { fingerprint } from '../src/queue.ts'
 import { SuggestionStore } from '../src/suggestions.ts'
 import { access } from '../src/vault.ts'
-import { definition, fixture, hash, legacyFixture } from './archive.mts'
+import { definition, fixture, hash, legacyFixture, restorePreV11Index } from './archive.mts'
 
 const version = db => db.prepare('PRAGMA user_version').get().user_version
 const schema = db => db.prepare('SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name').all()
@@ -90,6 +90,35 @@ test('interruption between spreadsheet and suggestion DDL rolls the entire v7 up
   assert.throws(() => migrate(db), /invalid_archive/, 'v7 with a stray spreadsheet table must not be adopted')
 })
 
+test('v10 migrates unfinished work atomically and allows overlapping batches only after upgrade', t => {
+  const { db, q } = fixture(t)
+  const inputs = {
+    projectId: randomUUID(), sourceRevisionId: randomUUID(), schemaRevisionId: randomUUID(),
+    selectionId: randomUUID(), strategy: 'ARTICLE', generation: '1', model: 'test',
+  }
+  const first = q.admit('first', inputs)
+  q.command(first.id, 'PAUSE')
+  restorePreV11Index(db)
+  db.exec('PRAGMA user_version=10')
+  db.setAuthorizer((op, name) =>
+    op === constants.SQLITE_CREATE_INDEX && name === 'job_source' ? constants.SQLITE_DENY : constants.SQLITE_OK)
+  assert.throws(() => migrate(db))
+  db.setAuthorizer(null)
+  assert.equal(version(db), 10)
+  assert.equal(q.get(first.id).state, 'paused')
+  assert.ok(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='unfinished'").get())
+  migrate(db)
+  assert.equal(version(db), CURRENT_VERSION)
+  assert.throws(() => q.admit('single', { ...inputs, selectionId: randomUUID() }), /document_busy/)
+  const second = q.admit('second', { ...inputs, mode: 'batch', batchId: randomUUID(), selectionId: randomUUID() })
+  migrate(db)
+  assert.equal(q.get(first.id).state, 'paused')
+  assert.equal(q.get(second.id).state, 'queued')
+  q.command(second.id, 'STOP')
+  assert.equal(q.admit('single', { ...inputs, selectionId: randomUUID() }).state, 'queued')
+  assert.equal(q.get(first.id).state, 'paused')
+})
+
 const proposal = { recordDescription: definition.recordDescription, schemaNodes: definition.schemaNodes }
 
 function populated(t) {
@@ -112,6 +141,7 @@ function populated(t) {
 
 test('a v8 backup restores spreadsheet history and a suggestion pinned to a previous version', t => {
   const { db, root, copy, out } = populated(t)
+  restorePreV11Index(db)
   db.exec('DROP TRIGGER retire_schema_operations; DROP TABLE schema_operation; DROP TABLE source_reprocessing; PRAGMA user_version=8')
   const versions = 'SELECT * FROM project_spreadsheet_version ORDER BY revisionNumber'
   const proposals = 'SELECT * FROM batch_schema_suggestion'
@@ -131,6 +161,7 @@ test('a v8 backup restores spreadsheet history and a suggestion pinned to a prev
 
 test('v8 refuses malformed, cross-project and sensitive data before opening or copying', t => {
   const { db, root, lib, q, copy } = populated(t)
+  restorePreV11Index(db)
   db.exec('DROP TRIGGER retire_schema_operations; DROP TABLE schema_operation; DROP TABLE source_reprocessing; PRAGMA user_version=8')
   const second = lib.create('Elsewhere')
   const unrelated = new DefinitionStore(q).initializeSchemaRevision({ projectId: second.id, definition })

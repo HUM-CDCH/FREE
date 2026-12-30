@@ -119,6 +119,7 @@ describe('requestSchema', () => {
 
     await requestSchema(context, undefined, {
       instruction: 'Catalog entries',
+      expectedModels: 'displayed-models',
       operationId: '51000000-0000-4000-8009-0000000000f1',
       base: { extractionSchemaId: '51000000-0000-4000-8003-000000000001', schemaRevisionId: '51000000-0000-4000-8004-000000000001' },
     })
@@ -128,6 +129,7 @@ describe('requestSchema', () => {
       project_context_id: context.projectContextId,
       source_representation_revision_id: context.sourceRepresentationRevisionId,
       instruction: 'Catalog entries',
+      expected_models: 'displayed-models',
       operation_id: '51000000-0000-4000-8009-0000000000f1',
       extraction_schema_id: '51000000-0000-4000-8003-000000000001',
       base_schema_revision_id: '51000000-0000-4000-8004-000000000001',

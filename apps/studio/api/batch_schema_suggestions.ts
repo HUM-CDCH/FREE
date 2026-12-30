@@ -24,7 +24,7 @@ import {
   persistenceUnavailable,
 } from './_http.js'
 import { modelSuggestedDefinition } from './_batch_schema_suggestions.js'
-import { buildSpreadsheetTemplate, columnFieldIds } from './_spreadsheet_schema.js'
+import { buildSpreadsheetTemplate, columnFieldIds, fitsSpreadsheetTemplate, SPREADSHEET_TEMPLATE_DEPTH } from '../shared/spreadsheetTemplate.js'
 
 const ROUTE = '/api/batch-schema-suggestions'
 const FROM_SPREADSHEET_ROUTE = '/api/batch-schema-suggestions/from-spreadsheet'
@@ -181,15 +181,19 @@ export function createResearcherApiHandlers(
       current.columns as SpreadsheetColumn[],
       separator ?? null,
     )
-    if (!built.ok)
-      throw new ApiError(
-        422,
-        'invalid_request',
-        `Some columns conflict or overlap: ${built.conflicts
-          .map(([a, b]) => `"${a}" vs "${b}"`)
-          .join('; ')}.`,
-      )
+    const tooLarge = () => new ApiError(422, 'invalid_request', 'This template exceeds the 4 MiB size limit. Shorten column names or reduce the number of fields.')
+    if (!built.ok) {
+      if (built.issue === 'depth')
+        throw new ApiError(422, 'invalid_request', `A column exceeds ${SPREADSHEET_TEMPLATE_DEPTH} levels after splitting. Shorten the path or change the separator.`)
+      if (built.issue === 'size') throw tooLarge()
+      if (built.issue === 'reserved')
+        throw new ApiError(422, 'invalid_request', 'A column contains an empty or reserved field name. Rename it or change the separator.')
+      throw new ApiError(422, 'invalid_request',
+        'Some columns conflict or overlap. Change the separator or rename the columns.')
+    }
 
+    if (!built.columnPaths.size)
+      throw new ApiError(422, 'invalid_request', 'Add at least one field column besides filename to create a template.')
     let definition
     try {
       definition = modelSuggestedDefinition({
@@ -205,7 +209,10 @@ export function createResearcherApiHandlers(
       )
     }
 
+    if (!fitsSpreadsheetTemplate(definition)) throw tooLarge()
     const mapping = columnFieldIds(definition.schemaNodes, built.columnPaths)
+    if (Object.keys(mapping).length !== built.columnPaths.size)
+      throw new ApiError(422, 'invalid_request', 'Each column must identify a distinct field.')
     const opened = await store
       .createSpreadsheetSchemaSuggestion(
         projectContextId,
@@ -224,7 +231,7 @@ export function createResearcherApiHandlers(
   const list = async (url: URL) => {
     const projectContextId = projectId(url)
     const suggestions = await store
-      .listBatchSchemaSuggestions(projectContextId, 50)
+      .listBatchSchemaSuggestions(projectContextId, 50, url.searchParams.get('documentsOnly') === '1')
       .catch((cause) => {
         throw persistenceUnavailable(cause)
       })

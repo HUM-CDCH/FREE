@@ -5,6 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
+import { Agent } from 'undici'
 import { usesNuextractProtocol, type ProbeResult, type ProbeStatus } from '../../studio/shared/modelConfig.contract.ts'
 import {
   connectedCatalog,
@@ -25,7 +26,7 @@ import {
   THINKING_OFF,
 } from '../../studio/shared/providerTransport.ts'
 import { FieldStream } from './field-stream.ts'
-import { format } from './format.ts'
+import { format, nuextractTemplate } from './format.ts'
 import {
   containsAuthUrl,
   httpBaseUrl,
@@ -49,6 +50,8 @@ export type Request = {
   max_tokens: number
   nuextractMode?: boolean
   timeoutMs?: number
+  /** Extend the worker's independent inactivity clock even before a complete field is available. */
+  onProviderData?: () => void
   onFieldText?: (delta: string) => void
 }
 export type Reply = {
@@ -956,11 +959,16 @@ export async function probeProviderConnection(
 
 type HttpReply = Reply & { promptOnly?: boolean }
 
+// The default HTTP client can otherwise time out before the extraction's own inactivity limit.
+// Scope this dispatcher to extraction requests. Connection, probe and sign-in limits stay unchanged.
+const extractionAgent = new Agent({ headersTimeout: 0, bodyTimeout: 0 })
+
 async function fetchWithCallTimeout(
   url: string,
   init: Omit<RequestInit, 'signal'>,
   signal: AbortSignal | undefined,
   timeoutMs: number,
+  onProviderData?: () => void,
 ): Promise<{ response: Response; clear: () => void; abort: () => void; wasTimeout: () => boolean }> {
   const timeoutController = new AbortController()
   let timedOut = false
@@ -977,13 +985,29 @@ async function fetchWithCallTimeout(
   }
   const wasTimeout = () => timedOut && !signal?.aborted
   try {
-    const response = await fetch(url, { ...init, redirect: 'error', signal: combined })
-    return { response, clear, abort, wasTimeout }
+    const response = await fetch(url, {
+      ...init, redirect: 'error', signal: combined,
+      ...(onProviderData ? { dispatcher: extractionAgent } : {}),
+    })
+    if (!response.ok || !response.body || !onProviderData) return { response, clear, abort, wasTimeout }
+    // Count actual bytes for ordinary JSON and streaming responses alike. Do not retain or
+    // publish any chunk here. The bounded reader still enforces the full response limit.
+    const progress = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        if (chunk.byteLength && !combined.aborted) {
+          timer.refresh()
+          onProviderData()
+        }
+        controller.enqueue(chunk)
+      },
+    })
+    const tracked = new Response(response.body.pipeThrough(progress), { status: response.status, headers: response.headers })
+    return { response: tracked, clear, abort, wasTimeout }
   } catch (error) {
     clear()
     if (signal?.aborted) reject('cancelled')
     // Post-submission timeout is unknown-outcome (NOT unbilled!).
-    if (wasTimeout()) reject('provider_unavailable', false)
+    if (wasTimeout()) reject(onProviderData ? 'inference_timeout' : 'provider_unavailable', false)
     throw error
   }
 }
@@ -1041,6 +1065,21 @@ function schemaSystem(system: string, schema?: Record<string, unknown>) {
   return schema ? system + '\nReply JSON schema:\n' + JSON.stringify(schema) : system
 }
 
+/** Native vLLM chat templates must see the same inputs during budgeting and dispatch. */
+function nuextractPrompt(request: Pick<Request, 'system' | 'user' | 'schema'>) {
+  let template: string
+  try { template = JSON.stringify(nuextractTemplate(request.schema)) }
+  catch { reject('incompatible_schema', true) }
+  return {
+    messages: [{ role: 'user', content: request.user }],
+    chat_template_kwargs: {
+      template,
+      instructions: request.system,
+      ...THINKING_OFF,
+    },
+  }
+}
+
 /** Only the writer knows the selected destination and credential. The counter sees numbers and a probe digest. */
 export async function tokenize(
   config: ModelConfig,
@@ -1057,7 +1096,10 @@ export async function tokenize(
   const system = schemaSystem(request.system, hidden ? undefined : schema)
   const promptOnly = promptOnlyCache.has(capabilityCacheKey(providerId, baseUrl, id, apiKey, responseFormat))
   const extra = !noExtraKwargsCache.has(capabilityCacheKey(providerId, baseUrl, id, apiKey))
-  const init = providerJsonRequest(providerId, apiKey, {
+  const native = usesNuextractProtocol(providerDescriptors[providerId], id)
+  const init = providerJsonRequest(providerId, apiKey, native ? {
+    model: id, add_generation_prompt: true, ...nuextractPrompt(request),
+  } : {
     model: id,
     add_generation_prompt: true,
     messages: [
@@ -1173,6 +1215,7 @@ async function http(
   hiddenPromptSchema?: Record<string, unknown>,
   signal?: AbortSignal,
   beforeRetry?: BeforeRetry,
+  nativeFields?: ReturnType<typeof nuextractPrompt>,
 ): Promise<HttpReply> {
   const { id, apiKey, baseUrl, providerId } = config
   const { system, user, schema, max_tokens, responseFormat } = request
@@ -1183,10 +1226,13 @@ async function http(
   // P4R5-1: Verify live credential/pin state BEFORE initial HTTP dispatch (not only on retries).
   await runVerifyRetry(beforeRetry, signal)
 
-  // NuExtract on vLLM (Schema Suggestion ONLY): single user message, mode: 'template-generation', temperature: 0.2.
-  if (request.nuextractMode === true && usesNuextractProtocol(providerDescriptors[providerId], id)) {
+  // Native field extraction and template generation both require a single user message.
+  // Never downgrade to a generic JSON prompt if the native request fails.
+  if (nativeFields || (request.nuextractMode === true && usesNuextractProtocol(providerDescriptors[providerId], id))) {
     const combinedPrompt = system.trim() ? `${system.trim()}\n\n${user}` : user
-    const payload = templateGenerationRequest(id, combinedPrompt, { maxTokens: max_tokens })
+    const payload = nativeFields
+      ? { model: id, temperature: 0, max_tokens, ...nativeFields }
+      : templateGenerationRequest(id, combinedPrompt, { maxTokens: max_tokens })
     const endpoint = appendProviderResource(baseUrl, 'chat/completions')
     const init = providerJsonRequest(providerId, apiKey, payload)
     runVerifyDispatchSync(config, signal)
@@ -1195,6 +1241,7 @@ async function http(
       init,
       signal,
       timeoutMs,
+      request.onProviderData,
     )
     try {
       if (!response.ok) {
@@ -1237,7 +1284,7 @@ async function http(
       return { text: choice.message?.content, inputTokens, outputTokens, promptOnly: true }
     } catch (error) {
       if (signal?.aborted) reject('cancelled')
-      if (wasTimeout()) reject('provider_unavailable', false)
+      if (wasTimeout()) reject(request.onProviderData ? 'inference_timeout' : 'provider_unavailable', false)
       throw error
     } finally {
       clear()
@@ -1293,6 +1340,7 @@ async function http(
       init,
       signal,
       timeoutMs,
+      request.onProviderData,
     )
     try {
       if (!response.ok) {
@@ -1365,7 +1413,7 @@ async function http(
       return { text, inputTokens, outputTokens, promptOnly, ...(reviewTokens ? { reviewTokens } : {}) }
     } catch (error) {
       if (signal?.aborted) reject('cancelled')
-      if (wasTimeout()) reject('provider_unavailable', false)
+      if (wasTimeout()) reject(request.onProviderData ? 'inference_timeout' : 'provider_unavailable', false)
       throw error
     } finally {
       clear()
@@ -1414,6 +1462,7 @@ async function httpOllama(
       init,
       signal,
       timeoutMs,
+      request.onProviderData,
     )
     try {
       if (!response.ok) {
@@ -1459,7 +1508,7 @@ async function httpOllama(
       return { text: msg.content as string, inputTokens, outputTokens, promptOnly }
     } catch (error) {
       if (signal?.aborted) reject('cancelled')
-      if (wasTimeout()) reject('provider_unavailable', false)
+      if (wasTimeout()) reject(request.onProviderData ? 'inference_timeout' : 'provider_unavailable', false)
       throw error
     } finally {
       clear()
@@ -1515,6 +1564,7 @@ async function httpAnthropic(
       init,
       signal,
       timeoutMs,
+      request.onProviderData,
     )
     try {
       if (!response.ok) {
@@ -1569,7 +1619,7 @@ async function httpAnthropic(
       return { text, inputTokens, outputTokens, promptOnly }
     } catch (error) {
       if (signal?.aborted) reject('cancelled')
-      if (wasTimeout()) reject('provider_unavailable', false)
+      if (wasTimeout()) reject(request.onProviderData ? 'inference_timeout' : 'provider_unavailable', false)
       throw error
     } finally {
       clear()
@@ -1621,6 +1671,7 @@ async function httpGoogle(
       init,
       signal,
       timeoutMs,
+      request.onProviderData,
     )
     try {
       if (!response.ok) {
@@ -1673,7 +1724,7 @@ async function httpGoogle(
       return { text, inputTokens, outputTokens, promptOnly }
     } catch (error) {
       if (signal?.aborted) reject('cancelled')
-      if (wasTimeout()) reject('provider_unavailable', false)
+      if (wasTimeout()) reject(request.onProviderData ? 'inference_timeout' : 'provider_unavailable', false)
       throw error
     } finally {
       clear()
@@ -2045,9 +2096,19 @@ async function codex(
       if ((thread && p?.threadId && p.threadId !== thread) || (turn && p?.turnId && p.turnId !== turn)) reject()
       if (method === 'model/rerouted') reject('model_not_found', !submitted)
       if (method === 'thread/compacted' || method === 'hook/started' || method === 'mcpServer/startupStatus/updated') reject()
+      // Only output from this turn is progress. A CLI can keep publishing
+      // account or token statistics even when no new answer is arriving.
+      if (turn && p?.threadId === thread && p?.turnId === turn &&
+          (method === 'item/agentMessage/delta' || method === 'item/reasoning/textDelta'
+            || method === 'item/reasoning/summaryTextDelta') && typeof p.delta === 'string' && p.delta.length) {
+        request.onProviderData?.()
+      }
       if (method === 'item/started' || method === 'item/completed') {
         if (!['userMessage', 'agentMessage', 'reasoning'].includes(p?.item?.type)) reject()
-        if (method === 'item/completed' && p.item.type === 'agentMessage' && (!p.item.phase || p.item.phase === 'final_answer')) text = p.item.text
+        if (method === 'item/completed' && p.item.type === 'agentMessage' && (!p.item.phase || p.item.phase === 'final_answer')) {
+          text = p.item.text
+          if (turn && p.threadId === thread && p.turnId === turn && text) request.onProviderData?.()
+        }
       } else if (method === 'thread/tokenUsage/updated') {
         inputTokens = p.tokenUsage?.total?.inputTokens
         outputTokens = p.tokenUsage?.total?.outputTokens
@@ -2975,6 +3036,7 @@ async function runBoundedProcess(
     stdinText?: string
     signal?: AbortSignal
     timeoutMs: number
+    onProviderData?: () => void
     maxStdoutBytes: number
     maxStderrBytes: number
   },
@@ -3020,6 +3082,10 @@ async function runBoundedProcess(
       outOverflow = true
       kill()
       return
+    }
+    if (chunk.byteLength && options.onProviderData && !combined.aborted) {
+      timer.refresh()
+      options.onProviderData()
     }
     outChunks.push(chunk)
   })
@@ -3229,13 +3295,14 @@ async function claudeCode(
     stdinText: stdinPrompt,
     signal,
     timeoutMs: request.timeoutMs ?? DEFAULT_HTTP_CALL_TIMEOUT_MS,
+    onProviderData: request.onProviderData,
     maxStdoutBytes: HTTP_COMPLETION_MAX_BYTES,
     maxStderrBytes: 256 * 1024,
   })
   if (signal?.aborted) reject('cancelled')
   if (res.spawnError?.code === 'ENOENT') reject('claude_not_installed', true)
   if (res.spawnError) reject('provider_unavailable', true)
-  if (res.timedOut) reject('provider_unavailable', false)
+  if (res.timedOut) reject(request.onProviderData ? 'inference_timeout' : 'provider_unavailable', false)
   if (res.stderr === 'output_limit_exceeded') reject('provider_unavailable', false)
 
   let parsed: Record<string, unknown>
@@ -3343,7 +3410,11 @@ export async function complete(
     } else if (config.providerId === 'google') {
       reply = await httpGoogle(config, body, hiddenSchema ? schema : undefined, signal, beforeRetry)
     } else {
-      reply = await http(config, body, hiddenSchema ? schema : undefined, signal, beforeRetry)
+      const nativeFields = responseFormat === 'json_schema' && ['document', 'record', 'entry'].includes(request.stage)
+        && usesNuextractProtocol(providerDescriptors[config.providerId], config.id)
+        ? nuextractPrompt(request)
+        : undefined
+      reply = await http(config, body, hiddenSchema ? schema : undefined, signal, beforeRetry, nativeFields)
     }
     signal?.throwIfAborted()
     if (!Number.isSafeInteger(reply.inputTokens) || reply.inputTokens < 1 || reply.inputTokens + max_tokens > config.contextTokens ||

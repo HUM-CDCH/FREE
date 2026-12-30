@@ -32,7 +32,7 @@ import {
   documentDdl, extractionSchemaDdl, flush, isDocumentName, projectDdl, schemaRevisionDdl, tables as library, verify,
 } from './library.ts'
 import { PROJECT_CHAT_TEXT_LIMIT, tables as projectChat } from './project-chat.ts'
-import { canonicalJson, partition, place, schema as queue, verifyCheckpoints, type Packet, type Part } from './queue.ts'
+import { canonicalJson, partition, place, jobSourceIndex, schema as queue, verifyCheckpoints, type Packet, type Part } from './queue.ts'
 import { tables as reviews } from './reviews.ts'
 import { PROJECT_SPREADSHEET_DDL, validateSpreadsheetVersion } from './project-spreadsheet.ts'
 import { parseStoredSuggestion, SUGGESTION_DDL } from './suggestion-schema.ts'
@@ -41,7 +41,7 @@ import { sliceUtf16Safe } from './rpc-frame.ts'
 class ArchiveError extends Error {}
 function invalid(): never { throw new ArchiveError('invalid_archive') }
 
-export const CURRENT_VERSION = 10
+export const CURRENT_VERSION = 11
 const LEGACY_PROVIDER_LABELS: Record<string, string> = {
   'codex-cli': 'Codex CLI',
   openai: 'OpenAI',
@@ -1646,7 +1646,7 @@ function scrubArchiveAuthUrls(
  * are scrubbed for backup or restore.
  *
  * Stamps `cleanRestartAfterVersion` directly onto active/pending `selection.inputs` (which exists in
- * every supported archive version v0..v10, including pre-`preference` older backups!) AND mirrors the
+ * every supported archive version v0..v11, including pre-`preference` older backups!) AND mirrors the
  * floor into `preference['restoredCleanFloor']` whenever the `preference` table exists.
  */
 function markRestoredJobsClean(db: DatabaseSync): boolean {
@@ -1919,7 +1919,10 @@ CREATE TABLE IF NOT EXISTS preference(
   value TEXT NOT NULL CHECK(json_valid(value))
 ) STRICT;`
 
-const schemaV7 = queue + library + projectChat + preferencesDdl + batchTables + connections
+export const legacyJobSourceIndex = "CREATE UNIQUE INDEX IF NOT EXISTS unfinished ON job(source) WHERE state NOT IN ('complete','stopped');"
+const queueV5 = queue.replace(jobSourceIndex, legacyJobSourceIndex)
+const upgradeToV11 = 'DROP INDEX unfinished;' + jobSourceIndex
+const schemaV7 = queueV5 + library + projectChat + preferencesDdl + batchTables + connections
 const additionsV8 = PROJECT_SPREADSHEET_DDL + SUGGESTION_DDL
 
 // Compare the declared version against its complete schema, including indexes and triggers.
@@ -1940,12 +1943,13 @@ function catalog(db: DatabaseSync, opening = false) {
         expected.exec(schemaV7 + additionsV8)
         if (version >= 9) expected.exec(REPROCESS_DDL)
         if (version >= 10) expected.exec(SCHEMA_OPERATIONS_DDL)
+        if (version >= 11) expected.exec(upgradeToV11)
       } else if (version === 7) {
         expected.exec(schemaV7)
       } else if (version === 6) {
-        expected.exec(queue + library + projectChat + preferencesDdl + batchTables)
+        expected.exec(queueV5 + library + projectChat + preferencesDdl + batchTables)
       } else if (version === 5) {
-        expected.exec(queue + legacyLibraryV5 + projectChat + preferencesDdl)
+        expected.exec(queueV5 + legacyLibraryV5 + projectChat + preferencesDdl)
       } else if (version === 4) {
         expected.exec(legacyQueueV4 + legacyLibraryV5 + projectChat + preferencesDdl)
       } else {
@@ -2224,7 +2228,7 @@ function upgradeQueueAndReviewsToV5(db: DatabaseSync, now: string): void {
     }
     db.exec('DROP TABLE call; DROP TABLE part; DROP TABLE checkpoint; DROP TABLE selection; DROP TABLE job;')
 
-    db.exec(queue)
+    db.exec(queueV5)
     db.exec('CREATE INDEX IF NOT EXISTS project_jobs ON job(project);')
 
     const insertJob = db.prepare(`INSERT INTO job(
@@ -2771,7 +2775,7 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
     const { version, initialized } = preflightMigrate(db)
     const scrubbedKeyringAccounts: string[] = []
     const needsCurrentScrub = version === CURRENT_VERSION ? currentArchiveNeedsAuthScrub(db) : true
-    const vacuumPending = version === CURRENT_VERSION ? hasArchiveVacuumPending(db) : false
+    const vacuumPending = hasArchiveVacuumPending(db)
     if (version === CURRENT_VERSION && !needsCurrentScrub && !vacuumPending) {
       return { scrubbedKeyringAccounts }
     }
@@ -2821,7 +2825,7 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
     db.exec('PRAGMA secure_delete=ON')
     const fkWasOn = Number(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys ?? 0) === 1
     if (initialized && fkWasOn) db.exec('PRAGMA foreign_keys=OFF')
-    let needsVacuum = false
+    let needsVacuum = vacuumPending
     try {
       db.exec('BEGIN IMMEDIATE')
       if (!db.isTransaction) invalid()
@@ -3010,6 +3014,7 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
       if (version < 8) db.exec(additionsV8)
       if (version < 9) db.exec(REPROCESS_DDL)
       if (version < 10) db.exec(SCHEMA_OPERATIONS_DDL)
+      if (version < 11) db.exec(upgradeToV11)
       if (needsVacuum) setArchiveVacuumPendingInTx(db)
       db.exec('PRAGMA user_version=' + CURRENT_VERSION)
       // Check the actual result even if SQLite ignored a statement without reporting an error.
@@ -3078,7 +3083,7 @@ function install(source: string, destination: string, live?: DatabaseSync) {
     } finally { db.close() }
     if (!live) {
       // P4R6-3 + P4R7-3: Also mark all non-stopped jobs (suspended AND completed, across all
-      // archive versions v0..v10 including pre-preference backups) on restore of pre-existing backups.
+      // archive versions v0..v11 including pre-preference backups) on restore of pre-existing backups.
       const rw = new DatabaseSync(snapshot, { defensive: true })
       try {
         rw.exec('PRAGMA trusted_schema=OFF')

@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { answerFromWindow, answerSchemaChat, combineWindowAnswers, respondToSchemaEdit } from './_schema_chat.js'
-import { answerOf } from './_schema_suggestion.js'
+import { answerFromWindow, answerRoute, answerSchemaChat, combineWindowAnswers, respondToSchemaEdit } from './_schema_chat.js'
+import { answerOf, generateSchemaWithModel } from './_schema_suggestion.js'
+import { proposeResultCorrections } from './_result_correction.js'
 import { createModelKeyCache } from './_model_keys.js'
-import type { ModelConfig } from '../shared/modelConfig.contract.js'
+import { createHash } from 'node:crypto'
+import { chatRecipients, type ModelConfig } from '../shared/modelConfig.contract.js'
 
 const { generateTextMock } = vi.hoisted(() => ({ generateTextMock: vi.fn() }))
 vi.mock('@dbos-inc/dbos-sdk', () => ({ DBOS: { get stepStatus() { return undefined } } }))
@@ -136,16 +138,25 @@ describe('respondToSchemaEdit', () => {
       .resolves.toMatchObject({ template: { year: 'integer' } })
   })
 
-  it('reads a reply that names no intent as a change, as every message was before', async () => {
-    replies('Sure, here is a schema.', '{"_description":"One burial.","name":"string"}')
-    await expect(respondToSchemaEdit(CALLER, input, { ...question, message: 'Add a name field' }, general))
-      .resolves.toMatchObject({ template: { name: 'string' } })
+  it.each(['', 'Sure, here is a schema.', '{"answer":""}', '{"intent":"unknown"}'])('rejects invalid classification %j before sending anything to Template', async response => {
+    replies(response)
+    const request = stubNuExtract('{}')
+    await expect(respondToSchemaEdit(CALLER, input, question, nuextract)).rejects.toMatchObject({ code: 'invalid_model_output' })
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it.each(['{"answer":""}', '{"answer":"   "}', '{"answer":null}', '{}'])('rejects empty answer %j before or after a template exists', async response => {
+    const request = stubNuExtract('{}')
+    replies(intent('question'), response, intent('question'), response)
+    await expect(answerSchemaChat(CALLER, { markdown: 'source' }, question, {}, nuextract)).rejects.toMatchObject({ code: 'invalid_model_output' })
+    await expect(respondToSchemaEdit(CALLER, input, question, nuextract)).rejects.toMatchObject({ code: 'invalid_model_output' })
+    expect(request).not.toHaveBeenCalled()
   })
 
   it('keeps NuExtract selected for scalar note edits, in the same template-generation call', async () => {
     const fieldDescriptions = [{ path: ['name'], description: 'Copy the complete name.' }]
     const request = stubNuExtract(JSON.stringify({ template: { _description: 'One burial.', name: 'string' }, fieldDescriptions }))
-    await expect(respondToSchemaEdit(CALLER, { ...input, edit: true }, question, nuextractAlone))
+    await expect(generateSchemaWithModel(CALLER, { ...input, edit: true }, undefined, nuextractAlone))
       .resolves.toMatchObject({ template: { _description: 'One burial.', name: 'string' }, fieldDescriptions })
     expect(generateTextMock).not.toHaveBeenCalled()
     expect(request).toHaveBeenCalledOnce()
@@ -158,18 +169,18 @@ describe('respondToSchemaEdit', () => {
   it('keeps an explicit scalar note clear in NuExtract\'s single response', async () => {
     const fieldDescriptions = [{ path: ['name'], clear: true }]
     const request = stubNuExtract(JSON.stringify({ template: { _description: 'One burial.', name: 'string' }, fieldDescriptions }))
-    await expect(respondToSchemaEdit(CALLER, { ...input, edit: true }, { ...question, message: 'Clear the name note' }, nuextractAlone))
+    await expect(generateSchemaWithModel(CALLER, { ...input, edit: true }, undefined, nuextractAlone))
       .resolves.toMatchObject({ template: { _description: 'One burial.', name: 'string' }, fieldDescriptions })
     expect(generateTextMock).not.toHaveBeenCalled()
     expect(request).toHaveBeenCalledOnce()
     expect(JSON.parse(request.mock.calls[0]![1].body).messages[0].content[0].text).toContain('"clear": true')
   })
 
-  it('NuExtract with no Assistant model beside it revises the schema, as before', async () => {
-    const request = stubNuExtract('{"_description":"One burial.","name":"string"}')
-    await expect(respondToSchemaEdit(CALLER, input, question, nuextractAlone)).resolves.toMatchObject({ template: { name: 'string' } })
+  it('never sends a chat message to Template when no Assistant is available', async () => {
+    const request = stubNuExtract('{}')
+    await expect(respondToSchemaEdit(CALLER, input, question, nuextractAlone)).rejects.toMatchObject({ code: 'invalid_model_config' })
     expect(generateTextMock).not.toHaveBeenCalled()
-    expect(request).toHaveBeenCalledOnce()
+    expect(request).not.toHaveBeenCalled()
   })
 })
 
@@ -194,9 +205,90 @@ describe('answerSchemaChat', () => {
     expect(generateTextMock).toHaveBeenCalledTimes(3)
   })
 
-  it('keeps every message as an instruction when nothing can answer it', async () => {
-    await expect(answerSchemaChat(CALLER, { markdown: '42 burials.' }, { message: 'How many burials?', history: [] }, {}, nuextractAlone)).resolves.toBeNull()
+  it('refuses chat when only a Template model is configured', async () => {
+    await expect(answerSchemaChat(CALLER, { markdown: '42 burials.' }, { message: 'How many burials?', history: [] }, {}, nuextractAlone))
+      .rejects.toMatchObject({ code: 'invalid_model_config' })
     expect(generateTextMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('separate Assistant and Template models', () => {
+  it('sends the Assistant model and only its own key to the displayed destination', async () => {
+    const deps = dependencies({
+      interaction: { connectionId: GATEWAY, modelId: 'assistant' },
+      schemaSuggestion: { connectionId: VLLM, modelId: 'template' },
+    })
+    const config = await deps.readConfig()
+    const connections = config.connections.map(c => ({ ...c, hasKey: true }))
+    for (const c of connections) {
+      deps.keys.put(CALLER.researcherAccountId, c.id, { provider: c.provider, baseUrl: c.baseUrl },
+        c.id === GATEWAY ? 'assistant-test' : 'template-test')
+    }
+    const wait = vi.spyOn(deps.keys, 'wait')
+    const request = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>(async () => Response.json({
+      id: 'x', object: 'chat.completion', created: 0, model: 'assistant',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }))
+    vi.stubGlobal('fetch', request)
+    const assistant = await answerRoute(CALLER, {}, {
+      ...deps, modelFactories: {}, readConfig: async () => ({ ...config, connections }),
+    })
+    const { generateText } = await vi.importActual<typeof import('ai')>('ai')
+    await generateText({ model: assistant.model, prompt: 'Question', maxRetries: 0 })
+    expect(wait.mock.calls.map(([account, c]) => [account, c.id])).toEqual([[CALLER.researcherAccountId, GATEWAY]])
+    expect(request).toHaveBeenCalledTimes(1)
+    const [url, init] = request.mock.calls[0]!
+    expect(String(url)).toBe('https://gateway.example/v1/chat/completions')
+    expect(new Headers(init?.headers).get('authorization')).toBe('Bearer assistant-test')
+    expect(JSON.parse(String(init?.body))).toMatchObject({ model: 'assistant' })
+  })
+
+  it('rejects a stale connection or model before any prompt is sent, including between intent and edit', async () => {
+    const deps = dependencies({
+      interaction: { connectionId: GATEWAY, modelId: 'assistant' },
+      schemaSuggestion: { connectionId: VLLM, modelId: 'template' },
+    })
+    const config = await deps.readConfig()
+    const { binding, assistant, template } = chatRecipients(config)
+    expect(assistant).toContain('Gateway · assistant')
+    expect(template).toContain('vLLM · template')
+    const caller = { ...CALLER, expectedModels: createHash('sha256').update(binding).digest('hex') }
+    const changed = { ...config, connections: config.connections.map(c => ({ ...c, baseUrl: 'https://new.example/v1' })) }
+    await expect(respondToSchemaEdit(caller, input, question, { ...deps, readConfig: async () => changed }))
+      .rejects.toMatchObject({ code: 'model_changed' })
+    expect(generateTextMock).not.toHaveBeenCalled()
+    replies(intent('edit'))
+    const readConfig = vi.fn().mockResolvedValueOnce(config).mockResolvedValueOnce({
+      ...config, routes: { ...config.routes, schemaSuggestion: { connectionId: VLLM, modelId: 'changed' } },
+    })
+    await expect(respondToSchemaEdit(caller, input, question, { ...deps, readConfig })).rejects.toMatchObject({ code: 'model_changed' })
+    expect(generateTextMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('uses the Assistant for intent, questions, window answers and corrections, and Template only for edits', async () => {
+    const deps = dependencies({
+      interaction: { connectionId: GATEWAY, modelId: 'assistant' },
+      schemaSuggestion: { connectionId: VLLM, modelId: 'template' },
+    })
+    const created: string[] = []
+    const factory = (_connection: unknown, id: string) => {
+      created.push(id)
+      return { ...model, modelId: id } as never
+    }
+    const routes = { ...deps, modelFactories: { 'openai-compatible': factory, vllm: factory } }
+    replies(intent('question'), '{"answer":"42"}', '{"answer":"42"}', '{"answer":"42"}', '{"reply":"No changes.","items":[]}',
+      intent('edit'), '{"_description":"One burial.","year":"integer"}')
+    await expect(respondToSchemaEdit(CALLER, input, question, routes)).resolves.toEqual({ answer: '42' })
+    await answerFromWindow(CALLER, { text: 'page', index: 1, count: 1 }, question, {}, routes)
+    await combineWindowAnswers(CALLER, ['42'], question, {}, routes)
+    await proposeResultCorrections(CALLER, { extractionId: GATEWAY, snapshotVersion: 1, values: [], markdown: 'source' },
+      { message: 'Check the title', history: [] }, {}, routes)
+    expect(created).toEqual(['assistant', 'assistant', 'assistant', 'assistant'])
+    await respondToSchemaEdit(CALLER, input, { ...question, message: 'Add year' }, routes)
+    expect(created.slice(-2)).toEqual(['assistant', 'template'])
+    expect(generateTextMock.mock.calls.map(([call]) => call.model.modelId))
+      .toEqual(['assistant', 'assistant', 'assistant', 'assistant', 'assistant', 'assistant', 'template'])
   })
 })
 

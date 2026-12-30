@@ -13,7 +13,7 @@ from kei_exp.kie.extract.calls import TRUNCATED_REPLY, Call
 from kei_exp.kie.extract.claude_code import ClaudeCodeCounter
 from kei_exp.kie.extract.codex import CodexCounter
 from kei_exp.kie.extract.durable import CapturePlanner, NeedsCall, canonical, digest, field_meaning
-from kei_exp.kie.extract.models import ROLE, Router, supports_source_batch
+from kei_exp.kie.extract.models import ROLE, Router, admitted_article, supports_source_batch
 from kei_exp.kie.extract.run import ExtractRequest, dispatch
 from kei_exp.kie.extract.tokens import TokenCounter
 from kei_exp.kie.passages import project
@@ -51,6 +51,15 @@ _V3_EXCLUDED_BINDING_KEYS = _V2_EXCLUDED_BINDING_KEYS | frozenset({
 class Offline(llm.OpenAIChat):
     def complete(self, **kwargs):
         raise RuntimeError("Only captured calls may run")
+
+
+class OfflineNuExtract(llm.NuExtractChat):
+    def complete(self, **kwargs):
+        raise RuntimeError("Only captured calls may run")
+
+
+def _nuextract(spec: dict) -> bool:
+    return spec["provider"] == "vllm" and "nuextract" in spec["model"].lower()
 
 
 class Budget(TokenCounter):
@@ -277,9 +286,11 @@ def _resolve_role_targets(inputs: dict) -> tuple[dict, dict, bool]:
         fallback_max=top_limit,
     )
     raw_reasoning = inputs.get("reasoningTarget")
+    reasoning_spec = fields_spec if raw_reasoning is None else _resolve_target_spec(raw_reasoning)
+    if _nuextract(reasoning_spec):
+        raise ValueError("reasoning_model_required")
     if raw_reasoning is None:
         return fields_spec, fields_spec, False
-    reasoning_spec = _resolve_target_spec(raw_reasoning)
     fields_identity = _normalize_binding_target(
         raw_fields,
         fallback_model=inputs.get("model"),
@@ -1093,6 +1104,9 @@ class Replay(CapturePlanner):
         # unit_key identifies the unit BEFORE adding guidance, so later corrections never
         # invalidate already-answered calls.
         unit_id = record if unit is None else unit
+        if isinstance(chat, OfflineNuExtract):
+            # A pre-upgrade generic JSON response cannot satisfy a native template request.
+            unit_id = ["nuextract-v1", unit_id]
         unit_key = digest([self.bindings[stage_role], unit_id, source_only, base_request])
         cached = self.unit_cache.get(unit_key)
         has_reply = False
@@ -1377,9 +1391,15 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
         raise ValueError("record_scope_mismatch")
     article, catalog = request.options.article, request.options.unified
     if article is not None:
-        # Keep omitted pins absent for replay. Only v2 source spans can opt into row blocks.
-        if (not supports_source_batch(article) or article.reading != "source_spans"
-                or article.document_overflow != "batches" or article.batches_version not in (None, 2)
+        # Studio uses the literal-field reader for bounded, structured and
+        # non-semantic methods. Its options carry no source-spans-only pins.
+        # Leave historical omitted pins absent: the raw options bind paid answers.
+        source_spans = article.reading == "source_spans" and supports_source_batch(article)
+        if (article.document_overflow != "batches"
+                or article.model_fields_set & {"form_layout", "field_localization", "allow_partial_localization",
+                                               "reply_budget"}
+                or (article.reading is not None and not source_spans)
+                or (article.batches_version is not None and (not source_spans or article.batches_version != 2))
                 or ("row_blocks" in article.model_fields_set
                     and (article.row_blocks != "auto" or article.batches_version != 2))):
             raise ValueError("unsupported_reader")
@@ -1423,12 +1443,16 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
         replay.budget = replay.budgets["fields"]
         replay.tokenizer_pins = tokenizer_pins
     evidence = replay.filter_evidence(raw_evidence)
-    fields_chat = Offline(url="", model=fields_spec["model"], max_tokens=fields_spec["maxTokens"])
+    fields_kind = OfflineNuExtract if _nuextract(fields_spec) else Offline
+    fields_chat = fields_kind(url="", model=fields_spec["model"], max_tokens=fields_spec["maxTokens"])
     if is_dual_target:
         reasoning_chat = Offline(url="", model=reasoning_spec["model"], max_tokens=reasoning_spec["maxTokens"])
         router = Router(fields_chat, reasoning_chat, runtime=replay)
     else:
         router = Router(fields_chat, fields_chat, runtime=replay)
+    request.options.article = admitted_article(
+        article, request.schema_.record_nodes, router.fields, router.reasoning,
+    )
     counters = dict(replay.budgets)
     conc = _effective_concurrency(inputs, article_concurrency)
     # With a durable runtime, chunks collects independent Article windows through

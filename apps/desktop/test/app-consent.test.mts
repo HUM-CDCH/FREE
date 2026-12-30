@@ -3,8 +3,15 @@ import assert from 'node:assert/strict'
 import { createRequire, registerHooks } from 'node:module'
 import * as React from 'react'
 import { createRoot } from 'react-dom/client'
-import type { Target } from '../src/connections.ts'
-import type { Ticket } from '../ui/native.ts'
+import { randomUUID } from 'node:crypto'
+import { activeMethod } from 'extraction/extraction-method'
+import { Connections, type Target } from '../src/connections.ts'
+import { Engine } from '../src/engine.ts'
+import { render } from '../src/export.ts'
+import { Reviews } from '../src/reviews.ts'
+import { Workspace } from '../src/workspace.ts'
+import { definition, fixture } from './archive.mts'
+import type { PdfSelection } from '../ui/native.ts'
 
 // tsx uses classic JSX when transpiling Studio primitives outside Vite's react-jsx pipeline.
 ;(globalThis as { React?: typeof React }).React = React
@@ -28,6 +35,7 @@ const {
   navigateWithFlush,
   pinSelectedTemplateId,
   quitWithFlush,
+  queuePdfSelection,
   resolveViewSelection,
   resumeExtractionFlow,
   sameTarget,
@@ -46,6 +54,63 @@ const makeTarget = (overrides: Partial<Target> = {}): Target => ({
   contextTokens: 32000,
   maxTokens: 4096,
   ...overrides,
+})
+
+test('an adopted pair of saved models resumes only the displayed selection and keeps global assignments', async t => {
+  const { q, lib, root, file } = fixture(t)
+  const noAccess = async () => { throw Error('unexpected external operation') }
+  const conns = new Connections(q, root, noAccess)
+  const calls: string[] = []
+  const engine = new Engine(q, lib, async job => {
+    calls.push(job.inputs.model)
+    const finished = Promise.resolve().then(() => q.publish(job, 1, {
+      answers: {}, snapshot: { records: [{ title: 'Synthetic' }], values: [], coverage: { processingComplete: true } },
+    }, true))
+    return { finished, control() {} }
+  })
+  const ws = new Workspace(q, lib, conns, engine, new Reviews(q), noAccess, render, noAccess)
+  const assigned = await conns.add({ provider: 'codex-cli', model: 'instruction-model' })
+  conns.assign({ extract: assigned.id })
+  const chosen = await conns.add({ provider: 'vllm', model: 'NuExtract3-FP8', baseUrl: 'https://example.invalid/v1' })
+  const { id: projectId } = lib.create('Selection')
+  const source = await lib.importPDF(projectId, file)
+  const { schemaRevisionId } = await ws.call('initializeSchemaRevision', { projectId, name: 'Test', definition })
+  const [id] = await ws.call('admit', {
+    request: randomUUID(), mode: 'single', projectId, schemaId: schemaRevisionId, sourceIds: [source.id], target: assigned,
+  })
+  await engine.idle()
+  const workspace = await ws.call('state', { projectId })
+  const { createDesktopDurableApi } = await import('../ui/desktopDurableApi.ts')
+  const api = createDesktopDurableApi((method, params) => ws.call(method, params), { getWorkspace: () => workspace })
+  const listing = await api.readExtractionModels()
+  const fields = listing.models.find(model => model.repo.includes(chosen.model))!
+  const reasoning = listing.models.find(model => model.repo.includes(assigned.model))!
+  assert.deepEqual(fields.roles, ['fields'])
+  const edit = await api.control(id, { id: randomUUID(), action: 'editing', expectedVersion: q.get(id).controlVersion })
+  const selection = {
+    targetId: fields.key, expectedVersion: edit.controlVersion, schemaRevisionId,
+    method: activeMethod(null, {}, 'ARTICLE'),
+  }
+  await assert.rejects(api.saveSelection(id, selection), { code: 'reasoning_model_required' })
+  await api.saveSelection(id, { ...selection, reasoningTargetId: reasoning.key })
+  const staged = q.get(id)
+  await api.adoptSelection(id, {
+    expectedVersion: staged.controlVersion, selectionId: staged.pendingSelection, reprocessValueIds: [],
+  })
+  const job = { ...q.get(id), unknown: 0 }
+  const options = { job, currentTarget: assigned, callResume: (params: object) => ws.call('resume', params) }
+  await assert.rejects(resumeExtractionFlow(options), /connection_changed/)
+  await assert.rejects(resumeExtractionFlow({
+    ...options, resumeSaved: true, job: { ...job, controlVersion: job.controlVersion - 1 },
+  }), /control_conflict/)
+  assert.deepEqual(calls, [assigned.model])
+  await resumeExtractionFlow({ ...options, resumeSaved: true })
+  await engine.idle()
+  assert.deepEqual(calls, [assigned.model, chosen.model])
+  assert.equal(q.get(id).inputs.selectionId, job.inputs.selectionId)
+  assert.equal(q.get(id).inputs.reasoningTarget?.model, assigned.model)
+  assert.equal(q.get(id).inputs.cleanRestartAfterVersion, undefined)
+  assert.equal(conns.effectiveRouteTarget('fields')?.model, assigned.model)
 })
 
 test('batchJobForSource selects the active PDF job by index and never falls back to index 0', () => {
@@ -131,33 +196,87 @@ test('explicit Resume retries only the displayed selection and never authorizes 
   })
 })
 
-test('bindDrop ignores drops while a dialog is open and stops receiving after unmount cleanup', async () => {
-  let listener: ((files: Ticket[]) => void) | undefined
-  const received: Ticket[][] = []
+test('picker and drop account for every selected PDF, including rejected files and partially queued groups', async () => {
+  const submitted: number[][] = []
+  let prepared = 0
+  const files = Array.from({ length: 256 }, (_, i) => ({ ticket: i + 1, name: `file-${i + 1}.pdf` }))
+  const options = {
+    projectId: 'project', ocr: true, ocrModel: 'surya' as const, layout: 'single' as const,
+    prepare: async () => { prepared++ },
+    enqueue: async ({ files }: { files: readonly { ticket: number }[] }) => {
+      submitted.push(files.map(({ ticket }) => ticket))
+      const ingestions = files.map(({ ticket }) => ({
+        workflowId: String(ticket), status: 'queued' as const, name: 'file.pdf', createdAt: new Date().toISOString(),
+      }))
+      return { ingestions, workflowIds: ingestions.map(row => row.workflowId) }
+    },
+  }
+  const offer = (selected: number): PdfSelection => ({ selected, files: files.slice(0, selected), rejected: [] })
+  assert.equal(await queuePdfSelection({ ...options, selection: offer(0) }), undefined)
+  const over = await queuePdfSelection({ ...options, selection: { selected: 257, files: [], rejected: [], limit: 256 } })
+  assert.match(over!, /257 selected.*No files queued.*groups of 256/)
+  assert.equal(prepared, 0)
+  assert.equal(submitted.length, 0)
+  for (const selected of [255, 256]) {
+    const report = await queuePdfSelection({ ...options, selection: offer(selected) })
+    assert.equal(report, `${selected} selected. ${selected} queued.`)
+    assert.deepEqual(submitted.flat(), files.slice(0, selected).map(item => item.ticket))
+    assert.ok(submitted.every(group => group.length <= 50))
+    submitted.length = 0
+  }
+  const mixed = await queuePdfSelection({ ...options, selection: {
+    selected: 4, files: files.slice(0, 1),
+    rejected: [
+      { position: 2, reason: 'not_pdf' },
+      { position: 3, reason: 'unavailable' },
+      { position: 4, reason: 'filename_too_long' },
+    ],
+  } })
+  assert.match(mixed!, /4 selected\. 1 queued\. 3 skipped\./)
+  assert.match(mixed!, /Item 2.*PDF.*Item 3.*accessible.*Item 4.*180 Unicode/)
+  assert.deepEqual(submitted, [[1]])
+  submitted.length = 0
+  const interrupted = await queuePdfSelection({
+    ...options, selection: offer(61),
+    enqueue: async params => {
+      if (submitted.length) throw Error('invalid_ticket')
+      return options.enqueue(params)
+    },
+  })
+  assert.match(interrupted!, /61 selected\. 50 queued\. 11 unconfirmed.*Check Sources.*no longer available/)
+  assert.equal(submitted.flat().length, 50)
+})
+
+test('bindDrop reports a blocked drop while a dialog is open and stops receiving after unmount cleanup', async () => {
+  let listener: ((selection: PdfSelection) => void) | undefined
+  const received: PdfSelection[] = [], blocked: PdfSelection[] = []
+  const drop = (ticket: number, name: string) => ({ selected: 1, files: [{ ticket, name }], rejected: [] })
   let dialogOpen = false
 
   const cleanup = bindDrop(
     async (cb) => { listener = cb },
     (files) => received.push(files),
     () => dialogOpen,
+    selection => blocked.push(selection),
   )
 
   assert.ok(listener)
-  listener([{ ticket: 1, name: 'first.pdf' }])
-  assert.deepEqual(received, [[{ ticket: 1, name: 'first.pdf' }]])
+  listener(drop(1, 'first.pdf'))
+  assert.deepEqual(received, [drop(1, 'first.pdf')])
 
   // Drops while a confirmation or modal dialog is open must be ignored.
   dialogOpen = true
-  listener([{ ticket: 2, name: 'during-dialog.pdf' }])
+  listener(drop(2, 'during-dialog.pdf'))
+  assert.deepEqual(blocked, [drop(2, 'during-dialog.pdf')])
   assert.equal(received.length, 1)
 
   dialogOpen = false
-  listener([{ ticket: 3, name: 'after-dialog.pdf' }])
+  listener(drop(3, 'after-dialog.pdf'))
   assert.equal(received.length, 2)
 
   // After Board unmounts (navigating to Home), stale channel callbacks must be ignored.
   cleanup()
-  listener([{ ticket: 4, name: 'after-home.pdf' }])
+  listener(drop(4, 'after-home.pdf'))
   assert.equal(received.length, 2)
 
   // Failed subscription rejects safely without unhandled rejection.
@@ -508,6 +627,21 @@ test('Round 8 HIGH #3, MEDIUM #10 & #11: direct resume refreshes without retry o
     refresh: () => { refreshed += 1 },
   }), /connection_changed/)
   assert.equal(refreshed, 1)
+
+  // A per-job selection can resume without changing global assignments or restarting.
+  const selected = { ...job, unknown: 2, inputs: { ...job.inputs, selectionId: 'selection-b', target: targetB, reasoningTarget: targetA } }
+  const savedOptions = {
+    job: selected,
+    currentTarget: targetA,
+    callResume: async (params: unknown) => assert.deepEqual(params, {
+      id: job.id, confirmedUnknown: true, confirmedOriginalTarget: true,
+      expectedSelectionId: 'selection-b', expectedControlVersion: 2,
+    }),
+  }
+  await assert.rejects(resumeExtractionFlow(savedOptions), /connection_changed/)
+  await assert.rejects(resumeExtractionFlow({ ...savedOptions, resumeSaved: true, restart: true }), /connection_changed/)
+  await assert.rejects(resumeExtractionFlow({ ...savedOptions, job, resumeSaved: true }), /connection_changed/)
+  assert.equal(await resumeExtractionFlow({ ...savedOptions, resumeSaved: true }), true)
 
   // Direct resume succeeds cleanly when server confirms target matches.
   const directResumed = await resumeExtractionFlow({

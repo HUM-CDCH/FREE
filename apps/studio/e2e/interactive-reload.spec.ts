@@ -53,6 +53,15 @@ async function describeRecord(page: Page, text: string) {
 
 const revisionCount = () => stack!.schemaRevisions().then((revisions) => revisions.length)
 
+async function savedFields(page: Page) {
+  const revision = (await stack!.schemaRevisions()).at(-1)!
+  const response = await page.request.get(e2eStudioPath(
+    `/api/schema-revisions/${revision.schemaRevisionId}?projectContextId=${stack!.projectContextId}&extractionSchemaId=${stack!.extractionSchemaId}`,
+  ))
+  expect(response.ok()).toBe(true)
+  return schemaRevisionResponseSchema.parse(await response.json()).revision.schemaNodes
+}
+
 test('suggested note provenance survives saving, editing and reloading @deterministic', async ({ page }) => {
   test.setTimeout(120_000)
   stack = await prepareInteractiveDocument(page, { hasKey: false })
@@ -67,14 +76,7 @@ test('suggested note provenance survives saving, editing and reloading @determin
   await regenerate(page, 'Suggest the title')
   await expect.poll(revisionCount, { timeout: 20_000 }).toBe(2)
 
-  const savedField = async () => {
-    const revision = (await stack!.schemaRevisions()).at(-1)!
-    const response = await page.request.get(e2eStudioPath(
-      `/api/schema-revisions/${revision.schemaRevisionId}?projectContextId=${stack!.projectContextId}&extractionSchemaId=${stack!.extractionSchemaId}`,
-    ))
-    expect(response.ok()).toBe(true)
-    return schemaRevisionResponseSchema.parse(await response.json()).revision.schemaNodes[0]
-  }
+  const savedField = async () => (await savedFields(page))[0]
   expect(await savedField()).toMatchObject({ description: suggestion, descriptionSource: 'suggested' })
 
   await page.reload()
@@ -89,6 +91,55 @@ test('suggested note provenance survives saving, editing and reloading @determin
   const field = await savedField()
   expect(field.description).toBe(edited)
   expect(field).not.toHaveProperty('descriptionSource')
+})
+
+test('regeneration keeps both notes until a rewrite is accepted, and reload preserves the choices @deterministic', async ({ page }) => {
+  test.setTimeout(120_000)
+  stack = await prepareInteractiveDocument(page, { hasKey: false })
+  await stack.open()
+  await openRailView(page, 'Template')
+  const field = (name: string) => page.getByRole('listitem', { name, exact: true })
+  const title = 'Copy the short title.'
+  const year = 'Use the year of publication.'
+  const proposed = 'Copy the whole title and subtitle.'
+  for (const [name, note, count] of [['title', title, 2], ['year', year, 3]] as const) {
+    await field(name).hover()
+    await field(name).getByRole('button', { name: `Add note to ${name}`, exact: true }).click()
+    await page.getByRole('textbox', { name: 'Field notes' }).fill(note)
+    await page.getByRole('button', { name: 'Save', exact: true }).click()
+    await expect.poll(revisionCount, { timeout: 20_000 }).toBe(count)
+  }
+
+  stack.model.reply({ text: JSON.stringify({
+    template: { _description: 'One interactive record.', title: 'string', year: 'integer', place: 'string' },
+    fieldDescriptions: [
+      { path: ['title'], description: proposed },
+      { path: ['year'], description: 'Use the year of the reprint.' },
+    ],
+  }) })
+  await regenerate(page, 'Add a place and suggest updated notes.')
+  const proposals = page.getByRole('region', { name: 'Suggested field notes' })
+  await expect(proposals).toBeVisible({ timeout: 20_000 })
+  await expect.poll(revisionCount, { timeout: 20_000 }).toBe(4)
+  const originals = await savedFields(page)
+  expect(originals.find(node => node.name === 'title')?.description).toBe(title)
+  expect(originals.find(node => node.name === 'year')?.description).toBe(year)
+  await proposals.getByRole('group', { name: 'year' }).getByRole('button', { name: 'Keep my note' }).click()
+  expect(await revisionCount()).toBe(4)
+  await proposals.getByRole('group', { name: 'title' }).getByRole('button', { name: 'Accept suggestion' }).click()
+  await expect(proposals).toHaveCount(0)
+  await expect.poll(revisionCount, { timeout: 20_000 }).toBe(5)
+  const saved = await savedFields(page)
+  const accepted = saved.find(node => node.name === 'title')
+  expect(accepted?.description).toBe(proposed)
+  expect(accepted).not.toHaveProperty('descriptionSource')
+  expect(saved.find(node => node.name === 'year')?.description).toBe(year)
+
+  await page.reload()
+  await openRailView(page, 'Template')
+  await expect(field('title').getByText(proposed, { exact: true })).toBeVisible()
+  await expect(field('year').getByText(year, { exact: true })).toBeVisible()
+  await expect(proposals).toHaveCount(0)
 })
 
 test('a scalar note edited through template chat is reviewed, saved and retained after reload @deterministic', async ({ page }) => {

@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
+import { HistoryPages } from './HistoryPages'
+import { useHistoryPage } from './useHistoryPage'
 import type { ValueHistory as History } from '../shared/documentHistory.contract'
 import { useDurableApi } from './durableApi'
 import { reviewedValueSummary, shownValue } from './reviewVocabulary'
 import Button from './ui/Button'
 
-const at = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+const at = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' })
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`
 
 type Reading = History['readings'][number]
@@ -45,34 +47,11 @@ export default function ValueHistory({ projectContextId, sourceDocumentId, extra
   onBack: () => void
 }) {
   const api = useDurableApi()
-  const [history, setHistory] = useState<History | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [syncGeneration, setSyncGeneration] = useState(0)
-  const [wasVisible, setWasVisible] = useState(visible)
-  const requestTokenRef = useRef(0)
-  const activeRequestRef = useRef<{ controller: AbortController; token: number } | null>(null)
-  if (visible !== wasVisible) {
-    setWasVisible(visible)
-    if (visible) {
-      setHistory(null)
-      setError(null)
-    }
-  }
-  useEffect(() => {
-    if (!visible || !projectContextId || !api.subscribeSchemaSync) return
-    return api.subscribeSchemaSync(projectContextId, (event) => {
-      if (event.kind === 'deleted' || event.kind === 'focus') {
-        // R29-9: Abort any in-flight value-history read and advance the request token synchronously
-        // so a stale response resolving before effect cleanup cannot restore deleted rows.
-        requestTokenRef.current += 1
-        activeRequestRef.current?.controller.abort()
-        activeRequestRef.current = null
-        setHistory(null)
-        setError(null)
-        setSyncGeneration((n) => n + 1)
-      }
-    })
-  }, [visible, projectContextId, api])
+  const read = useCallback((signal: AbortSignal, before?: string) =>
+    before ? api.readValueHistory(projectContextId, sourceDocumentId, extractionId, valueId, signal, before)
+      : api.readValueHistory(projectContextId, sourceDocumentId, extractionId, valueId, signal),
+  [api, projectContextId, sourceDocumentId, extractionId, valueId])
+  const { history, page, turn, error } = useHistoryPage(projectContextId, visible, refreshKey, read)
   // Focus follows the researcher: to the heading when the history opens, to a row whose Open became "Shown".
   const headingRef = useRef<HTMLHeadingElement>(null), rows = useRef(new Map<string, HTMLLIElement>()), opened = useRef<string | null>(null)
   useEffect(() => { headingRef.current?.focus() }, [])
@@ -81,30 +60,6 @@ export default function ValueHistory({ projectContextId, sourceDocumentId, extra
     rows.current.get(opened.current)?.focus()
     opened.current = null
   }, [shownExtractionId, history])
-  useEffect(() => {
-    if (!visible) return
-    const controller = new AbortController()
-    const token = ++requestTokenRef.current
-    activeRequestRef.current = { controller, token }
-    api.readValueHistory(projectContextId, sourceDocumentId, extractionId, valueId, controller.signal).then(
-      (read) => {
-        if (!controller.signal.aborted && requestTokenRef.current === token) {
-          setHistory(read)
-          setError(null)
-        }
-      },
-      (cause) => {
-        if (!controller.signal.aborted && requestTokenRef.current === token) {
-          setHistory(null)
-          setError(cause instanceof Error ? cause.message : 'The value history could not be read.')
-        }
-      },
-    )
-    return () => {
-      controller.abort()
-      if (activeRequestRef.current?.token === token) activeRequestRef.current = null
-    }
-  }, [visible, projectContextId, sourceDocumentId, extractionId, valueId, refreshKey, syncGeneration, api])
   return (
     <section aria-label={`History of ${name}`} className="rounded-md border border-line bg-surface p-3 text-secondary">
       <div className="flex items-baseline justify-between gap-2">
@@ -112,12 +67,15 @@ export default function ValueHistory({ projectContextId, sourceDocumentId, extra
         <button type="button" className="shrink-0 cursor-pointer text-compact text-accent underline" onClick={onBack}>Whole document</button>
       </div>
       <p className="m-0 text-compact text-ink-muted">Latest reading from each Extraction</p>
+      <HistoryPages page={page} turn={turn} next={history?.nextBefore} />
       {error && <p role="alert" className="text-danger [overflow-wrap:anywhere]">{error}</p>}
       {!history && !error && <p className="m-0 pt-2 text-ink-muted">Loading…</p>}
       {history && <div className="space-y-2 pt-2">
         <ol aria-label={`Readings of ${name}`} className="m-0 list-none space-y-2 p-0">
           {history.readings.map((reading) => {
             const shown = reading.extractionId === shownExtractionId
+            const revision = `${reading.schemaRevision.templateName ?? 'template'} rev ${reading.schemaRevision.revisionNumber}`
+            const when = `${at(reading.createdAt)} · ${revision}`
             const edited = reading.decision?.action === 'EDITED'
             const text = valueText(reading)
             return (
@@ -127,16 +85,16 @@ export default function ValueHistory({ projectContextId, sourceDocumentId, extra
                   <span className="block break-words text-ink">{reading.decision?.action === 'REJECTED' ? <s>{text}</s> : text}</span>
                   {edited && <span className="block text-compact text-ink-muted [overflow-wrap:anywhere]">Extracted: <s>{reviewedValueSummary(reading.node, reading.modelValue)}</s></span>}
                   <span className="block text-compact text-ink-muted [overflow-wrap:anywhere]">
-                    {[at(reading.createdAt), decisionWord(reading), `template rev ${reading.schemaRevision.revisionNumber}`,
+                    {[at(reading.createdAt), decisionWord(reading), revision,
                       reading.node.name !== name && `named ${reading.node.name}`].filter(Boolean).join(' · ')}
                   </span>
                 </span>
                 <div className="flex shrink-0 items-center gap-1.5">
                   {onCompare && reading.status !== 'FAILED' && !shown && (
-                    <Button aria-label={`Compare Extraction of ${at(reading.createdAt)}`} onClick={() => onCompare(reading.extractionId)}>Compare</Button>
+                    <Button aria-label={`Compare Extraction of ${when}`} onClick={() => onCompare(reading.extractionId)}>Compare</Button>
                   )}
                   {shown ? <span className="shrink-0 text-compact font-semibold text-accent">Shown</span>
-                    : <Button aria-label={`Open Extraction of ${at(reading.createdAt)}`} onClick={() => { opened.current = reading.extractionId; onOpen(reading.extractionId) }}>Open</Button>}
+                    : <Button aria-label={`Open Extraction of ${when}`} onClick={() => { opened.current = reading.extractionId; onOpen(reading.extractionId) }}>Open</Button>}
                 </div>
               </li>
             )
@@ -144,7 +102,7 @@ export default function ValueHistory({ projectContextId, sourceDocumentId, extra
         </ol>
         {history.unmatched > 0 && <p className="m-0 text-compact text-ink-muted">No matching value in {plural(history.unmatched, 'Extraction')}.</p>}
         {history.untraceableRevisions > 0 && <p className="m-0 text-compact text-ink-muted">Not traceable across {plural(history.untraceableRevisions, 'different source revision')}.</p>}
-        {history.truncated && <p className="m-0 text-compact text-ink-muted">Searched only the newest Extractions of this document.</p>}
+        {(history.truncated || page > 1) && <p className="m-0 text-compact text-ink-muted">Counts apply to this page of Extractions.</p>}
       </div>}
     </section>
   )

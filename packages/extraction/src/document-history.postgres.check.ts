@@ -42,6 +42,35 @@ async function fixture(t: TestContext, name: string) {
   return { admin, source, history, d1, repository, extraction, snapshot, reprocess }
 }
 
+test('History pages break timestamp ties, cross empty value windows and exclude other documents', async t => {
+  const { source, history, d1, repository: { createDurableRepository, DOCUMENT_HISTORY_LIMIT }, extraction } =
+    await fixture(t, 'history_pages')
+  const owner = createDurableRepository(history.accountId, source)
+  const ids = []
+  for (let i = 0; i <= DOCUMENT_HISTORY_LIMIT; i++) {
+    ids.push((await extraction('2026-10-01T10:00:00.001Z')).id)
+  }
+  ids.sort().reverse()
+  const scope = [history.projectContextId, d1.sourceDocumentId] as const
+  const first = await owner.documentHistory(...scope)
+  assert.equal(first.truncated, true)
+  assert.deepEqual(first.extractions.map(row => row.extractionId), ids.slice(0, -1))
+  const cursor = first.extractions.at(-1)!.extractionId
+  const missing = await owner.valueHistory(...scope, ids[0]!, 'title')
+  assert.equal(missing.nextBefore, cursor)
+  assert.equal(missing.readings.length, 0)
+  await extraction('2026-10-02T10:00:00.001Z')
+  const older = await owner.documentHistory(...scope, cursor)
+  assert.equal(older.truncated, false)
+  assert.deepEqual(older.extractions.map(row => row.extractionId), ids.slice(-1))
+  const value = await owner.valueHistory(...scope, ids[0]!, 'title', cursor)
+  assert.equal(value.unmatched, 1)
+  assert.equal(value.truncated, false)
+  assert.deepEqual((await owner.documentHistory(...scope, randomUUID())).extractions, [])
+  const other = await owner.documentHistory(history.projectContextId, history.documents.d2.sourceDocumentId, cursor)
+  assert.deepEqual(other.extractions, [])
+})
+
 /** The document History list: live Extractions only, newest first, to their owner only, with the schema revisions their
  *  results and inputs used, their finalized reviews and whether they read the current Source Representation. */
 test('document history lists an owned document\'s live Extractions with their revisions and reviews', async t => {
@@ -71,8 +100,8 @@ test('document history lists an owned document\'s live Extractions with their re
   await admin.query('UPDATE extraction_runtime.head SET "pendingSelectionId"=$2 WHERE id=$1', [newest.id, await selection(newest.id, newest.selectionId)])
 
   const revisionNumber = async (id: string) => (await admin.query('SELECT "revisionNumber" FROM public."schemaRevision" WHERE id=$1', [id])).rows[0].revisionNumber as number
-  const article = { schemaRevisionId: history.revisions.article, revisionNumber: await revisionNumber(history.revisions.article) }
-  const catalog = { schemaRevisionId: history.revisions.catalog, revisionNumber: await revisionNumber(history.revisions.catalog) }
+  const article = { schemaRevisionId: history.revisions.article, templateName: 'Article', revisionNumber: await revisionNumber(history.revisions.article) }
+  const catalog = { schemaRevisionId: history.revisions.catalog, templateName: 'Catalog', revisionNumber: await revisionNumber(history.revisions.catalog) }
   const owner = createDurableRepository(history.accountId, source)
   const listed = await owner.documentHistory(history.projectContextId, d1.sourceDocumentId)
   assert.equal(listed.truncated, false)
@@ -139,7 +168,7 @@ test('value history follows one value by identity across the document\'s Extract
   const [latest, earlier] = traced.readings
   const revisionNumber = (await admin.query('SELECT "revisionNumber" FROM public."schemaRevision" WHERE id=$1', [history.revisions.article])).rows[0].revisionNumber
   assert.deepEqual({ ...latest, createdAt: undefined, status: undefined }, { extractionId: renamed.id, createdAt: undefined, status: undefined, snapshotVersion: 1,
-    schemaRevision: { schemaRevisionId: history.revisions.article, revisionNumber }, node: { ...title, name: 'heading' }, processing: 'saved',
+    schemaRevision: { schemaRevisionId: history.revisions.article, revisionNumber, templateName: 'Article' }, node: { ...title, name: 'heading' }, processing: 'saved',
     modelValue: 'New title', disagreement: null, decision: { action: 'EDITED', value: 'Fixed title' }, decisionIncompatible: false })
   assert.equal(earlier!.node.name, 'title')
   assert.equal(earlier!.modelValue, 'Old title')

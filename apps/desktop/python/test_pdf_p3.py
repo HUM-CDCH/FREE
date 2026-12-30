@@ -51,6 +51,7 @@ from transformers import AutoModelForImageTextToText, AutoProcessor, TokenizersB
 from kei_exp import weights  # noqa: E402
 from kei_exp.canonical import sha256_file  # noqa: E402
 from kei_exp.cut import CutError  # noqa: E402
+from kei_exp.kie.passages import project  # noqa: E402
 from kei_exp.pagefile import load_result  # noqa: E402
 from kei_exp.pages import BookPages  # noqa: E402
 from kei_exp.regions import DEFAULT_LAYOUT_MODEL, Region  # noqa: E402
@@ -319,7 +320,8 @@ def test_native_markdown_and_formula_item_parity(env, monkeypatch):
     doc.add_text(label=DocItemLabel.FORMULA, text="a + b = c", orig="a + b = c", prov=prov(130, 150, 9))
     doc.add_text(label=DocItemLabel.TEXT, text="Body paragraph.", prov=prov(170, 190, 15))
 
-    fake_result = SimpleNamespace(status=ConversionStatus.SUCCESS, errors=[], document=doc)
+    fake_result = SimpleNamespace(status=ConversionStatus.SUCCESS, errors=[], document=doc,
+                                  pages=[SimpleNamespace(page_no=1)])
     monkeypatch.setattr(pdf, "DocumentConverter", lambda **_kw: SimpleNamespace(convert=lambda *_a, **_k: fake_result))
     monkeypatch.setattr(pdf, "decide_device", lambda _d: "cpu")
 
@@ -390,7 +392,8 @@ def test_tableformer_verified_separately_from_installed_layout(env, damage):
     assert pdf._select(local, "layout") == (folders["layout"], "a" * 40)
 
 
-def test_tableformer_native_conversion_uses_verified_independent_root(env, monkeypatch):
+@pytest.mark.parametrize("ocr", [False, True])
+def test_tableformer_native_conversion_uses_verified_independent_root(env, monkeypatch, ocr):
     # Exercise the real PDF backend, Docling pipeline, table model and exports. Stub only inference.
     from docling.datamodel.base_models import Cluster, LayoutPrediction
     from docling.pipeline import standard_pdf_pipeline
@@ -437,7 +440,11 @@ def test_tableformer_native_conversion_uses_verified_independent_root(env, monke
     monkeypatch.setattr(tf_predictor, "TFPredictor", Predictor)
     monkeypatch.setattr(pdf, "decide_device", lambda _d: "cpu")
     run = tmp_path / "native_table"
-    result = pdf.convert(path, run, ocr=False, local=local)
+    # Enabling selective OCR must keep the verified native table and leave both
+    # OCR models unloaded when there are no unread regions.
+    monkeypatch.setattr(AutoModelForImageTextToText, "from_pretrained",
+                        lambda *_a, **_kw: pytest.fail("unexpected OCR on a readable native table"))
+    result = pdf.convert(path, run, ocr=ocr, local=local, ocr_model="surya")
     assert result["incompletePages"] == [] and result["ocr"] is None
     assert seen == ["Year", "Count", "2020", "17"]
     loaded = load_result(run / "result", source_sha256=sha256_file(path))
@@ -556,6 +563,7 @@ def test_scanned_route_cut_auto_scopes_artifacts_path_and_never_hits_hub(env, mo
     loaded = load_result(run / "result", source_sha256=sha256_file(scan_pdf))
     assert loaded.manifest.recipe["cut"] == "auto"
     assert loaded.manifest.recipe["transcriber"] == "surya"
+    assert loaded.manifest.recipe["crop_dpi"] == 250
     assert loaded.manifest.recipe["text_rules"] == 3
     assert loaded.manifest.fingerprint == pdf.fingerprint(loaded.manifest.recipe)
     assert loaded.manifest.recipe["page_source"] == "pdf"
@@ -616,7 +624,7 @@ def test_hybrid_route_keeps_cut_none_and_skips_cut_pages(env, monkeypatch):
             payload={"blocks": [{"label": "SectionHeader", "bbox": [72.0, 68.0, 220.0, 88.0], "html": "<h2>Native</h2>"}]},
             stats={}, markdown="## Native", text="Native", incomplete=None, source_page=1,
         )
-        return Transcription({}, [page]), [(OcrRegion(1, (72.0, 242.0, 372.0, 542.0)), "figure", False)], False
+        return Transcription({}, [page]), [pdf.HybridRegion(OcrRegion(1, (72.0, 242.0, 372.0, 542.0)), "figure", 1, 0)], False
 
     def responder(_idx, _prompt, _image, _gen):
         return '<div data-label="Text" data-bbox="50 50 950 950"><p>Figure OCR</p></div>', 10
@@ -979,7 +987,7 @@ def test_surya_24pt_expansion_on_hybrid_artwork_recovers_and_drops_neighbour(env
             payload={"blocks": [{"label": "SectionHeader", "bbox": [72.0, 68.0, 220.0, 88.0], "html": "<h2>Heading</h2>"}]},
             stats={}, markdown="## Heading", text="Heading", incomplete=None, source_page=1,
         )
-        return Transcription({}, [page]), [(OcrRegion(1, (72.0, 242.0, 372.0, 542.0)), "figure", False)], False
+        return Transcription({}, [page]), [pdf.HybridRegion(OcrRegion(1, (72.0, 242.0, 372.0, 542.0)), "figure", 1, 0)], False
 
     seen_sizes: list[tuple[int, int]] = []
 
@@ -1054,6 +1062,7 @@ def test_granite_per_page_value_error_marks_incomplete_without_aborting_pdf(env,
     loaded = load_result(run / "result", source_sha256=sha256_file(scan3))
     assert loaded.manifest.status == "incomplete"
     assert loaded.manifest.recipe["transcriber"] == "vlm"
+    assert loaded.manifest.recipe["crop_dpi"] == 250
     assert loaded.manifest.recipe["cut"] == "auto"
     assert loaded.pages[1].complete is True and "Granite page one text" in loaded.pages[1].markdown
     assert loaded.pages[2].complete is False and any("page 2" in w for w in loaded.pages[2].warnings)
@@ -1112,7 +1121,7 @@ def test_granite_hybrid_artwork_value_error_preserves_native_text_and_marks_page
             payload={"blocks": [{"label": "Text", "bbox": [72.0, 68.0, 260.0, 88.0], "html": "<p>Native prose preserved</p>"}]},
             stats={}, markdown="Native prose preserved", text="Native prose preserved", incomplete=None, source_page=1,
         )
-        return Transcription({}, [page]), [(OcrRegion(1, (72.0, 242.0, 372.0, 542.0)), "figure", False)], False
+        return Transcription({}, [page]), [pdf.HybridRegion(OcrRegion(1, (72.0, 242.0, 372.0, 542.0)), "figure", 1, 0)], False
 
     FakeProcessor, FakeModel, _ = _make_granite_mocks(lambda _idx, _cap: ("<doclang>missing close", 15))
     monkeypatch.setattr(pdf, "_layout", fake_layout)
@@ -1175,3 +1184,160 @@ def test_surya_block_failed_text_retry_empty_marks_page_incomplete_and_confidenc
     assert any("1 OCR block failed on page 1" in w for w in loaded.pages[1].warnings)
     assert "Second block succeeded" in loaded.pages[1].markdown
     assert _network_events == []
+
+
+def _native_result(monkeypatch, numbers, *, status=ConversionStatus.SUCCESS, errors=()):
+    doc = DoclingDocument(name="native")
+    for n in numbers:
+        doc.add_page(page_no=n, size=Size(width=595, height=842))
+        text = f"Page {n} native."
+        doc.add_text(label=DocItemLabel.TEXT, text=text, prov=ProvenanceItem(
+            page_no=n, charspan=(0, len(text)),
+            bbox=BoundingBox(l=72, t=60, r=300, b=80, coord_origin=CoordOrigin.TOPLEFT)))
+    result = SimpleNamespace(document=doc, status=status, errors=errors,
+                             pages=[SimpleNamespace(page_no=n) for n in numbers])
+    monkeypatch.setattr(pdf, "DocumentConverter", lambda **_kw: SimpleNamespace(convert=lambda *_a, **_k: result))
+    monkeypatch.setattr(pdf, "decide_device", lambda _d: "cpu")
+
+
+def _responses(monkeypatch, model, texts):
+    if model == "surya":
+        # The synthetic OCR boxes are independent of the typography of the test PDF.
+        monkeypatch.setattr(pdf, "_drop_blank_text_blocks", lambda _image, blocks: blocks)
+        def respond(idx, *_args):
+            text = texts[idx]
+            if text is None:
+                return '<div data-label="Picture" data-bbox="0 0 1000 1000"><img/></div>', 12
+            return f'<div data-label="Text" data-bbox="20 20 980 980"><p>{text}</p></div>', 12
+
+        processor, decoder, calls = _make_surya_mocks(respond)
+    else:
+        class Deserializer:
+            def deserialize_str(self, fragment):
+                return _make_docling_page_doc(fragment.removeprefix("<doclang>").removesuffix("</doclang>"))
+
+        monkeypatch.setattr(pdf, "DocLangDocDeserializer", Deserializer)
+        processor, decoder, calls = _make_granite_mocks(lambda idx, _cap: (f"<doclang>{texts[idx]}</doclang>", 12))
+    monkeypatch.setattr(AutoProcessor, "from_pretrained", processor.from_pretrained)
+    monkeypatch.setattr(AutoModelForImageTextToText, "from_pretrained", decoder.from_pretrained)
+    return calls
+
+
+@pytest.mark.parametrize("model", ["surya", pdf.OCR])
+def test_glyph_repair_stays_before_artwork_at_shared_anchor(env, monkeypatch, model):
+    root, local, _ = env
+    path = root / "order.pdf"
+    text_pdf(path, [["Top", "Repair", "Artwork", "Bottom"]])
+    _native_result(monkeypatch, [1])
+
+    def block(text, y):
+        return {"html": f"<p>{text}</p>", "bbox": [72, y, 350, y + 13], "label": "Text",
+                "confidence": None, "error": False, "skipped": False}
+
+    blocks = [block("Top", 60), block("Broken\x01", 90), block("Bottom", 240)]
+    monkeypatch.setattr(pdf, "native_regions", lambda *_a, **_kw: (OcrRegion(1, (72., 120., 350., 211.)),))
+    original = pdf.blocks_of
+    monkeypatch.setattr(pdf, "blocks_of", lambda *args, **kw: original(*args, **kw) if kw.get("ocr") else blocks)
+    _responses(monkeypatch, model, ["Artwork", "Repair"])  # inference order
+    run = root / "run"
+    result = pdf.convert(path, run, ocr=True, local=local, ocr_model=model)
+    assert result["incompletePages"] == []
+    loaded = load_result(run / "result", source_sha256=sha256_file(path))
+    page = loaded.pages[1]
+    assert loaded.manifest.recipe["crop_dpi"] == 250
+    expected = ["Top", "Repair", "Artwork", "Bottom"]
+    assert page.markdown.split() == expected
+    assert [s.text for s in page.segments] == expected
+    assert [(c.kind, c.order) for c in page.units[0].crops] == [("text", 0), ("figure", 1)]
+    passages = project(run, loaded).passages
+    assert [(p.id, p.text) for p in passages] == [(f"p1_s{i}", text) for i, text in enumerate(expected)]
+    for passage, crop in zip(passages[1:3], page.units[0].crops, strict=True):
+        assert (passage.crop, passage.crop_order, passage.crop_bbox_pt) == (crop.crop, crop.order, crop.bbox_pt)
+
+
+def test_picture_only_ocr_cannot_complete_inked_page_in_mixed_pdf(env, monkeypatch):
+    from pypdf import PdfWriter
+
+    root, local, _ = env
+    path = root / "mixed.pdf"
+    text_pdf(root / "native.pdf", [["Page 1 native."]])
+    writer = PdfWriter()
+    writer.append(str(root / "native.pdf"))
+    writer.append(str(_make_scan_pdf(root / "scan.pdf")))
+    writer.add_blank_page(595, 842)
+    writer.write(path)
+    _native_result(monkeypatch, [1, 2, 3])
+    calls = _responses(monkeypatch, "surya", [None])
+    result = pdf.convert(path, root / "run", ocr=True, local=local, ocr_model="surya")
+    assert len(calls) == 1
+    assert result["incompletePages"] == [2]
+    pages = load_result(root / "run" / "result", source_sha256=sha256_file(path)).pages
+    assert pages[1].complete and pages[3].complete
+    assert not pages[2].complete
+    assert any("returned no text" in warning for warning in pages[2].warnings)
+
+
+@pytest.mark.parametrize("omitted", [True, False])
+def test_partial_layout_keeps_good_pages_and_retries_only_the_failure(env, monkeypatch, omitted):
+    root, local, _ = env
+    path = root / "partial.pdf"
+    text_pdf(path, [["First"], ["Second"], ["Third"]])
+    errors = [] if omitted else [SimpleNamespace(page_no=2, error_message="layout failed")]
+    _native_result(monkeypatch, [1, 3] if omitted else [1, 2, 3],
+                   status=ConversionStatus.PARTIAL_SUCCESS, errors=errors)
+    calls = _responses(monkeypatch, "surya", ["Recovered page two"])
+    result = pdf.convert(path, root / "partial", ocr=False, local=local)
+    assert result["incompletePages"] == [2] and not calls
+    pages = load_result(root / "partial" / "result", source_sha256=sha256_file(path)).pages
+    assert not pages[2].complete and not pages[2].markdown
+    for n in (1, 3):
+        assert pages[n].complete and pages[n].markdown == f"Page {n} native."
+    result = pdf.convert(path, root / "recovered", ocr=True, local=local, ocr_model="surya")
+    assert result["incompletePages"] == [] and len(calls) == 1
+    pages = load_result(root / "recovered" / "result", source_sha256=sha256_file(path)).pages
+    assert [pages[n].markdown for n in (1, 2, 3)] == ["Page 1 native.", "Recovered page two", "Page 3 native."]
+
+
+@pytest.mark.parametrize("status", [ConversionStatus.FAILURE, ConversionStatus.PARTIAL_SUCCESS])
+def test_unattributed_layout_failure_is_not_silently_accepted(env, monkeypatch, status):
+    root, local, _ = env
+    path = root / "failed.pdf"
+    text_pdf(path, [["First"]])
+    _native_result(monkeypatch, [1], status=status, errors=[SimpleNamespace(page_no=None, error_message="global")])
+    with pytest.raises(RuntimeError, match="Docling layout failed"):
+        pdf.convert(path, root / "run", ocr=False, local=local)
+
+
+@pytest.mark.parametrize("ocr", [False, True])
+def test_all_blank_pdf_is_not_a_complete_source(env, monkeypatch, ocr):
+    root, local, _ = env
+    path = root / "blank.pdf"
+    with pdfium.PdfDocument.new() as empty:
+        empty.new_page(595, 842)
+        empty.save(path)
+    monkeypatch.setattr(pdf, "cut_pages", lambda *_a, **_kw: [])
+    with pytest.raises(ConversionError, match="No readable content"):
+        pdf.convert(path, root / "run", ocr=ocr, local=local, ocr_model="surya")
+    assert not (root / "run" / "result" / "result.json").exists()
+
+
+@pytest.mark.parametrize("empty_cut", [False, True])
+def test_unread_inked_page_in_fully_scanned_pdf_is_not_silently_complete(env, monkeypatch, empty_cut):
+    root, local, _ = env
+    path = _make_scan_pdf(root / "scans.pdf", page_count=2)
+
+    def plan(pages, numbers, dpi, **_kw):
+        if empty_cut and numbers == [2]:
+            return []
+        return pdf.whole_pages(pages, numbers, dpi)
+
+    monkeypatch.setattr(pdf, "cut_pages", plan)
+    monkeypatch.setattr(pdf, "decide_device", lambda _d: "cpu")
+    calls = _responses(monkeypatch, "surya", ["First page", None])
+    result = pdf.convert(path, root / "run", ocr=True, local=local, ocr_model="surya")
+    assert result["incompletePages"] == [2], result
+    assert len(calls) == 2
+    pages = load_result(root / "run" / "result", source_sha256=sha256_file(path)).pages
+    assert pages[1].complete and pages[1].markdown == "First page"
+    assert not pages[2].complete
+    assert any("returned no text" in warning for warning in pages[2].warnings)

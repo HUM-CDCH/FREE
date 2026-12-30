@@ -1383,6 +1383,59 @@ async function appendSavedTitle(extractionId:string,title:string) {
   })
 }
 
+test('history beyond page one keeps earlier runs editable and Open latest stays on their template', async ({ page }) => {
+  const fixture = await prepareInteractiveDocument(page, { hasKey: false })
+  try {
+    const nodes = [{ id: 'title', name: 'title', type: 'string' as const }]
+    const first = await savedExtraction(fixture, nodes, ['First reading'], 'COMPLETED')
+    const second = await savedExtraction(fixture, nodes, ['Second reading'], 'COMPLETED', { schemaRevisionId: first.schemaRevisionId })
+    const otherSchema = randomUUID()
+    await pool.query('INSERT INTO public."extractionSchema" (id,"projectContextId",name) VALUES ($1,$2,$3)',
+      [otherSchema, fixture.projectContextId, 'Other template'])
+    const other = await savedExtraction({ ...fixture, extractionSchemaId: otherSchema }, nodes, ['Other reading'], 'COMPLETED')
+    for (const [index, run] of [first, second, other].entries()) {
+      await pool.query('UPDATE public.extraction SET "createdAt"=$2 WHERE id=$1', [run.id, new Date(Date.UTC(2026, 0, index + 1))])
+    }
+
+    // The first A is on the second History page. The newest run belongs to B.
+    for (let i = 0; i < 98; i++) {
+      await savedExtraction({ ...fixture, extractionSchemaId: otherSchema }, nodes, ['Later B'], 'COMPLETED', { schemaRevisionId: other.schemaRevisionId })
+    }
+    await fixture.open()
+    await openRailView(page, 'History')
+    const rows = page.getByRole('list', { name: 'Extractions of this document' }).getByRole('listitem')
+    await expect(rows).toHaveCount(100)
+    await expect(rows.first()).toContainText('Other template rev 1')
+    await page.getByRole('button', { name: 'Older extractions' }).click()
+    await expect(rows).toHaveCount(1)
+    await rows.getByRole('button', { name: /^Open Extraction of / }).click()
+    await expect(page).toHaveURL(new RegExp(`extractionId=${first.id}`))
+    await page.getByRole('button', { name: /To check title First reading/ }).click()
+    await page.getByRole('button', { name: 'Edit', exact: true }).click()
+    await page.getByRole('textbox', { name: 'Reviewed value' }).fill('Corrected first reading')
+    await page.getByRole('button', { name: 'Save edit', exact: true }).click()
+    const value = async (id: string) => {
+      const response = await page.request.get(`/api/extractions/${id}/durable/values`)
+      expect(response.ok()).toBe(true)
+      return (await response.json()).values[0]
+    }
+    await expect.poll(async () => (await value(first.id)).correction?.decision.value).toBe('Corrected first reading')
+    expect(await value(second.id)).toMatchObject({ modelValue: 'Second reading', correction: null })
+    expect(await value(other.id)).toMatchObject({ modelValue: 'Other reading', correction: null })
+
+    await page.reload()
+    await openRailView(page, 'Results')
+    await page.getByRole('button', { name: 'All', exact: true }).click()
+    await expect(page.getByRole('button', { name: /Edited title Corrected first reading/ })).toBeVisible()
+    await page.getByRole('button', { name: 'Open latest', exact: true }).click()
+    await expect(page).toHaveURL(new RegExp(`extractionId=${second.id}`))
+    await openRailView(page, 'Results')
+    await expect(page.getByText('Second reading', { exact: true })).toBeVisible()
+  } finally {
+    await fixture.close()
+  }
+})
+
 for(const source of ['same source','new source revision'] as const) {
   test(`a finalized review opens on its pair after later work on the ${source}, and Open latest returns`,async({page})=> {
     const fixture=await prepareInteractiveDocument(page,{hasKey:false})

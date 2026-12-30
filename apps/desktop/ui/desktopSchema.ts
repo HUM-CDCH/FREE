@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { isRecord, type RecordScope, type SavedSchemaDefinition, type SchemaDefinition } from 'extraction/schema'
+import { isRecord, MAX_SCHEMA_DEFINITION_BYTES, type RecordScope, type SavedSchemaDefinition, type SchemaDefinition } from 'extraction/schema'
 import type { SchemaRevision, SchemaRevisionSummary } from '../../studio/shared/schemaRevision.contract'
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract'
 import {
@@ -20,8 +20,7 @@ import { errorCodeOf, explainDesktopError, type DesktopExtractionSchemaSummary }
 
 export type DesktopInvoke = <T>(method: string, params?: object) => Promise<T>
 
-/** Client-side cap matching Desktop backend `MAX_SCHEMA_DEFINITION_BYTES` (4 MiB UTF-8 JSON). */
-export const MAX_SCHEMA_DEFINITION_BYTES = 4 * 1024 * 1024
+export { MAX_SCHEMA_DEFINITION_BYTES }
 
 /** Rejects oversized template definitions locally before sending over IPC so the sidecar frame limit is never hit. */
 export function assertSchemaDefinitionSize(definition: SavedSchemaDefinition): void {
@@ -923,6 +922,9 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
         return controller.generate(request, options)
       },
       cancelGeneration: () => controller.cancelGeneration(),
+      resolveNoteRewrite(rewrite, action) {
+        if (!hydrationBlocker()) controller.resolveNoteRewrite(rewrite, action)
+      },
       operationScope: () => {
         const blocked = hydrationBlocker()
         if (blocked) {

@@ -30,7 +30,6 @@ async function pool<T>(items: readonly T[], limit: number, work: (item: T) => Pr
   )
 }
 
-const NONE: ReadonlySet<string> = new Set()
 
 const failureText = (error: unknown, fallback: string) =>
   error instanceof Error ? error.message : fallback
@@ -69,7 +68,6 @@ export const gridMember = (member: BatchExtractionMember) => reviewableMember(me
 export function useBatchReviewGrid(
   batch: BatchExtraction,
   onFinalized?: () => void,
-  superseded: ReadonlySet<string> = NONE,
 ) {
   const durableApi = useDurableApi()
   const [read, setMembers] = useState<ReadonlyMap<string, MemberGridState>>(new Map())
@@ -115,10 +113,7 @@ export function useBatchReviewGrid(
 
   // A member is read again when the batch says it changed: its run's status (a resumed one may save more), or finalized
   // elsewhere. The grid holds the batch's reviewable members only, each shown as loading until its first read.
-  // A member whose document has a newer run is that run's to review, not the grid's: it is not read.
-  const eligible = batch.members.filter(
-    (member) => gridMember(member) && !superseded.has(member.extractionId),
-  )
+  const eligible = batch.members.filter(gridMember)
   const memberKey = JSON.stringify(
     eligible.map((member) => [member.extractionId, member.currentReview, member.executionStatus]),
   )

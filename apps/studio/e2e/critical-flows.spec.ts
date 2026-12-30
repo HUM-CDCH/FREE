@@ -8,6 +8,7 @@ import { gotoAuthenticated } from './auth.js'
 import { activateWithKeyboard } from './accessibility.js'
 import { openBundledDocument, routeBundledDocument } from './bundledDocument.js'
 import { openRailView } from './rail.js'
+import { DEPLOYMENT_CONNECTION_IDS } from '../shared/modelConfig.contract.js'
 
 const sourcePdf = fileURLToPath(
   new URL('./fixtures/Beretning_Elmbrooke_8_13.pdf', import.meta.url),
@@ -45,7 +46,7 @@ test('template instruction editor retains clipboard ownership in a reopened Sour
   const reopen = createGetDocumentReopen(store, emptyExtractions)
   await page.route('**/api/project-contexts**', async (route) => {
     const request = new Request(route.request().url())
-    const response = await (request.url.endsWith('/reopen')
+    const response = await (new URL(request.url).pathname.endsWith('/reopen')
       ? reopen(request)
       : projectContexts(request))
     await route.fulfill({
@@ -71,6 +72,16 @@ test('template instruction editor retains clipboard ownership in a reopened Sour
       })
     },
   )
+  // Use two visible, distinct destinations. Only the intercepted chat and generation endpoints answer.
+  const connectionId = DEPLOYMENT_CONNECTION_IDS.instruct
+  await page.route('**/api/model_config', route => route.fulfill({ json: {
+    config: { connections: [], routes: {
+      interaction: { connectionId, modelId: 'test-assistant' }, schemaSuggestion: { connectionId, modelId: 'test-template' },
+    }, extractionModels: {}, ingestionModels: {}, extractionSettings: {} },
+    providers: [],
+    deployment: { connections: [{ id: connectionId, name: 'Test models', provider: 'vllm',
+      baseUrl: 'https://models.example/v1', hasKey: false }], defaultRoute: null },
+  } }))
   await page.route('**/api/generate_schema', (route) =>
     route.fulfill({ json: schemaResponse }),
   )
@@ -151,6 +162,8 @@ test('template instruction editor retains clipboard ownership in a reopened Sour
   )
   expect(canceled).toEqual([false, false, false])
 
+  await expect(page.getByText(/Chat, PDF questions and corrections .*test-assistant/)).toBeVisible()
+  await expect(page.getByText(/Template generation and edits .*test-template/)).toBeVisible()
   await chatInput.focus()
   await page.keyboard.type('Extract the grave name')
   await page.keyboard.press('Enter')

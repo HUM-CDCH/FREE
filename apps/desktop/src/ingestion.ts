@@ -8,6 +8,7 @@ import {
   type SourceIngestion,
   type SourceIngestionListing,
 } from '../../studio/shared/sourceDocumentIngestion.contract.ts'
+import { sourceDocumentFilenameFailure } from '../../studio/shared/sourceDocumentFilename.ts'
 import { batchTables } from './batch.ts'
 import { countStagedPages, IngestionEstimates } from './ingestion-estimate.ts'
 import { displayName, isDocumentName, normalizeSourceLayout, type Library, type Source, type SourceLayout } from './library.ts'
@@ -25,6 +26,7 @@ const KNOWN_INGESTION_ERRORS: Record<string, string> = {
   invalid_pdf: 'This file is not a valid PDF document.',
   invalid_pdf_size: 'This PDF exceeds the 100 MiB size limit or is empty.',
   conversion_failed: 'Document conversion failed.',
+  source_incomplete: 'Some pages could not be read. The previous revision is still available. Choose Reprocess and check the OCR settings.',
   unknown_project: 'This project no longer exists.',
   source_changed: 'The source file changed while importing.',
   stale_source: 'This document now has a different revision. Choose Reprocess on the current document.',
@@ -120,12 +122,14 @@ export class IngestionQueue {
       completedAt: row.updatedAt,
       failure,
       ...(canRetry ? { retryable: true as const } : {}),
+      ...(canRetry && !row.sourceDocumentId ? { retryWithSettings: true as const } : {}),
     })
   }
 
   queueReprocess(input: ReprocessInput): SourceIngestion {
     if (this.closing) throw Error('draining')
     this.assertProject(input.projectId)
+    this.q.assertDocumentAvailable(input.sourceDocumentId)
     const id = admitReprocess(this.q, input)
     const row = this.q.db.prepare('SELECT * FROM source_ingestion WHERE id=?').get(id) as unknown as IngestionRow
     if (row.status === 'queued') this.schedule()
@@ -185,10 +189,31 @@ export class IngestionQueue {
     return reprocessResult(this.q, this.library, workflowId)
   }
 
+  // SQL owns the staged files. Collection at startup also removes any leftovers
+  // if the process exits between committing a successful import and unlinking them.
+  private releaseCopies(rows: readonly { id: string }[]) {
+    for (const { id } of rows) {
+      try { this.library.removeStagedIngestion(id) } catch { /* Collected on the next archive reconciliation. */ }
+    }
+  }
+
   /** Marks interrupted queued/parsing rows from a previous crash as failed & retryable. */
   recover(): number {
     const now = new Date().toISOString()
-    return this.q.write(() => {
+    const { interrupted, obsolete } = this.q.write(() => {
+      // Older versions left the retry copy behind. Require a later successful
+      // upload in the same project, never a reread or an interrupted upload.
+      const obsolete = this.q.db.prepare(`
+        DELETE FROM source_ingestion AS failed
+        WHERE failed.status='failed' AND failed.sourceDocumentId IS NULL AND length(failed.sha256)=64
+          AND EXISTS (
+            SELECT 1 FROM document d JOIN source_ingestion done
+              ON done.projectId=d.projectId AND done.sourceDocumentId=d.id
+            WHERE d.projectId=failed.projectId AND d.sha256=failed.sha256
+              AND done.status='succeeded' AND done.updatedAt>=failed.updatedAt
+              AND NOT EXISTS (SELECT 1 FROM source_reprocessing WHERE workflowId=done.id)
+          ) RETURNING id
+      `).all() as { id: string }[]
       const res = this.q.db
         .prepare(
           `UPDATE source_ingestion
@@ -196,8 +221,10 @@ export class IngestionQueue {
           WHERE status IN ('queued','parsing')`,
         )
         .run(KNOWN_INGESTION_ERRORS.interrupted!, now)
-      return Number(res.changes)
+      return { interrupted: Number(res.changes), obsolete }
     })
+    this.releaseCopies(obsolete)
+    return interrupted
   }
 
   async queue(
@@ -215,6 +242,9 @@ export class IngestionQueue {
       const path = file.path
       const name = basename(path)
       if (!path || !isDocumentName(name)) throw Error('invalid_pdf')
+      // Apply the shared limit to new uploads only. Existing documents and
+      // staged retries with older names must still be readable.
+      if (sourceDocumentFilenameFailure(name)) throw Error('filename_too_long')
       const layout = normalizeSourceLayout(file.layout)
       return { id: randomUUID(), path, name, layout }
     })
@@ -349,7 +379,7 @@ export class IngestionQueue {
         `SELECT id,projectId,name,sourcePath,sha256,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt
         FROM source_ingestion
         WHERE projectId=? AND (
-          status IN ('queued','parsing') OR (sourceDocumentId IS NOT NULL AND status='failed')
+          status IN ('queued','parsing','failed')
           OR id IN (SELECT id FROM source_ingestion WHERE projectId=? ORDER BY createdAt DESC, rowid DESC LIMIT 200)
         )
         ORDER BY createdAt DESC, rowid DESC`,
@@ -388,7 +418,11 @@ export class IngestionQueue {
     return sourceIngestionListingSchema.parse({ ingestions, absent })
   }
 
-  async retry(projectId: string, id: string): Promise<
+  async retry(projectId: string, id: string, settings?: {
+    layout: SourceLayout
+    ocr: boolean
+    ocrModel: OcrModel
+  }): Promise<
     | { kind: 'admitted'; workflowId: string }
     | {
         kind: 'replayed'
@@ -411,6 +445,11 @@ export class IngestionQueue {
       )
       .get(projectId, id) as unknown as IngestionRow | undefined
     if (!row) throw Error('unknown_ingestion')
+    // A reread's request key pins its settings. Only an upload can opt in to
+    // changing them while retaining the same staged PDF.
+    if (settings && row.sourceDocumentId && this.q.db.prepare('SELECT 1 FROM source_reprocessing WHERE workflowId=?').get(id)) {
+      throw Error('invalid_request')
+    }
     if (row.status === 'queued' || row.status === 'parsing') {
       return { kind: 'admitted', workflowId: row.id }
     }
@@ -441,10 +480,11 @@ export class IngestionQueue {
       const res = this.q.db
         .prepare(
           `UPDATE source_ingestion
-          SET status='queued', errorCode=NULL, errorMessage=NULL, updatedAt=?
+          SET status='queued', errorCode=NULL, errorMessage=NULL, updatedAt=?, layout=?, ocr=?, ocrModel=?
           WHERE id=? AND projectId=? AND status='failed'`,
         )
-        .run(now, id, projectId)
+        .run(now, settings?.layout ?? row.layout, settings ? Number(settings.ocr) : row.ocr,
+          settings?.ocrModel ?? row.ocrModel, id, projectId)
       if (!res.changes) throw Error('unknown_ingestion')
     })
     // Reserve the row before yielding. Concurrent retries see the same admission and cannot
@@ -564,17 +604,23 @@ export class IngestionQueue {
         { name: row.name, expectedSha256: row.sha256 },
       )
       const now = new Date().toISOString()
-      this.q.write(() => {
-        this.q.db
-          .prepare(
-            `UPDATE source_ingestion
-            SET status='succeeded', sourceDocumentId=?, sourcePath='', sha256='', errorCode=NULL, errorMessage=NULL, updatedAt=?
-            WHERE id=?`,
-          )
-          .run(source.documentId, now, row.id)
+      const obsolete = this.q.write(() => {
+        const updated = this.q.db.prepare(`
+          UPDATE source_ingestion
+          SET status='succeeded', sourceDocumentId=?, sourcePath='', sha256='', errorCode=NULL, errorMessage=NULL, updatedAt=?
+          WHERE projectId=? AND id=? AND status='parsing' AND sourceDocumentId IS NULL AND sha256=?
+        `).run(source.documentId, now, row.projectId, row.id, source.sha256)
+        if (!updated.changes) throw Error('source_changed')
+        // Only failed uploads retain a content hash and have no document pin.
+        // Leave other projects, live imports and all rereads untouched.
+        return this.q.db.prepare(`
+          DELETE FROM source_ingestion
+          WHERE projectId=? AND sha256=? AND status='failed' AND sourceDocumentId IS NULL
+          RETURNING id
+        `).all(row.projectId, source.sha256) as { id: string }[]
       })
       this.estimates.record(row.updatedAt, source.pageCount)
-      this.library.removeStagedIngestion(row.id)
+      this.releaseCopies([row, ...obsolete])
     } catch (error) {
       const { code, message } = classifyIngestionError(error)
       const now = new Date().toISOString()

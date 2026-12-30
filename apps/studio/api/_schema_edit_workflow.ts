@@ -17,6 +17,7 @@ export const PROPOSE_SCHEMA_EDIT = 'proposeSchemaEdit'
 /** IDs, the instruction and the temperature only: never the schema tree, the document or a key. */
 export type SchemaEditInput = Readonly<{
   operationId: string
+  expectedModels?: string
   owner: string
   projectContextId: string
   extractionSchemaId: string
@@ -69,7 +70,7 @@ export async function proposeSchemaEditWorkflow(
   }
   if (tree === null || (input.sourceRepresentationRevisionId !== null && source === null))
     return { ok: false, status: 404, code: 'not_found', message: 'Project model context was not found.' }
-  const caller = { researcherAccountId: input.owner }
+  const caller = { researcherAccountId: input.owner, ...(input.expectedModels ? { expectedModels: input.expectedModels } : {}) }
   let definition: ReturnType<typeof parseSchemaDefinition>
   try {
     definition = parseSchemaDefinition(tree)

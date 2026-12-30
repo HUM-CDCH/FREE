@@ -1703,6 +1703,8 @@ describe('Project Context navigation', () => {
     const sourceDialog = await screen.findByRole('dialog', {
       name: 'Delete Source Document',
     })
+    expect(sourceDialog).toHaveTextContent('stops unfinished extractions')
+    expect(sourceDialog).toHaveTextContent('Requests already sent may still be billed')
     expect(menu).not.toHaveAttribute('open')
 
     fireEvent.click(
@@ -2682,6 +2684,8 @@ describe('routed Source Document reopening', () => {
     })
     renderRoutes(reads)
     await screen.findByTestId('workspace-result')
+    await waitFor(() => expect(localStorage.getItem('free.activeTemplate.v1.' + projectContextId))
+      .toBe(hydratedSnapshot().extractionSchema.extractionSchemaId))
     const historyLength=history.length
     fireEvent.click(screen.getByRole('button',{name:'Acknowledge a new extraction'}))
     await waitFor(()=>expect(new URLSearchParams(location.search).get('extractionId')).toBe(newId))
@@ -2750,7 +2754,7 @@ describe('routed Source Document reopening', () => {
     )
     expect(reopens).toEqual([
       expect.stringMatching(new RegExp(`/reopen\\?extractionId=${extractionId}$`)),
-      expect.stringMatching(/\/reopen$/),
+      expect.stringContaining('/reopen?extractionSchemaId=' + hydratedSnapshot().extractionSchema.extractionSchemaId),
     ])
   })
 

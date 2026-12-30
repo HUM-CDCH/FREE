@@ -4,7 +4,7 @@ import type {
 } from '../../../packages/db/src/project-store.js'
 import { schemaRevisionWriteRequestSchema } from '../shared/schemaRevision.contract.js'
 import { canonicalUuidSchema } from '../shared/projectContext.contract.js'
-import { savedSchemaDefinition } from 'extraction/schema'
+import { MAX_SCHEMA_DEFINITION_BYTES, savedSchemaDefinition, type SavedSchemaDefinition } from 'extraction/schema'
 import { summarizeSchemaRevision } from '../shared/schemaChanges.js'
 import {
   ApiError,
@@ -15,6 +15,13 @@ import {
   parseJsonRequest,
   persistenceUnavailable,
 } from './_http.js'
+
+/** The HTTP envelope also carries revision identifiers and provenance, outside this budget. */
+export function assertDefinitionSize(definition: SavedSchemaDefinition) {
+  if (Buffer.byteLength(JSON.stringify(definition)) > MAX_SCHEMA_DEFINITION_BYTES) {
+    throw new ApiError(413, 'invalid_request', 'This template exceeds the 4 MiB size limit.')
+  }
+}
 
 function revisionId(pathname: string): string | null {
   return /^\/api\/schema-revisions\/([^/]+)$/.exec(pathname)?.[1] ?? null
@@ -142,6 +149,12 @@ export function createSchemaRevisionHandlers(
           'Schema Revision request is invalid.',
         )
       const input = parsed.data
+      const definition = { recordDescription: input.recordDescription, schemaNodes: input.schemaNodes }
+      // Reserve room for either inherited scope without a racy read of the previous revision.
+      assertDefinitionSize({
+        ...definition,
+        recordScope: input.recordScope ?? ('extractionSchemaId' in input ? 'document' : null),
+      })
       // Omitted, an append inherits its head's record scope and an initialization declares none.
       const recordScope = input.recordScope === undefined ? [] : [input.recordScope] as const
       const result = await ('extractionSchemaId' in input
@@ -149,19 +162,13 @@ export function createSchemaRevisionHandlers(
             input.projectContextId,
             input.extractionSchemaId,
             input.expectedRevisionNumber,
-            {
-              recordDescription: input.recordDescription,
-              schemaNodes: input.schemaNodes,
-            },
+            definition,
             input.sourceCoverage,
             ...recordScope,
           )
         : store.initializeSchemaRevision(
             input.projectContextId,
-            {
-              recordDescription: input.recordDescription,
-              schemaNodes: input.schemaNodes,
-            },
+            definition,
             input.sourceCoverage ?? null,
             ...recordScope,
           ))

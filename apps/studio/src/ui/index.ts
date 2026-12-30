@@ -5,7 +5,7 @@ import '../index.css'
 
 export { default as Button } from './Button'
 export type { ButtonProps } from './Button'
-export { default as DeleteDialog } from './DeleteDialog'
+export { default as DeleteDialog, DeleteSourceDialog } from './DeleteDialog'
 export type { DeleteDialogProps } from './DeleteDialog'
 export { default as ModalDialog } from './ModalDialog'
 export type { ModalDialogProps } from './ModalDialog'

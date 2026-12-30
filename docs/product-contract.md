@@ -59,7 +59,10 @@ Reprocessing binds the request key to the project, document, current source
 revision and conversion settings. Only a successful conversion of that
 revision may publish its successor. Publication and queue completion commit
 together. Existing extraction pins and results remain usable. Interrupted
-work requires explicit retry.
+work requires explicit retry. An initial import can retain the readable
+pages with an explicit warning about the missing ones. A reprocessing
+attempt with unread pages cannot replace the previous revision. A known
+incomplete reading must be reported before dispatching extraction calls.
 
 For word highlights on scans, Desktop offers an optional Tesseract 5
 download in Easy setup and PDF models. The reader verifies the pinned
@@ -134,12 +137,19 @@ required for binary and weight downloads (local PDF/OCR weights, optional Tesser
 optional Codex CLI) and Codex sign-in. Applying provider settings saves
 the assignments directly. User-initiated chat, template generation and edits,
 result corrections and extractions send directly to the assigned provider.
-Only the assigned provider may receive those inputs. Resume is a single
-action bound to the displayed selection and control version. Desktop shows
-a possible repeat charge inline for unresolved requests. If either assigned
-model changes, the user can restart the document with the current models.
-Batch resume skips changed destinations. Neither action silently redirects
-a request.
+Only the assigned provider may receive those inputs. The Assistant model
+interprets document chat messages, answers questions and proposes result
+corrections. The Template model generates templates and proposes edits.
+Display the recipients before sending. A changed destination requires a
+fresh decision. A document chat message is limited to 20,000 characters.
+An empty model answer is an error.
+
+Resume is bound to the displayed selection and control version. Desktop
+shows a possible repeat charge inline for unresolved requests. If either
+assignment changes, the user may explicitly resume with the displayed saved
+models when their connections remain available, or restart the document
+with the current models. Batch resume skips changed destinations.
+Extraction calls time out after 30 minutes without new response data.
 
 For Codex (`codex-cli`), researchers sign in from the app via a restricted OS
 browser launch (`openCodexLoginUrl`), strictly limited to official
@@ -159,7 +169,7 @@ fallback; if the OS keychain is locked or unavailable, sign-in surfaces
 
 API keys for HTTP provider connections (`ollama`, `openai`, `anthropic`,
 `google`, `openai-compatible`, and `vllm`, including NuExtract on `vllm` for
-Schema Suggestion) remain memory/session-only by default, with optional
+Schema Suggestion and field extraction) remain memory/session-only by default, with optional
 persistent OS keychain storage (`@napi-rs/keyring`) bound to the local profile,
 connection, provider, and canonical endpoint (`v2` connection-scoped binding
 with an optional generation suffix for staged replacements and lazy re-keying
@@ -532,8 +542,11 @@ and batch start. A single start is also refused while the newest
 Extraction on its Source Representation, a Batch Extraction member included,
 is neither Completed nor Stopped (`extraction_in_progress`, naming it;
 [ADR 0020](adr/0020-one-unfinished-extraction-per-source-representation.md)).
-A repeated request replays what it admitted; the same identity with a
-different request is a conflict. The Parsing Service refuses a document-scope
+Batch starts can include a Source Document with unfinished work. A repeated
+batch selection reopens the newest matching admission and keeps its source
+pins. An explicit Run again creates a new batch. A repeated single request
+replays what it admitted. The same identity with a different request is a
+conflict. The Parsing Service refuses a document-scope
 result that is not exactly one record.
 
 Pause drains admitted calls and saves their output before the Extraction

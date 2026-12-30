@@ -51,7 +51,7 @@ function harness(options: {
   replies: (string | ((req: Request, signal?: AbortSignal) => Promise<string> | string))[]
 }) {
   const extractTarget = makeTarget('extract-model')
-  const roles: Partial<Record<Role, Target>> = options.roles ?? { extract: extractTarget }
+  const roles: Partial<Record<Role, Target>> = options.roles ?? { chat: extractTarget, extract: extractTarget }
   const seen: { config: ModelConfig; request: Request }[] = []
   let idx = 0
   const assistant = new SchemaAssistant({
@@ -265,6 +265,11 @@ test('generateSchema supports up to 5 sources, rejects >5, and preserves IDs and
   assert.equal(seen[0]!.config.id, 'schema-specialist')
   assert.equal(res.definition.recordScope, 'records')
   const byName = new Map(res.definition.schemaNodes.map((n) => [n.name, n]))
+  assert.deepEqual(res.noteRewrites?.map(note => [note.path, note.proposed]), [
+    [['title'], 'Model suggested title note.'],
+    [['grave'], 'Model suggested group note.'],
+    [['grave', 'plot'], 'Model suggested plot note.'],
+  ])
   // Preserved IDs + researcher note kept (without descriptionSource)
   assert.equal(byName.get('title')!.id, 'keep-title-id')
   assert.equal(byName.get('title')!.description, 'Researcher custom title note.')
@@ -301,6 +306,26 @@ test('generateSchema supports up to 5 sources, rejects >5, and preserves IDs and
     }),
     /invalid_request/,
   )
+})
+
+test('neither Template nor Fields is an implicit Assistant, and invalid intent cannot trigger an edit', async () => {
+  const request = { projectId: PROJECT_ID, message: 'What year?', operationId: randomUUID() }
+  const isolated = harness({ roles: { schema: makeTarget('template'), extract: makeTarget('fields') }, replies: [] })
+  await assert.rejects(isolated.assistant.schemaChat(request), /connection_missing/)
+  assert.equal(isolated.seen.length, 0)
+  const invalid = harness({ roles: { schema: makeTarget('template'), chat: makeTarget('assistant') }, replies: ['{"answer":""}'] })
+  await assert.rejects(invalid.assistant.schemaChat(request), /invalid_model_output/)
+  assert.deepEqual(invalid.seen.map(call => call.config.id), ['assistant'])
+})
+
+test('schemaChat accepts 20,000 characters and rejects longer messages before any model call', async () => {
+  const { assistant, seen } = harness({ roles: { chat: makeTarget('assistant') }, replies: ['{"intent":"edit","focus":null}'] })
+  const message = 'x'.repeat(20_000)
+  const request = { projectId: PROJECT_ID, message, operationId: randomUUID() }
+  await assert.rejects(assistant.schemaChat({ ...request, message: message + 'x' }), /invalid_request/)
+  assert.equal(seen.length, 0)
+  assert.deepEqual(await assistant.schemaChat(request), { kind: 'instruction' })
+  assert.equal(seen.length, 1)
 })
 
 test('schemaChat routes all 7 intents, bounds history, and runs multi-window document Q&A', async () => {
@@ -362,7 +387,7 @@ test('schemaChat routes all 7 intents, bounds history, and runs multi-window doc
   // Multi-window Q&A over a >48k PDF
   const longDoc = Array.from({ length: 24 }, (_, i) => `Section ${i}: ${'a'.repeat(2500)}`).join('\n\n')
   const qa = harness({
-    roles: { extract: extractTarget }, // chat falls back to extract!
+    roles: { chat: chatTarget, extract: extractTarget },
     docs: { [SOURCE_A]: { markdown: longDoc } },
     replies: [
       '{"intent":"question","focus":null}',
@@ -379,7 +404,7 @@ test('schemaChat routes all 7 intents, bounds history, and runs multi-window doc
   })
   assert.deepEqual(schemaChatReplySchema.parse(answer), { kind: 'answer', answer: '42 burials in total.' })
   assert.equal(qa.seen.length, 4)
-  assert.equal(qa.seen[0]!.config.id, 'extract-model')
+  assert.ok(qa.seen.every(({ config }) => config.id === chatTarget.model))
   assert.ok(qa.seen[3]!.request.user.includes('PART 1:\nPart 1 has 12 burials.'))
   assert.ok(qa.seen[3]!.request.user.includes('PART 2:\nPart 2 has 30 burials.'))
 })

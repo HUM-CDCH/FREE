@@ -136,13 +136,14 @@ export type DurableApi = {
   adoptSelection: (extractionId: string, body: DurableAdoptSelectionBody) => Promise<void>
   readHistory: (extractionId: string, signal?: AbortSignal, options?: DurableHistoryOptions) => Promise<DurableHistory>
   readHistorySummary: (extractionId: string, signal?: AbortSignal) => Promise<DurableHistorySummary>
-  readDocumentHistory: (projectContextId: string, sourceDocumentId: string, signal?: AbortSignal) => Promise<DocumentHistory>
+  readDocumentHistory: (projectContextId: string, sourceDocumentId: string, signal?: AbortSignal, before?: string) => Promise<DocumentHistory>
   readValueHistory: (
     projectContextId: string,
     sourceDocumentId: string,
     extractionId: string,
     valueId: string,
     signal?: AbortSignal,
+    before?: string,
   ) => Promise<ValueHistory>
   readExtractionModels: (signal?: AbortSignal) => Promise<ExtractionModelListing | null>
   /** Optional local connection token limits (Desktop) used by DurableInputs to cap Catalog budgets before saving. */
@@ -301,14 +302,16 @@ export const defaultHttpDurableApi: DurableApi = {
       ? durableHttp.readDurableHistorySummary(extractionId)
       : durableHttp.readDurableHistorySummary(extractionId, signal)
   },
-  readDocumentHistory(projectContextId, sourceDocumentId, signal) {
+  readDocumentHistory(projectContextId, sourceDocumentId, signal, before) {
     assertDefaultDurableApiAllowed()
+    if (before) return durableHttp.readDocumentHistory(projectContextId, sourceDocumentId, signal, before)
     return signal === undefined
       ? durableHttp.readDocumentHistory(projectContextId, sourceDocumentId)
       : durableHttp.readDocumentHistory(projectContextId, sourceDocumentId, signal)
   },
-  readValueHistory(projectContextId, sourceDocumentId, extractionId, valueId, signal) {
+  readValueHistory(projectContextId, sourceDocumentId, extractionId, valueId, signal, before) {
     assertDefaultDurableApiAllowed()
+    if (before) return durableHttp.readValueHistory(projectContextId, sourceDocumentId, extractionId, valueId, signal, before)
     return signal === undefined
       ? durableHttp.readValueHistory(projectContextId, sourceDocumentId, extractionId, valueId)
       : durableHttp.readValueHistory(projectContextId, sourceDocumentId, extractionId, valueId, signal)

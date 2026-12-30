@@ -2,7 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync } from 'node:fs'
-import { definition, fixture } from './archive.mts'
+import { definition, fixture, makeParse } from './archive.mts'
+import { Library } from '../src/library.ts'
 
 import { setTimeout as delay } from 'node:timers/promises'
 import { buildValidatedOptions, Engine, supportedOptions } from '../src/engine.ts'
@@ -815,4 +816,49 @@ test('P3 R1 #13: Engine tracks active document during post-complete shutdown and
   await eng.idle()
   assert.equal(eng.isDocumentActive(a.documentId), false)
   assert.equal(q.get(j2.id).state, 'complete', 'remaining queued job j2 MUST run to completion instead of stranding (#13)')
+})
+
+
+test('incomplete initial uploads stay readable but cannot dispatch any extraction', async t => {
+  const { db, q, lib, root, file } = fixture(t)
+  const projectId = lib.create('Recovery').id
+  const schemaId = lib.saveSchema(projectId, definition).id
+  const good = await lib.importPDF(projectId, file)
+  appendFileSync(file, '#2')
+  const partial = await new Library(q, root, makeParse(db, undefined, [2])).importPDF(projectId, file)
+  assert.equal(lib.markdown(partial.id, 2).complete, false)
+  let starts = 0
+  const engine = new Engine(q, lib, async () => { starts++; throw Error('unexpected dispatch') })
+  const req = { projectId, schemaId, target, request: randomUUID(), sourceIds: [good.id, partial.id] }
+  assert.throws(() => engine.admit({ ...req, mode: 'single', sourceIds: [partial.id] }), /source_incomplete/)
+  assert.throws(() => engine.admit({ ...req, mode: 'sample' }), /source_incomplete/)
+  lib.approve(schemaId)
+  assert.throws(() => engine.admit({ ...req, mode: 'batch' }), /source_incomplete/)
+  assert.equal(db.prepare('SELECT count(*) n FROM job').get().n, 0)
+  const options = buildValidatedOptions('ARTICLE', undefined, undefined, null, target)
+  const members = [good, partial].map(source => ({
+    sourceDocumentId: source.documentId, sourceRevisionId: source.id, sourceName: source.name,
+    sourceSha256: source.sha256, sourceDigest: source.digest, generation: source.generation,
+    incompletePages: source.info.incompletePages,
+  }))
+  for (const trial of [true, false]) {
+    assert.throws(() => engine.admitBatch({
+      projectId, batchId: randomUUID(), schemaRevisionId: schemaId, strategy: 'ARTICLE', trial,
+      selectionDigest: 'a'.repeat(64), createdAt: new Date().toISOString(), target, options,
+      startPage: null, catalogConcurrency: 1, schema: definition, members,
+    }), /source_incomplete/)
+  }
+  assert.equal(db.prepare('SELECT count(*) n FROM job').get().n, 0)
+  const legacy = q.admit(randomUUID(), {
+    ...members[1], projectId, selectionId: randomUUID(), schemaRevisionId: schemaId,
+    target, model: target.model, options, strategy: 'ARTICLE', schema: lib.schema(schemaId).definition,
+  })
+  engine.reopen()
+  await engine.idle()
+  assert.equal(q.get(legacy.id).error, 'source_incomplete')
+  assert.throws(() => engine.resume(legacy.id, false), /source_incomplete/)
+  assert.equal(starts, 0)
+  const recovered = await lib.reprocess(partial.id, true)
+  assert.deepEqual(recovered.info.incompletePages, [])
+  assert.equal(lib.sourceByDocument(projectId, partial.documentId).id, recovered.id)
 })

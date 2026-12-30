@@ -305,9 +305,10 @@ export class Reviews {
     const remaining = countReviews(values).toCheck
     const finalized = !!db.prepare(`SELECT 1 FROM finalization
       WHERE job=? AND version=?
-        AND revision >= coalesce((SELECT max(revision) FROM correction WHERE job=? AND version<=? AND revision<=?), 0)
+        AND revision >= coalesce((SELECT max(revision) FROM correction
+          WHERE job=? AND version<=? AND (slot='[]' OR version=?) AND revision<=?), 0)
         AND revision <= ?`)
-      .get(job, version, job, version, revision, revision)
+      .get(job, version, job, version, version, revision, revision)
     const decisionRevisions: Record<string, number> = Object.fromEntries(maxRevisions)
     const selRow = version > 0
       ? db.prepare('SELECT inputs FROM selection WHERE job=? AND id=?').get(job, this.q.selectionAt(job, version))

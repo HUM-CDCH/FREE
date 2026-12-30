@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto'
+import { RETIRED_NATIVE_PLACEHOLDER } from 'extraction/value-disagreement'
+import { liveDecisionRevision, liveSavedRevision } from './durable-helpers.ts'
 import {
+  MAX_SCHEMA_DEFINITION_BYTES,
   duplicateFieldKeys,
   enumerateFieldPaths,
+  hasCalculation,
   isRecord,
   recordScopeSchema,
   savedSchemaDefinitionSchema,
@@ -20,7 +24,7 @@ import type { Queue } from './queue.ts'
 
 export type { SchemaOrigin, SourceCoverage }
 
-export const MAX_SCHEMA_DEFINITION_BYTES = 4 * 1024 * 1024
+export { MAX_SCHEMA_DEFINITION_BYTES }
 
 export function assertSchemaDefinitionSize(raw: unknown): void {
   let serialized: string
@@ -149,6 +153,13 @@ export function parseDraft(raw: unknown): SavedSchemaDefinition {
   return definition
 }
 
+/** Older drafts remain readable so the user can remove a calculation or change scope. */
+export function assertCalculationScope(definition: SavedSchemaDefinition): void {
+  if (definition.recordScope === 'records' && definition.schemaNodes.some(hasCalculation)) {
+    throw Error('invalid_extraction_method')
+  }
+}
+
 /**
  * Strict executable validation enforced before admitting any Extraction (single, sample/pilot, or batch).
  * Requires a declared `recordScope`, at least one leaf field, non-empty object/array-of-object groups,
@@ -162,6 +173,7 @@ export function validateExecutableDefinition(raw: unknown): ExecutableSchemaDefi
   const def = parsed.data
   if (def.recordScope === null || !recordScopeSchema.safeParse(def.recordScope).success)
     throw Error('missing_scope')
+  assertCalculationScope(def)
   const fields = enumerateFieldPaths(def.schemaNodes)
   if (!fields.some(({ node }) => node.children === undefined)) throw Error('invalid_schema')
   if (new Set(fields.map(field => field.id)).size !== fields.length ||
@@ -231,6 +243,13 @@ function rowToRevisionSummary(row: Record<string, unknown>): DesktopSchemaRevisi
   }
 }
 
+// An unadopted draft can survive Discard in older archives. Original, pending,
+// active and producing selections must keep their template, even before a result.
+const usedSelection = `(
+  s.ordinal=1 OR s.id=j.selection OR s.id IS j.pendingSelection OR s.historicalSnapshot IS NOT NULL
+  OR EXISTS (SELECT 1 FROM checkpoint c WHERE c.job=s.job AND c.selection=s.id)
+)`
+
 export class DefinitionStore {
   private readonly q: Queue
 
@@ -251,8 +270,8 @@ export class DefinitionStore {
     ).get(id)
     const countRow = this.q.db.prepare(`
       SELECT count(DISTINCT s.job) AS n
-      FROM selection s
-      WHERE json_extract(s.inputs, '$.schemaRevisionId') IN (
+      FROM selection s JOIN job j ON j.id=s.job
+      WHERE ${usedSelection} AND json_extract(s.inputs, '$.schemaRevisionId') IN (
         SELECT id FROM schema_revision WHERE extractionSchemaId=?
       )
     `).get(id)
@@ -349,6 +368,7 @@ export class DefinitionStore {
           return parsed.data
         })()
     const definition = parseDraft(input.definition)
+    assertCalculationScope(definition)
 
     return this.q.write(() => {
       if (!this.q.db.prepare('SELECT 1 FROM project WHERE id=?').get(projectId))
@@ -451,6 +471,7 @@ export class DefinitionStore {
         ? { ...input.definition, recordScope: latest?.recordScope ?? null }
         : input.definition
       const definition = parseDraft(rawDefinition)
+      assertCalculationScope(definition)
       const nextSourceCoverage = explicitCoverage === undefined
         ? (latest?.sourceCoverage ?? null)
         : explicitCoverage
@@ -491,6 +512,15 @@ export class DefinitionStore {
     })
   }
 
+  selectProjectTemplate(projectId: string, extractionSchemaId: string): void {
+    this.q.write(() => {
+      if (!this.q.db.prepare('SELECT 1 FROM extraction_schema WHERE id=? AND projectId=?').get(extractionSchemaId, projectId))
+        throw Error('unknown_schema')
+      this.q.db.prepare('INSERT OR REPLACE INTO preference(key,value) VALUES(?,?)')
+        .run('activeTemplate:' + projectId, JSON.stringify(extractionSchemaId))
+    })
+  }
+
   deleteExtractionSchema(extractionSchemaId: string): void {
     const sid = parseUuid(extractionSchemaId)
     this.q.write(() => {
@@ -500,12 +530,18 @@ export class DefinitionStore {
       const referenced = this.q.db.prepare(`
         SELECT 1 FROM job j
         JOIN selection s ON s.job=j.id
-        WHERE json_extract(s.inputs, '$.schemaRevisionId') IN (
+        WHERE ${usedSelection} AND json_extract(s.inputs, '$.schemaRevisionId') IN (
           SELECT id FROM schema_revision WHERE extractionSchemaId=?
         )
         LIMIT 1
       `).get(sid)
       if (referenced) throw Error('extraction_schema_has_extractions')
+      // The reference check and removal share one writer transaction. The
+      // checkpoint guard above is essential because its foreign key cascades.
+      this.q.db.prepare(`DELETE FROM selection WHERE json_extract(inputs, '$.schemaRevisionId')
+        IN (SELECT id FROM schema_revision WHERE extractionSchemaId=?)`).run(sid)
+      this.q.db.prepare(`DELETE FROM preference WHERE key='activeTemplate:' ||
+        (SELECT projectId FROM extraction_schema WHERE id=?) AND value=?`).run(sid, JSON.stringify(sid))
       this.q.db.prepare('DELETE FROM extraction_schema WHERE id=?').run(sid)
     })
   }
@@ -530,27 +566,29 @@ export class DefinitionStore {
         if (!hasReviewsTable) throw Error('schema_not_ready_to_stabilise')
 
         const candidates = this.q.db.prepare(`
-          SELECT j.id, j.version, s.inputs
+          SELECT j.id, j.version, j.state, s.inputs
           FROM job j
           JOIN selection s ON s.job=j.id AND s.id=j.selection
           JOIN checkpoint c ON c.job=j.id AND c.version=j.version AND c.selection=s.id
-          WHERE j.project=? AND j.state='complete' AND j.version>0
+          WHERE j.project=? AND j.state IN ('complete','stopped') AND j.version>0
             AND json_extract(s.inputs,'$.schemaRevisionId')=?
             AND json_extract(s.inputs,'$.projectId')=j.project
             AND json_extract(s.inputs,'$.sourceRevisionId')=j.source
             AND json_extract(s.inputs,'$.selectionId')=s.id
             AND (SELECT max(revision) FROM finalization WHERE job=j.id AND version=j.version)
-                >= coalesce((SELECT max(revision) FROM correction WHERE job=j.id AND version<=j.version), 0)
+                >= ${liveDecisionRevision}
+            AND ${liveSavedRevision}=json_extract(s.inputs,'$.schemaRevisionId')
         `)
         const expected = JSON.stringify(parseDraft(revision.definition))
         let ready = false
-        for (const candidate of candidates.iterate(revision.projectId, rid)) {
+        for (const candidate of candidates.iterate(revision.projectId, rid, RETIRED_NATIVE_PLACEHOLDER)) {
           const { schema } = JSON.parse(String(candidate.inputs))
           if (schema !== undefined) {
             const supplied = savedSchemaDefinitionSchema.safeParse(schema)
             if (!supplied.success || JSON.stringify(supplied.data) !== expected) continue
           }
-          if (this.q.latest(String(candidate.id), Number(candidate.version))?.snapshot.coverage.processingComplete) {
+          const published = this.q.latest(String(candidate.id), Number(candidate.version))
+          if (published && (candidate.state === 'stopped' || published.snapshot.coverage.processingComplete)) {
             ready = true
             break
           }

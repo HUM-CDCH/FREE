@@ -43,6 +43,18 @@ fn roundtrip() {
     })
 }
 #[test]
+fn spreadsheet_at_maximum_field_depth_survives_the_workspace_envelope() {
+    check(async {
+        let b = service();
+        let mut node = json!({"id":"leaf","name":"field","type":"string"});
+        for index in 1..60 {
+            node = json!({"id":index.to_string(),"name":"a","type":"object","children":[node]});
+        }
+        let payload = json!({"schemas":[{"definition":{"schemaNodes":[node]}}]});
+        assert_eq!(b.call("echo", payload.clone()).await.unwrap(), payload);
+    })
+}
+#[test]
 fn no_plaintext() {
     check(async {
         let b = service();

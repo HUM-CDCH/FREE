@@ -94,16 +94,16 @@ describe('the settled batch outcome', () => {
     expect(screen.queryByText('Batch Extraction complete')).not.toBeInTheDocument()
   })
 
-  it('leaves out of the outcome a member whose document was run again since, and says so on its row', () => {
-    // Six members, five reviewed; the sixth's document has a newer run, which is the one to review.
+  it('counts and opens each extraction even when a newer run exists', () => {
+    // Six members, five reviewed; the sixth's document also has a newer run.
     const shown = collection(6, 5)
     const sixth = shown.members[5]!
     const onOpenMember = vi.fn()
     show(shown, new Set(shown.members.slice(0, 5).map((member) => member.extractionId)), onOpenMember)
-    expect(screen.getByRole('status', { name: 'Batch Extraction outcome' })).toHaveTextContent('Batch Extraction complete')
-    expect(screen.getByText('This document has a newer run. Open it to review that one.')).toBeVisible()
+    expect(screen.getByRole('status', { name: 'Batch Extraction outcome' })).toHaveTextContent('5 of 6 documents reviewed')
+    expect(screen.getByText('A newer run exists. Open this batch’s extraction to review it.')).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: new RegExp(sixth.sourceDocumentId) }))
-    expect(onOpenMember).toHaveBeenCalledWith(sixth.sourceDocumentId, undefined)
+    expect(onOpenMember).toHaveBeenCalledWith(sixth.sourceDocumentId, sixth.extractionId)
     cleanup()
     // Reviewed before its document was run again: it still counts as reviewed.
     show(collection(6, 6), new Set(shown.members.slice(0, 5).map((member) => member.extractionId)))

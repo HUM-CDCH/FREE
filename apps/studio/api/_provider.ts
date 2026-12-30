@@ -1,4 +1,5 @@
 import { execFile as execFileCallback, type ExecFileException } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -21,7 +22,7 @@ import type {
   ProviderDescriptor,
   ProviderKind,
 } from '../shared/modelConfig.contract.js'
-import { selectedRoute, usesNuextractProtocol } from '../shared/modelConfig.contract.js'
+import { chatRecipients, selectedRoute, usesNuextractProtocol } from '../shared/modelConfig.contract.js'
 import {
   connectedCatalog,
   discoverHttpModels,
@@ -507,11 +508,17 @@ const ROUTE_LABELS = { schemaSuggestion: 'Schema Suggestion', interaction: 'Assi
 
 export async function resolveCapabilityRoute(
   operation: ModelOperation,
-  options: { temperature?: number } = {},
+  options: { temperature?: number; expectedModels?: string } = {},
   dependencies: RouteResolverDependencies,
 ): Promise<ExecutionTarget> {
   const config = await dependencies.readConfig()
   const deployment = dependencies.deployment ?? deploymentModels()
+  if (options.expectedModels !== undefined) {
+    const live = createHash('sha256').update(chatRecipients(config, deployment).binding).digest('hex')
+    if (live !== options.expectedModels) {
+      throw new ApiError(409, 'model_changed', 'The chat or template destination changed. Refresh and check the models before sending again.')
+    }
+  }
   const routeKey = operation === 'schema-suggestion' ? 'schemaSuggestion' : 'interaction'
   // An unset Schema Suggestion route follows the Interaction Route; an unset Interaction Route runs on the
   // deployment's instruction model, when it serves one.

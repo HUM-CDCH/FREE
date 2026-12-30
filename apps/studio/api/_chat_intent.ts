@@ -1,7 +1,7 @@
+import { ApiError } from './_http.js'
 import { executeSchemaSuggestion } from './_model_execution.js'
 import type { GeneralExecutionTarget } from './_provider.js'
 import {
-  CHAT_INTENT_FALLBACK,
   CHAT_INTENT_INSTRUCTIONS,
   chatIntentOf,
   chatIntentPrompt,
@@ -11,7 +11,6 @@ import {
 
 export {
   CHAT_INTENTS,
-  CHAT_INTENT_FALLBACK,
   CHAT_INTENT_INSTRUCTIONS,
   chatIntentOf,
   chatIntentPrompt,
@@ -20,8 +19,7 @@ export {
   type ClassifiedMessage,
 } from './_chat_intent_core.js'
 
-/** What a chat message asks for, read by the chat's general route before anything is answered or changed; a reply that
- *  names no intent is an `edit`. */
+/** Only a recognized intent may authorize a request to the separate Template model. */
 export async function classifyChatMessage(
   target: GeneralExecutionTarget,
   message: ChatMessageToClassify,
@@ -35,5 +33,7 @@ export async function classifyChatMessage(
     temperature: call.temperature,
     signal: call.signal,
   })
-  return (await chatIntentOf(response)) ?? CHAT_INTENT_FALLBACK
+  const classification = await chatIntentOf(response)
+  if (!classification) throw new ApiError(502, 'invalid_model_output', 'The Assistant did not classify the message.')
+  return classification
 }

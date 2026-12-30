@@ -32,6 +32,24 @@ function uploadRequest(file: File, projectContextIdValue: string = projectContex
 }
 
 describe('POST /api/project-spreadsheets', () => {
+  it('refuses oversized files with the actual byte count and does not append a version', async () => {
+    const appendProjectSpreadsheetVersion = vi.fn()
+    const handler = handlerFor({ appendProjectSpreadsheetVersion })
+    const response = await handler.POST(uploadRequest(new File([new Uint8Array(5 * 1024 * 1024 + 1)], 'large.xlsx')))
+    expect(response.status).toBe(400)
+    expect(JSON.stringify(await response.json())).toMatch(/5 MiB.*5,242,881 bytes/)
+    expect(appendProjectSpreadsheetVersion).not.toHaveBeenCalled()
+  })
+
+  it.each(['', '__proto__', 'constructor', 'prototype', '_description'])('rejects unusable first-row header %s without appending', async header => {
+    const appendProjectSpreadsheetVersion = vi.fn()
+    const { POST } = handlerFor({ appendProjectSpreadsheetVersion })
+    const response = await POST(uploadRequest(await spreadsheetFile([[header], ['private cell']])))
+    expect(response.status).toBe(400)
+    expect(await response.text()).not.toContain('private cell')
+    expect(appendProjectSpreadsheetVersion).not.toHaveBeenCalled()
+  })
+
   it('parses the upload and appends a new version', async () => {
     const appendProjectSpreadsheetVersion = vi.fn(
       async (

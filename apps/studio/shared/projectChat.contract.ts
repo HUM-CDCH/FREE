@@ -1,10 +1,10 @@
 import { z } from 'zod'
+import { PROJECT_CHAT_TEXT_LIMIT } from './chatHistory.js'
 import { canonicalUuidSchema } from './projectContext.contract.js'
 
 const timestamp = z.iso.datetime({ offset: true }).refine((value) => value.endsWith('Z'))
 
-/** The longest text one entry keeps: a model's answer, or a message the researcher wrote. */
-export const PROJECT_CHAT_TEXT_LIMIT = 20_000
+export { PROJECT_CHAT_TEXT_LIMIT }
 /** The most entries one append carries: a message and what answers it. */
 export const PROJECT_CHAT_APPEND_LIMIT = 20
 /** The latest entries a reopened chat shows; older ones stay stored, unread. */

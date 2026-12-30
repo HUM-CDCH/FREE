@@ -168,6 +168,16 @@ describe('Batch Schema Suggestion APIs', () => {
     })
   })
 
+  it('filters spreadsheet mappings out of PDF preparation before loading suggestion bodies', async () => {
+    const listBatchSchemaSuggestions = vi.fn(async () => [suggestion])
+    const { GET } = handlersFor({ listBatchSchemaSuggestions })
+    const url = `http://test/api/batch-schema-suggestions?projectContextId=${projectContextId}`
+    expect((await GET(new Request(url + '&documentsOnly=1'))).status).toBe(200)
+    expect(listBatchSchemaSuggestions).toHaveBeenLastCalledWith(projectContextId, 50, true)
+    expect((await GET(new Request(url))).status).toBe(200)
+    expect(listBatchSchemaSuggestions).toHaveBeenLastCalledWith(projectContextId, 50, false)
+  })
+
   it('no route wakes a worker: every route answers without a worker store or work left behind in this process', async () => {
     // Create, list, read and retry used to kick an in-process pump that claimed work through the worker store; the
     // attempt's workflow now runs on DBOS, admitted with its rows.
@@ -379,6 +389,28 @@ describe('POST /api/batch-schema-suggestions/from-spreadsheet (M8)', () => {
     )
     expect(response.status).toBe(409)
     expect(await response.json()).toMatchObject({ error: { code: 'spreadsheet_changed' } })
+    expect(createSpreadsheetSchemaSuggestion).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['a.'.repeat(60) + 'field', '60 levels'],
+    ['  FileName  ', 'at least one field column besides filename'],
+  ])('refuses unusable fields without publishing a suggestion (%s)', async (columnName, message) => {
+    const createSpreadsheetSchemaSuggestion = vi.fn()
+    const { POST } = createResearcherApiHandlers({
+      researcherAccountId,
+      getCurrentProjectSpreadsheet: async () => ({
+        projectSpreadsheetVersionId: version1, projectContextId,
+        columns: [{ columnName }],
+      }),
+      createSpreadsheetSchemaSuggestion,
+    } as unknown as ResearcherProjectStore)
+    const response = await POST(new Request('http://test/api/batch-schema-suggestions/from-spreadsheet', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ projectContextId, projectSpreadsheetVersionId: version1, separator: '.' }),
+    }))
+    expect(response.status).toBe(422)
+    expect(await response.text()).toContain(message)
     expect(createSpreadsheetSchemaSuggestion).not.toHaveBeenCalled()
   })
 

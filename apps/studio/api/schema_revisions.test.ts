@@ -36,6 +36,27 @@ function store(overrides: Partial<Pick<ResearcherProjectStore, 'initializeSchema
 }
 
 describe('Schema Revision routes', () => {
+  it('budgets persisted UTF-8 bytes separately from the request on creation and append', async () => {
+    const fixture = store()
+    const { POST } = createSchemaRevisionHandlers(fixture)
+    const template = { ...definition('place'), recordScope: 'document' }
+    const space = 4 * 1024 * 1024 - Buffer.byteLength(JSON.stringify(template))
+    const post = (extra: string, append = false) => POST(new Request('http://test/api/schema-revisions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        projectContextId: PROJECT,
+        ...template,
+        schemaNodes: [{ ...template.schemaNodes[0], name: 'place' + 'x'.repeat(space) + extra }],
+        ...(append && { recordScope: undefined, extractionSchemaId: SCHEMA, expectedRevisionNumber: 1 }),
+      }),
+    }))
+    expect((await post('')).status).toBe(201)
+    expect((await post('é')).status).toBe(413)
+    expect((await post('é', true)).status).toBe(413)
+    expect(fixture.initializeSchemaRevision).toHaveBeenCalledTimes(1)
+    expect(fixture.appendSchemaRevision).not.toHaveBeenCalled()
+  })
+
   it('transports evidence policy through a revision write and exact revision read', async () => {
     const saved = { ...revisions[0], schemaTree: policySchema }
     const fixture = store({

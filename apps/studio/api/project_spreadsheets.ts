@@ -13,11 +13,12 @@ import {
   persistenceUnavailable,
 } from './_http.js'
 import { SchemaImportError } from './_schema_import.js'
+import { compressedWorkbookLimitMessage, PROJECT_SHEET_LIMITS } from '../shared/schemaImport.js'
 import { parseSpreadsheetRows } from './_spreadsheet_schema.js'
 
 const ROUTE = '/api/project-spreadsheets'
 
-function projectSpreadsheetVersionDto(version: ProjectSpreadsheetVersionRecord) {
+function projectSpreadsheetVersionDto(version: Omit<ProjectSpreadsheetVersionRecord, 'rows'>) {
   const parsed = projectSpreadsheetVersionResponseSchema.safeParse({
     projectSpreadsheetVersion: {
       projectSpreadsheetVersionId: version.projectSpreadsheetVersionId,
@@ -63,9 +64,11 @@ export function createResearcherApiHandlers(
     if (!projectContextId.success)
       throw new ApiError(422, 'invalid_request', 'projectContextId is required.')
 
+    if (file.size > PROJECT_SHEET_LIMITS.compressed)
+      throw new ApiError(400, 'invalid_request', compressedWorkbookLimitMessage(file.size))
     const parsed = await parseSpreadsheetRows(await file.arrayBuffer()).catch(
       (cause) => {
-        // The reader's own messages name a limit or cell and carry no workbook content.
+        // Return the reader's validation messages. Never expose a raw parser exception.
         const message = cause instanceof SchemaImportError
           ? `The spreadsheet could not be read: ${cause.message}`
           : 'The spreadsheet could not be read.'

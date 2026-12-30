@@ -258,10 +258,24 @@ describe('nextStep in a project', () => {
     summary: summary(), documents, currentDocumentId: 'b', batches: [], latest: null, roundId: null, busy: false, error: null, ...overrides })
   const step = (overrides: Partial<ProjectGuideInput> = {}, input: Partial<GuideInput> = {}) => nextStep({ ...base, project: project(overrides), ...input })
 
+  it('pins Stop to the visible batch and leaves other templates and overlapping rounds alone', () => {
+    const running = { ...member('b'), executionStatus: 'RUNNING' as const, completed: false }
+    const a = batch([running])
+    const b = { ...a, batchExtractionId: 'other', extractionSchemaId: 'other-schema', createdAt: '2026-11-03T00:00:00.000Z' }
+    const again = { ...a, batchExtractionId: 'again', createdAt: '2026-11-02T00:00:00.000Z' }
+    const guide = { summary: summary({ runningBatch: { completedMemberCount: 0, memberCount: 1 } }),
+      extractionSchemaId: 'schema', batches: [b, a, again] }
+    expect(step(guide)?.options[0]?.batchExtractionId).toBe('again')
+    expect(step({ ...guide, runningBatchId: a.batchExtractionId })?.options[0]?.batchExtractionId).toBe(a.batchExtractionId)
+    expect(step({ ...guide, roundId: a.batchExtractionId })?.options[0]?.batchExtractionId).toBe(a.batchExtractionId)
+    expect(step({ ...guide, roundId: 'missing' })?.options).toEqual([])
+    expect(step({ ...guide, batches: [b] })?.options).toEqual([])
+  })
+
   it('stops a running Batch Extraction from the chat while a member is at work', () => {
     const running = { ...member('b'), executionStatus: 'RUNNING' as const, completed: false }
     const waiting = { summary: summary({ runningBatch: { completedMemberCount: 1, memberCount: 2 } }) }
-    expect(step({ ...waiting, batches: [batch([member('a'), running])] })).toMatchObject({ key: 'project-running', busy: true,
+    expect(step({ ...waiting, batches: [batch([member('a'), running])] })).toMatchObject({ key: 'project-running:batch-revision-2', busy: true,
       options: [{ action: 'stop-batch', label: 'Stop batch extraction', tone: 'danger', disabled: false }] })
     expect(step({ ...waiting, batches: [batch([member('a'), running])], busy: true })?.options[0]).toMatchObject({ disabled: true })
     // Every member finished, or the batches not read yet: nothing to stop.
@@ -272,6 +286,9 @@ describe('nextStep in a project', () => {
   it('pilots a ready template on this document and the next ones, with a run of this document alone beside it', () => {
     expect(step()).toMatchObject({ key: 'pilot:revision-2', title: 'Try template on a few documents',
       picker: { initial: ['b', 'a', 'c'], limit: 5 }, options: [{ action: 'pilot', picks: true }, { action: 'run', label: 'Only this document' }, { action: 'review-schema', label: 'View template' }, { action: 'dismiss' }] })
+    // Opening the current template from an older result still offers the named re-run of this document.
+    expect(step({}, { latest: { ...latest('COMPLETED'), schemaRevisionId: 'revision-1' } })?.options[1])
+      .toMatchObject({ action: 'run', label: RERUN_LABEL, tone: 'secondary' })
     // A schema saved here leads to the pilot before the summary is read again.
     expect(step({ summary: summary({ phase: 'schema' }) })?.key).toBe('pilot:revision-2')
     // Its own steps lead until the schema is ready.
@@ -292,6 +309,14 @@ describe('nextStep in a project', () => {
     // Reviewed here, the round's next document after this one, round the round.
     expect(step({ ...pilot, batches: [batch([member('a'), member('b', true), member('c')])] })).toMatchObject({
       key: 'review-next:extraction-c', question: 'This document is reviewed. Open c.pdf next?' })
+  })
+
+  it('reviews earlier rounds of this template without promoting the newest round of another', () => {
+    const older = batch([member('a')], 'revision-1')
+    const foreign = { ...batch([member('c')], 'foreign-revision'), extractionSchemaId: 'other', createdAt: '2026-11-02T00:00:00.000Z' }
+    expect(step({ summary: summary({ extractedSourceDocumentCount: 1 }), extractionSchemaId: 'schema',
+      batches: [foreign, older], latest: { newest: ['extraction-a', 'extraction-c'], extractions: [], reviewed: [] } }))
+      .toMatchObject({ key: 'review-next:extraction-a' })
   })
 
   it('goes on to the waiting document with the most missing values, the first after this one of equal counts', () => {
@@ -352,12 +377,12 @@ describe('nextStep in a project', () => {
       expect(step({ summary: approve(), batches: [batch([running, ...others])] })?.key).toBe('approve:revision-2')
     })
 
-    it('leaves a member whose document was run again since out of the round\'s progress', () => {
-      // c's document shows a newer run (extraction-c2): only a and b are this round's to review.
+    it('counts every member in the round even after a new run', () => {
+      // c can also be reviewed from the grid or its own extraction.
       const round = batch([member('a'), member('b', true), member('c')])
       const latest = { extractions: [], reviewed: [], newest: ['extraction-a', 'extraction-b', 'extraction-c2'] }
       expect(step({ summary: approve(), batches: [round], latest })).toMatchObject({ key: 'review-next:extraction-a',
-        detail: [['Progress', '1 of 2 documents reviewed']] })
+        detail: [['Progress', '1 of 3 documents reviewed']] })
     })
 
     it('names a round\'s review by whether the round was a trial, as the server says', () => {
@@ -400,7 +425,7 @@ describe('nextStep in a project', () => {
       const pilot = [batch([member('a'), member('b', true), member('c', true)])]
       const a2 = { ...latest('COMPLETED'), extractionId: 'extraction-a2', toCheck: 0 }
       expect(options(step({ summary: approve(), batches: pilot }))).toEqual(['open-document:positive', 'approve:secondary', 'dismiss:dismiss'])
-      // On a, which shows a2, a's pilot member can no longer be reviewed: the approval leads.
+      // On a, which shows a2, Open Results cannot lead to the pilot member. The approval leads.
       expect(step({ summary: approve(), batches: pilot, currentDocumentId: 'a' }, { latest: a2 })?.key).toBe('approve:revision-2')
       // A second pilot round that covers a again, whichever round this document was opened from.
       const again = [{ ...batch([member('a'), member('b', true), member('c', true)]), batchExtractionId: 'pilot-1' },
@@ -489,7 +514,8 @@ describe('nextStep in a project', () => {
 
   it('asked to extract, says why nothing can run: a running batch, the host\'s reason, or no template yet', () => {
     const running = extractStep({ ...base, run: null, project: project({ summary: summary({ runningBatch: { completedMemberCount: 0, memberCount: 2 } }) }) }, 1)
-    expect(running).toMatchObject({ notice: expect.stringContaining('batch extraction is running'), options: [{ action: 'pilot', disabled: true }, { action: 'dismiss' }] })
+    expect(running).toMatchObject({ options: [{ action: 'pilot', disabled: false }, { action: 'dismiss' }] })
+    expect(running.notice).toBeUndefined()
     expect(extractStep({ ...base, run: { available: false, unavailableReason: 'The document is still being indexed' } }, 1).notice)
       .toBe('The document is still being indexed')
     expect(extractStep({ ...base, view: 'empty', run: null, project: project() }, 1)).toMatchObject({
@@ -537,7 +563,17 @@ describe('nextStep in a project', () => {
     expect(exported(null, [member('a')])).toEqual([])
   })
 
-  it('leads no review to a member its document no longer shows: a newer run of it, finished or not', () => {
+  it('continues an explicitly opened round by extraction ID after newer runs on both documents', () => {
+    const round = batch([member('a'), member('b')], 'revision-2', false)
+    const context = { summary: reviewing, batches: [round], latest: read([a2], ['extraction-a2', 'extraction-b2']),
+      currentDocumentId: 'a', roundId: round.batchExtractionId }
+    const shown = { ...latest('COMPLETED'), extractionId: 'extraction-a' }
+    expect(step(context, { latest: shown })).toMatchObject({
+      key: 'review:extraction-a', following: { target: { sourceDocumentId: 'b', extractionId: 'extraction-b', batchExtractionId: round.batchExtractionId } },
+    })
+  })
+
+  it('guides an unpinned document to its default run when a newer one exists', () => {
     const round = batch([member('a'), member('b', true), member('c')], 'revision-2', false)
     expect(step({ summary: reviewing, batches: [round], latest: read([a2]), currentDocumentId: 'a' }))
       .toMatchObject({ key: 'review-next:extraction-c', title: 'Review results' })

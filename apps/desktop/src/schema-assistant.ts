@@ -26,7 +26,6 @@ import {
 import { usesNuextractProtocol } from '../../studio/shared/modelConfig.contract.ts'
 import { providerDescriptors } from '../../studio/shared/providerCatalog.ts'
 import {
-  CHAT_INTENT_FALLBACK,
   CHAT_INTENT_INSTRUCTIONS,
   chatIntentOf,
   chatIntentPrompt,
@@ -70,8 +69,8 @@ import {
 import type { SchemaEditResponse as StudioSchemaEditResponse } from '../../studio/shared/schemaEdit.contract.ts'
 import type { ResultCorrectionProposal } from '../../studio/shared/resultCorrection.contract.ts'
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract.ts'
-import { boundedHistory as boundChatHistory } from '../../studio/shared/chatHistory.ts'
-import { reconcileGeneratedSchema } from '../../studio/shared/generatedSchema.ts'
+import { boundedHistory as boundChatHistory, PROJECT_CHAT_TEXT_LIMIT } from '../../studio/shared/chatHistory.ts'
+import { reconcileGeneratedSchema, type NoteRewrite } from '../../studio/shared/generatedSchema.ts'
 import { summarizeSchemaRevision } from '../../studio/shared/schemaChanges.ts'
 import { containsAuthUrl, sameModelConfig, type ModelConfig, type Role, type Target } from './connections.ts'
 import { complete, type BeforeRetry, type Reply, type Request } from './transport.ts'
@@ -199,6 +198,7 @@ export type GenerateSchemaInput = {
 
 export type GenerateSchemaResult = {
   definition: SavedSchemaDefinition
+  noteRewrites?: NoteRewrite[]
   summary: string
   sourceCoverage: SchemaSourceCoverage
   target: Target
@@ -272,7 +272,6 @@ export type ProposeCorrectionsInput = {
 }
 
 const MAX_SUGGESTION_SOURCES = 5
-const MAX_INSTRUCTION_CHARS = 12_000
 const MAX_GENERATE_INSTRUCTION_CHARS = 200_000
 const uuidSchema = z.uuid()
 const whereSchema = z.strictObject({ view: chatViewSchema, results: z.boolean() })
@@ -335,7 +334,7 @@ function normalizeOptionalInstruction(raw: string | readonly string[] | null | u
 function normalizeRequiredMessage(raw: unknown): string {
   if (typeof raw !== 'string') throw Error('invalid_request')
   const trimmed = raw.trim()
-  if (!trimmed || trimmed.length > MAX_INSTRUCTION_CHARS) throw Error('invalid_request')
+  if (!trimmed || trimmed.length > PROJECT_CHAT_TEXT_LIMIT) throw Error('invalid_request')
   return trimmed
 }
 
@@ -456,6 +455,16 @@ function maxOutputTokens(config: ModelConfig, cap: number): number {
   return Math.max(1, Math.min(config.maxTokens, config.contextTokens - 1, cap))
 }
 
+function schemaPrompt(config: ModelConfig, guidance: string, instructions: string, source: string) {
+  const native = usesNuextractProtocol(providerDescriptors[config.providerId], config.id)
+  return {
+    native,
+    system: native ? '' : instructions,
+    user: native ? `${guidance}\n\n${source}` : `${guidance}\n\nSource document:\n${source}`,
+    cap: native ? 8192 : 4096,
+  }
+}
+
 export class SchemaAssistant {
   private readonly send: CompleteFn
 
@@ -464,7 +473,7 @@ export class SchemaAssistant {
   }
 
   private tryResolveEffectiveTarget(role: Role): Target | undefined {
-    const chain: readonly Role[] = role === 'schema' ? ['schema', 'chat', 'extract'] : role === 'chat' ? ['chat', 'extract'] : ['extract']
+    const chain: readonly Role[] = role === 'schema' ? ['schema', 'chat'] : [role]
     for (const candidate of chain) {
       const target = this.deps.resolveTarget(candidate)
       if (target) return target
@@ -719,20 +728,20 @@ export class SchemaAssistant {
     const config = await resolveConfig()
     assertNoInlineKeyLeak(windowText, config.apiKey)
     const { guidance, instructions } = schemaRequest(instruction, recordScope)
-    const isNuextract = usesNuextractProtocol(providerDescriptors[config.providerId], config.id)
+    const prompt = schemaPrompt(config, guidance, instructions, windowText)
     const raw = await this.callJson(
       config,
       'schema',
-      isNuextract ? '' : instructions,
-      isNuextract ? `${guidance}\n\n${windowText}` : `${guidance}\n\nSource document:\n${windowText}`,
-      4096,
+      prompt.system,
+      prompt.user,
+      prompt.cap,
       signal,
       async () => {
         const fresh = await resolveConfig()
         if (!sameModelConfig(fresh, config)) throw Error('connection_changed')
       },
       verifyAssigned,
-      isNuextract,
+      prompt.native,
     )
     return asSuggestion(await readSchemaResponse(raw))
   }
@@ -754,7 +763,9 @@ export class SchemaAssistant {
       beforeRetry,
       verifyAssigned,
     )
-    return (await chatIntentOf(raw)) ?? CHAT_INTENT_FALLBACK
+    const classification = await chatIntentOf(raw)
+    if (!classification) throw Error('invalid_model_output')
+    return classification
   }
 
   private async answerQuestion(
@@ -944,7 +955,8 @@ export class SchemaAssistant {
         ? await combine(batchDefinition)
         : convert(await combine(async raw => raw))
 
-      const finalDefinition = reconcileGeneratedSchema(definition, baseDefinition, 'retain')
+      const noteRewrites: NoteRewrite[] = []
+      const finalDefinition = reconcileGeneratedSchema(definition, baseDefinition, noteRewrites)
 
       const saved: SavedSchemaDefinition = {
         ...finalDefinition,
@@ -956,6 +968,7 @@ export class SchemaAssistant {
       )
       return {
         definition: saved,
+        ...(noteRewrites.length ? { noteRewrites } : {}),
         summary,
         sourceCoverage: { complete: true },
         target,
@@ -1476,14 +1489,15 @@ export class SchemaAssistant {
       this.assertCredentialGenerations(input.expectedCredentialGenerations)
       this.assertProviderEpochs(schemaConfig.providerId, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
       const { guidance, instructions } = schemaRequest(schemaRevisionInstruction(definition, instruction, history), undefined, true)
+      const prompt = schemaPrompt(schemaConfig, guidance, instructions, sourceText)
       let raw: string
       try {
         raw = await this.callJson(
           this.withAccountPins(schemaConfig, schemaCodexPin, schemaClaudePin),
           'schema-edit',
-          instructions,
-          `${guidance}\n\nSource document:\n${sourceText}`,
-          4096,
+          prompt.system,
+          prompt.user,
+          prompt.cap,
           signal,
           this.verifySameConfigForRetry(
             'schema',
@@ -1503,6 +1517,7 @@ export class SchemaAssistant {
               schemaConfig,
               input.expectedCredentialGenerations,
             ),
+          prompt.native,
         )
       } catch (error) {
         if (!signal?.aborted && error instanceof Error && error.message === 'incompatible_schema') {
@@ -1666,7 +1681,7 @@ export class SchemaAssistant {
           }),
         }
       }
-      const cellLockedIds = new Set(
+      const withCellDecisions = new Set(
         loaded.values
           .filter((value) => Boolean(value.hasCellDecisions || value.editedCells?.length))
           .map((value) => value.id),
@@ -1698,10 +1713,6 @@ export class SchemaAssistant {
       const extraDropped: string[] = []
       for (let i = 0; i < proposal.corrections.length; i++) {
         const correction = proposal.corrections[i]!
-        if (cellLockedIds.has(correction.valueId)) {
-          extraDropped.push(`${correction.label}: undo its cell decisions first.`)
-          continue
-        }
         if (anyProposedSecret) {
           const vals = proposedStringsByIndex.get(i)
           if (vals && await hasKeyLeakInStrings(vals, config.apiKey, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)) {
@@ -1709,9 +1720,10 @@ export class SchemaAssistant {
             continue
           }
         }
-        kept.push(correction)
+        kept.push(withCellDecisions.has(correction.valueId)
+          ? { ...correction, reason: [correction.reason, 'Saving replaces the individual cell decisions.'].filter(Boolean).join(' ') }
+          : correction)
       }
-      if (!extraDropped.length) return finalizeProposal(proposal)
       return finalizeProposal({
         ...proposal,
         corrections: kept,

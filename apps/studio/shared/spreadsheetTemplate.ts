@@ -1,4 +1,4 @@
-import type { SchemaNode } from 'extraction/schema'
+import { MAX_SCHEMA_DEFINITION_BYTES, type SchemaNode } from 'extraction/schema'
 
 /** The spreadsheet column (case/whitespace-insensitive) whose value resolves
  *  each row to a project Source Document, rather than becoming a schema field
@@ -23,7 +23,31 @@ export type SpreadsheetTemplateResult =
        *  split on "." becomes `['measurement', 'temperature']`. */
       columnPaths: Map<string, string[]>
     }
-  | { ok: false; conflicts: string[][] }
+  | { ok: false; conflicts: string[][]; issue?: 'depth' | 'size' | 'reserved' }
+
+// Each level adds an object and its children array. Leave room inside
+// serde_json's 128-container limit for the RPC and workspace envelopes.
+export const SPREADSHEET_TEMPLATE_DEPTH = 60
+const reserved = new Set(['__proto__', 'constructor', 'prototype', '_description'])
+
+export function reservedSpreadsheetName(name: string) {
+  return reserved.has(name)
+}
+
+/** A generated definition must still fit after the longest record scope is chosen. */
+export function fitsSpreadsheetTemplate(definition: object) {
+  return new TextEncoder().encode(JSON.stringify({ ...definition, recordScope: 'document' })).byteLength <= MAX_SCHEMA_DEFINITION_BYTES
+}
+
+type Group = {
+  firstColumn: string
+  template: Record<string, unknown>
+  children: Map<string, Group | string>
+}
+
+function group(firstColumn: string): Group {
+  return { firstColumn, template: Object.create(null), children: new Map() }
+}
 
 /**
  * Splits column headers on `separator` (when given) into a path, groups
@@ -40,83 +64,45 @@ export function buildSpreadsheetTemplate(
   columns: readonly SpreadsheetColumn[],
   separator: string | null,
 ): SpreadsheetTemplateResult {
-  // The "filename" column (case-insensitive) identifies which document a
-  // row is about — never a schema field to extract, regardless of purpose
-  // (extraction-quality-evaluation design.md D1b/gold-standard-corpus).
-  const fieldColumns = columns.filter(
-    (column) => !isGoldFilenameColumn(column.columnName),
-  )
-  const paths = fieldColumns.map((column) => {
-    const trimmed = column.columnName.trim()
-    const parts = separator
-      ? trimmed.split(separator).map((segment) => segment.trim()).filter((segment) => segment.length > 0)
-      : []
-    return {
-      column,
-      path: parts.length > 0 ? parts : [trimmed],
-    }
-  })
-
-  const conflicts = findPathConflicts(paths)
-  if (conflicts.length > 0) return { ok: false, conflicts }
-
-  const template: Record<string, unknown> = Object.create(null)
+  const root = group('')
   const columnPaths = new Map<string, string[]>()
-  for (const { column, path } of paths) {
-    setAtPath(template, path, 'string')
-    columnPaths.set(column.columnName, path)
-  }
-  return { ok: true, template, columnPaths }
-}
-
-/** Reports both duplicate normalized paths (e.g. `a.b` vs `a..b` or `Amount` vs ` Amount `)
- *  and leaf-vs-group prefix conflicts so source columns always map one-to-one to schema paths (M7). */
-function findPathConflicts(
-  entries: readonly { column: SpreadsheetColumn; path: string[] }[],
-): string[][] {
-  const conflicts: string[][] = []
-  for (let i = 0; i < entries.length; i++) {
-    const a = entries[i]!
-    for (let j = 0; j < entries.length; j++) {
-      if (i === j) continue
-      const b = entries[j]!
-      if (i < j && a.path.length === b.path.length && a.path.every((segment, index) => segment === b.path[index])) {
-        conflicts.push([a.column.columnName, b.column.columnName])
+  // Even the smallest node (UUID, name and type) serializes to more than 64 bytes.
+  // Stop before allocating a large tree. Also check the actual definition after conversion.
+  let remaining = MAX_SCHEMA_DEFINITION_BYTES
+  for (const { columnName } of columns) {
+    if (isGoldFilenameColumn(columnName)) continue
+    const trimmed = columnName.trim()
+    const parts = separator ? trimmed.split(separator).map(part => part.trim()).filter(Boolean) : []
+    const path = parts.length ? parts : [trimmed]
+    if (path.length > SPREADSHEET_TEMPLATE_DEPTH) return { ok: false, conflicts: [], issue: 'depth' }
+    let parent = root
+    for (const [i, name] of path.entries()) {
+      if (!name || reserved.has(name)) return { ok: false, conflicts: [], issue: 'reserved' }
+      const previous = parent.children.get(name)
+      const leaf = i === path.length - 1
+      // Report the first collision, including the original names for normalized duplicates.
+      // Enumerating every colliding pair could allocate millions of entries for a single sheet.
+      if (typeof previous === 'string') return { ok: false, conflicts: [[previous, columnName]] }
+      if (previous) {
+        if (leaf) return { ok: false, conflicts: [[columnName, previous.firstColumn]] }
+        parent = previous
         continue
       }
-      if (b.path.length > a.path.length && a.path.every((segment, index) => segment === b.path[index])) {
-        conflicts.push([a.path.join('.'), b.path.join('.')])
+      remaining -= 64 + name.length
+      if (remaining < 0) return { ok: false, conflicts: [], issue: 'size' }
+      if (leaf) {
+        parent.template[name] = 'string'
+        parent.children.set(name, columnName)
+      } else {
+        const child = group(columnName)
+        parent.template[name] = child.template
+        parent.children.set(name, child)
+        parent = child
       }
     }
+    columnPaths.set(columnName, path)
   }
-  return conflicts
-}
-
-function setAtPath(target: Record<string, unknown>, path: readonly string[], value: unknown): void {
-  let cursor = target
-  for (const segment of path.slice(0, -1)) {
-    const next = cursor[segment]
-    if (isRecord(next)) {
-      cursor = next
-    } else {
-      const child: Record<string, unknown> = Object.create(null)
-      cursor[segment] = child
-      cursor = child
-    }
-  }
-  cursor[path[path.length - 1]] = value
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function nodeIdAtPath(nodes: readonly SchemaNode[], path: readonly string[]): string | null {
-  const [name, ...rest] = path
-  const node = nodes.find((candidate) => candidate.name === name)
-  if (!node) return null
-  if (rest.length === 0) return node.id
-  return node.children ? nodeIdAtPath(node.children, rest) : null
+  return { ok: true, template: root.template, columnPaths }
 }
 
 /**
@@ -130,9 +116,21 @@ export function columnFieldIds(
   columnPaths: ReadonlyMap<string, string[]>,
 ): Record<string, string> {
   const mapping: Record<string, string> = Object.create(null)
+  const indexes = new Map<readonly SchemaNode[], Map<string, SchemaNode>>()
   for (const [columnName, path] of columnPaths) {
-    const id = nodeIdAtPath(nodes, path)
-    if (id) mapping[columnName] = id
+    let level: readonly SchemaNode[] | undefined = nodes
+    let node: SchemaNode | undefined
+    for (const name of path) {
+      if (!level) { node = undefined; break }
+      let index = indexes.get(level)
+      if (!index) {
+        index = new Map(level.map(field => [field.name, field]))
+        indexes.set(level, index)
+      }
+      node = index.get(name)
+      level = node?.children
+    }
+    if (node) mapping[columnName] = node.id
   }
   return mapping
 }

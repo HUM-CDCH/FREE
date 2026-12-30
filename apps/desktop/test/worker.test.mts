@@ -193,8 +193,24 @@ test('stale attempt lost its lease', async (t) => {
   assert.equal(q.get(id).epoch, 2)
 })
 
-test('per-call extraction inference timeout maps to provider_unavailable, not cancelled', async (t) => {
-  assert.equal(EXTRACT_INFERENCE_TIMEOUT_MS, 300_000)
+test('a progressing response can outlive the inference inactivity limit, including without field previews', async t => {
+  const { id, q, startJob } = setup(t)
+  const { worker } = startJob(async (request, signal) => {
+    assert.equal(request.timeoutMs, 300)
+    for (let n = 0; n < 8; n++) {
+      await new Promise(resolve => setTimeout(resolve, 55))
+      assert.equal(signal.aborted, false)
+      request.onProviderData()
+    }
+    return reply
+  }, { inferenceTimeoutMs: 300 })
+  await worker.finished
+  assert.equal(q.get(id).state, 'complete')
+  assert.deepEqual(q.unknown(id), [])
+})
+
+test('inactivity leaves an unknown outcome and a dedicated timeout error', async (t) => {
+  assert.equal(EXTRACT_INFERENCE_TIMEOUT_MS, 1_800_000)
   const { id, q, db, startJob } = setup(t)
   let signalAborted = false
   const { worker } = startJob(
@@ -211,7 +227,7 @@ test('per-call extraction inference timeout maps to provider_unavailable, not ca
   assert.equal(signalAborted, true)
   const finished = q.get(id)
   assert.equal(finished.state, 'failed')
-  assert.equal(db.prepare('SELECT error FROM job WHERE id=?').get(id)!.error, 'provider_unavailable')
+  assert.equal(db.prepare('SELECT error FROM job WHERE id=?').get(id)!.error, 'inference_timeout')
   assert.equal(q.unknown(id).length, 1)
 })
 

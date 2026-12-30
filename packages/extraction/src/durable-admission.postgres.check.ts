@@ -135,8 +135,11 @@ test('admission commits only durable work, replays it, rolls back a failed enque
     [randomUUID(),document.id,document.revisionId,revisionId,method.settings,legacyBatchId])
   assert.equal(await persistence.readBatch({projectContextId:projectId,batchExtractionId:legacyBatchId}),null)
   assert.ok((await persistence.listBatches(projectId,50))?.every(item=>item.batchExtractionId!==legacyBatchId))
+  // The earlier explicit run also qualifies. The newer headless legacy row cannot mask it.
   const nativeBatch=await persistence.scheduleBatch(equalSelection)
-  assert.equal(nativeBatch?.disposition,'created')
+  assert.equal(nativeBatch?.disposition,'replayed')
+  assert.equal(nativeBatch?.batch.batchExtractionId,opened?.batch.batchExtractionId)
+  assert.equal((await counts()).queued,committed.queued)
   assert.notEqual(nativeBatch?.batch.batchExtractionId,legacyBatchId)
   assert.equal(nativeBatch?.batch.members.length,documents.length)
   const afterNativeAdmission=await counts()
@@ -182,6 +185,17 @@ test('admission commits only durable work, replays it, rolls back a failed enque
   assert.equal(changedBatch?.disposition,'created')
   assert.notEqual(changedBatch?.batch.batchExtractionId,nativeBatch?.batch.batchExtractionId)
   assert.equal(changedBatch?.batch.members.length,documents.length)
+
+  // A deliberate fresh start becomes the default for this exact set and method.
+  const repeat=await persistence.scheduleBatch({...batch,method:changedMethod})
+  assert.equal(repeat?.disposition,'created')
+  assert.notEqual(repeat?.batch.batchExtractionId,changedBatch?.batch.batchExtractionId)
+  const afterRepeat=await counts()
+  const reopened=await persistence.scheduleBatch({...equalSelection,method:changedMethod,sourceDocumentIds:[...batch.sourceDocumentIds].reverse()})
+  assert.equal(reopened?.disposition,'replayed')
+  assert.equal(reopened?.batch.batchExtractionId,repeat?.batch.batchExtractionId)
+  assert.deepEqual(await counts(),afterRepeat)
+  assert.equal((await persistence.scheduleBatch(equalSelection))?.batch.batchExtractionId,nativeBatch?.batch.batchExtractionId)
   // A page loaded before Studio recorded Article's service defaults submits `article: REFERENCE_ARTICLE`: stale once the account
   // has saved Article settings (admitted while it has none, at the end).
   const stale={models:null,settings:{article: REFERENCE_ARTICLE}}

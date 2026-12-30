@@ -29,6 +29,7 @@ import {
   type ModelConnection,
   type Route,
 } from '../../studio/shared/modelConfig.contract.ts'
+import { supportsReasoning } from '../../studio/shared/providerCatalog.ts'
 import { CHAT_OFFER_LIMIT, chatHistorySchema, chatViewSchema } from '../../studio/shared/schemaChat.contract.ts'
 import { extractionSchemaNameSchema as schemaNameSchema, schemaRevisionOriginSchema as schemaOriginSchema } from '../../studio/shared/schemaRevision.contract.ts'
 import { MAX_NAMED_INGESTIONS } from '../../studio/shared/sourceDocumentIngestion.contract.ts'
@@ -37,7 +38,7 @@ import { BatchStore } from './batch.ts'
 import { SuggestionStore } from './suggestions.ts'
 import { DefinitionStore, assertSchemaDefinitionSize, parseDraft, sourceCoverageSchema } from './definition.ts'
 import { COMPARE_PAGES_LIMIT, DurableStore } from './durable.ts'
-import { correctionSourceContext } from './durable-helpers.ts'
+import { correctionSourceContext, liveDecisionRevision } from './durable-helpers.ts'
 import { reviewExcerpts } from './evidence.ts'
 import { readExportCut, renderDurable, type ExportChoices } from './export.ts'
 import { directory } from './directory.ts'
@@ -72,6 +73,7 @@ import { COMPONENT_KINDS, OCR_MODELS, type OcrModel } from './models.ts'
 import type { ComponentInventory, Preparation } from './preparation.ts'
 import {
   PROJECT_CHAT_APPEND_LIMIT,
+  PROJECT_CHAT_TEXT_LIMIT,
   PROJECT_CHAT_READ_LIMIT,
   ProjectChatStore,
   collectProjectChatEntryStrings,
@@ -81,6 +83,7 @@ import type { Job, Queue } from './queue.ts'
 import { ipcErrorCode } from './rpc-frame.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
 import { MODEL_OPERATION_WORKFLOW_ID } from '../../studio/shared/modelOperation.contract.ts'
+import { generationCandidate } from './generated-template.ts'
 import { SchemaOperations } from './schema-operations.ts'
 import { SchemaAssistant, type CorrectableValue, type CorrectionPin, type EditPin, type ExtractPin, type GeneratePin, type LoadedCorrectableValue } from './schema-assistant.ts'
 import {
@@ -206,7 +209,7 @@ const generateSchemaParams = z.strictObject({
 })
 const schemaChatParams = z.strictObject({
   projectId: uuid,
-  message: z.string().trim().min(1).max(12_000),
+  message: z.string().trim().min(1).max(PROJECT_CHAT_TEXT_LIMIT),
   history: chatHistorySchema.optional(),
   activeSourceRevisionId: uuid.nullish(),
   currentSchema: z.unknown().nullish(),
@@ -224,7 +227,7 @@ const operationScopeParams = z.strictObject({ projectId: uuid, sourceRevisionId:
 const editSchemaParams = z.strictObject({
   baseRevisionId: uuid.optional(),
   projectId: uuid,
-  instruction: z.string().trim().min(1).max(12_000),
+  instruction: z.string().trim().min(1).max(PROJECT_CHAT_TEXT_LIMIT),
   currentSchema: z.unknown(),
   history: chatHistorySchema.optional(),
   activeSourceRevisionId: uuid.nullish(),
@@ -243,7 +246,7 @@ const proposeCorrectionsParams = z.strictObject({
   projectId: uuid,
   extractionId: uuid,
   snapshotVersion: version.nullish(),
-  instruction: z.string().trim().min(1).max(12_000),
+  instruction: z.string().trim().min(1).max(PROJECT_CHAT_TEXT_LIMIT),
   history: chatHistorySchema.optional(),
   view: chatViewSchema.nullish(),
   correctionToken: uuid.optional(),
@@ -374,10 +377,9 @@ const durableHistoryParams = z.strictObject({
 const documentHistoryParams = z.strictObject({
   projectId: uuid,
   sourceDocumentId: uuid,
+  before: uuid.optional(),
 })
-const valueHistoryParams = z.strictObject({
-  projectId: uuid,
-  sourceDocumentId: uuid,
+const valueHistoryParams = documentHistoryParams.extend({
   extractionId: uuid,
   valueId: z.string().min(1),
 })
@@ -427,6 +429,7 @@ const openBatchExtractionParams = z.strictObject({
   schemaRevisionId: uuid,
   strategy: z.enum(['ARTICLE', 'CATALOG']),
   sourceDocumentIds: z.array(uuid).max(500),
+  expectedSourceRevisionIds: z.array(uuid).max(500).optional(),
   force: z.boolean().optional(),
   trial: z.boolean().optional(),
   method: z.unknown().optional(),
@@ -520,10 +523,13 @@ const listSourceIngestionsParams = z.strictObject({
   projectId: uuid,
   workflowIds: z.array(z.string().min(1)).max(MAX_NAMED_INGESTIONS).optional(),
 })
-const sourceIngestionIdParams = z.union([
-  z.strictObject({ projectId: uuid, id: uuid }),
-  z.strictObject({ projectId: uuid, workflowId: uuid }),
-])
+const ingestionById = z.strictObject({ projectId: uuid, id: uuid })
+const ingestionByWorkflow = z.strictObject({ projectId: uuid, workflowId: uuid })
+const sourceIngestionIdParams = z.union([ingestionById, ingestionByWorkflow])
+const retryOptions = {
+  settings: z.strictObject({ layout: z.enum(['single', 'spread']), ocr: z.boolean(), ocrModel: ocrModelSchema }).optional(),
+}
+const retrySourceIngestionParams = z.union([ingestionById.extend(retryOptions), ingestionByWorkflow.extend(retryOptions)])
 const OPERATION_TIMEOUT_MS = 600_000
 const CORRECTION_PIN_TTL_MS = 60_000
 const CORRECTION_PIN_MAX_ENTRIES = 64
@@ -653,15 +659,7 @@ export class Workspace {
       loadExtraction: (extractionId, snapshotVersion) => {
         const head = this.q.get(extractionId)
         const snapVersion = snapshotVersion ?? head.version
-        // Align P1 chat with P2 DurableStore compatible-correction projection (#17) while
-        // preserving project-wide `decisionRevisions` expected by desktopChat.ts saveValue.
         const durablePage = this.durable.page(extractionId, { snapshotVersion: snapVersion }, { unbounded: true })
-        const revRows = this.q.db
-          .prepare('SELECT valueId, max(revision) AS rev FROM correction WHERE job=? AND version<=? GROUP BY valueId')
-          .all(extractionId, snapVersion)
-        const decisionRevisions = new Map<string, number>(
-          revRows.map(row => [String(row.valueId), Number(row.rev)]),
-        )
         let markdown: string
         try { markdown = this.library.documentMarkdown(head.inputs.sourceRevisionId).markdown }
         catch { throw Error('invalid_source') }
@@ -677,7 +675,7 @@ export class Workspace {
             evidence: value.evidence,
             editedCells: value.editedCells,
             hasCellDecisions: Boolean(value.approvedCells?.length || value.editedCells?.length),
-            reviewRevision: decisionRevisions.get(value.id) ?? 0,
+            reviewRevision: value.reviewRevision ?? 0,
             correction: value.correction
               ? asSavedCorrection({ ...value.correction, revision: value.correction.feedbackVersion })
               : null,
@@ -1066,6 +1064,15 @@ export class Workspace {
     }
   }
 
+  private stopSuggestion(projectId: string, id: string) {
+    const s = this.suggestions.get(projectId, id)
+    if (s.executionStatus !== 'RUNNING') return s
+    this.suggestions.fail(s, 'cancelled')
+    const operationId = this.suggestionOperations.get(id)
+    if (operationId) this.activeOps.get(operationId)?.abort()
+    return this.suggestions.get(projectId, id)
+  }
+
   private startSuggestion(p: z.output<typeof createSuggestionParams> | z.output<typeof retrySuggestionParams>) {
     const { projectId, expectedTarget: target, expectedCredentialGenerations: generations } = p
     const { connections } = this
@@ -1424,7 +1431,7 @@ export class Workspace {
       optionMap.set(k, {
         key: k,
         repo: `${conn.name} · ${modelId}`,
-        roles: ['fields', 'reasoning'],
+        roles: supportsReasoning(conn.provider, modelId) ? ['fields', 'reasoning'] : ['fields'],
         reachable: true,
         serving: true,
       })
@@ -1501,11 +1508,15 @@ export class Workspace {
       "SELECT sourceDocumentId FROM source_ingestion WHERE projectId=? AND status IN ('queued','parsing') AND sourceDocumentId IS NOT NULL"
     ).all(projectId).map(row => String(row.sourceDocumentId)) : [])
     const hasReviews = !!q.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='finalization'").get()
-    const latestReviews = projectId && hasReviews ? this.durable.latestReviewedByDocument(projectId) : null
+    const contents = directory(q.db)
+    const templateId = contents.projects.find(project => project.id === projectId)?.summary.defaultExtractionSchemaId
+    const latestReviews = projectId && hasReviews && templateId
+      ? this.durable.latestReviewedByDocument(projectId, templateId)
+      : null
     const reviewedExpr = hasReviews
       ? `CASE WHEN j.version>0 THEN coalesce(
           (SELECT max(revision) FROM finalization WHERE job=j.id AND version=j.version)
-          >= coalesce((SELECT max(revision) FROM correction WHERE job=j.id AND version<=j.version), 0),
+          >= ${liveDecisionRevision},
           0) ELSE 0 END AS reviewed`
       : '0 AS reviewed'
     const jobs = projectId ? q.db.prepare(`
@@ -1548,7 +1559,7 @@ export class Workspace {
     const preferences = this.readPreferences(modelInventory)
     const extractionSettings = this.readExtractionSettings()
     return {
-      ...directory(q.db), projectId, jobs, active: this.active(), connections: targets,
+      ...contents, projectId, jobs, active: this.active(), connections: targets,
       connectionRecords,
       credentialGenerations,
       routes: connections.listRoutes(),
@@ -1686,12 +1697,12 @@ export class Workspace {
             })
       }
       case 'documentHistory': {
-        const { projectId, sourceDocumentId } = documentHistoryParams.parse(params)
-        return this.durable.documentHistory(projectId, sourceDocumentId)
+        const p = documentHistoryParams.parse(params)
+        return this.durable.documentHistory(p.projectId, p.sourceDocumentId, p.before)
       }
       case 'valueHistory': {
         const p = valueHistoryParams.parse(params)
-        return this.durable.valueHistory(p.projectId, p.sourceDocumentId, p.extractionId, p.valueId)
+        return this.durable.valueHistory(p.projectId, p.sourceDocumentId, p.extractionId, p.valueId, p.before)
       }
       case 'durableFeedback': {
         const p = durableFeedbackParams.parse(params)
@@ -1849,9 +1860,9 @@ export class Workspace {
         return null
       }
       case 'listSchemaSuggestions': {
-        const { projectId } = z.strictObject({ projectId: uuid }).parse(params)
+        const { projectId, documentsOnly } = z.strictObject({ projectId: uuid, documentsOnly: z.boolean().optional() }).parse(params)
         this.assertProject(projectId)
-        return this.suggestions.list(projectId)
+        return this.suggestions.list(projectId, documentsOnly)
       }
       case 'createSchemaSuggestion':
         return this.startSuggestion(createSuggestionParams.parse(params))
@@ -1863,12 +1874,7 @@ export class Workspace {
       }
       case 'stopSchemaSuggestion': {
         const { projectId, batchSchemaSuggestionId: id } = suggestionRef.parse(params)
-        const s = this.suggestions.get(projectId, id)
-        if (s.executionStatus !== 'RUNNING') return s
-        this.suggestions.fail(s, 'cancelled')
-        const operationId = this.suggestionOperations.get(id)
-        if (operationId) this.activeOps.get(operationId)?.abort()
-        return this.suggestions.get(projectId, id)
+        return this.stopSuggestion(projectId, id)
       }
       case 'generateSchema': {
         const p = generateSchemaParams.parse(params)
@@ -1974,8 +1980,8 @@ export class Workspace {
             projectId: p.projectId, sourceRevisionId: p.sourceRevisionIds[0], baseRevisionId: recoveryBase,
             operationId: p.operationId, kind: 'generation',
           } : null,
-          signal, () => generate(signal), ({ definition, sourceCoverage }) => ({
-            definition, sourceCoverage: sourceCoverage.complete ? sourceCoverage
+          signal, () => generate(signal), ({ definition, noteRewrites, sourceCoverage }) => ({
+            definition: generationCandidate(definition, noteRewrites), sourceCoverage: sourceCoverage.complete ? sourceCoverage
               : { ...sourceCoverage, sourceRepresentationRevisionId: p.sourceRevisionIds[0] },
           }),
         ))
@@ -2340,6 +2346,7 @@ export class Workspace {
         const p = uploadSpreadsheetParams.parse(params)
         checkedSpreadsheet(this.q, p)
         const sheet = prepareSpreadsheet(p)
+        if ('spreadsheetLimit' in sheet) return sheet
         return (async () => {
           if (await this.containsSensitiveInAsync(sheet.screen)) throw Error('secret_in_message')
           // Recheck the version inside the write after a possible keychain wait.
@@ -2561,7 +2568,7 @@ export class Workspace {
             throw Error('secret_in_message')
           }
 
-          // Validate extractionSettings (including Desktop's Article source_spans capability).
+          // Validate the saved preferences and the method they would produce for new work.
           const settingsIssues = extractionSettingsIssues(p.config.extractionSettings)
           if (settingsIssues.length > 0) throw Error('selection_invalid')
           if (p.config.extractionSettings.article) {
@@ -2914,12 +2921,24 @@ export class Workspace {
         return deleted
       }
       case 'deleteSourceDocument': {
-        const p = sourceDocumentRefParams.parse(params)
-        if (engine.isDocumentActive(p.sourceDocumentId) || this.suggestions.busy(p.projectId, p.sourceDocumentId)) {
-          throw Error('document_busy')
-        }
-        library.deleteSourceDocument(p.projectId, p.sourceDocumentId)
-        engine.pruneAdmissionPins()
+        const { projectId, sourceDocumentId, stopExtractions } = sourceDocumentRefParams
+          .extend({ stopExtractions: z.literal(true).optional() }).parse(params)
+        return this.q.duringDocumentDeletion(sourceDocumentId, async () => {
+          const scope = library.documentDeletionScope(projectId, sourceDocumentId)
+          if (stopExtractions) {
+            for (const id of this.suggestions.activeIds(projectId, sourceDocumentId)) this.stopSuggestion(projectId, id)
+            await engine.stopForDocumentDeletion(projectId, sourceDocumentId)
+          }
+          if (engine.isDocumentActive(sourceDocumentId) || this.suggestions.busy(projectId, sourceDocumentId))
+            throw Error('document_busy')
+          library.deleteSourceDocument(projectId, sourceDocumentId, scope)
+          engine.pruneAdmissionPins()
+          return null
+        })
+      }
+      case 'selectProjectTemplate': {
+        const p = z.strictObject({ projectId: uuid, extractionSchemaId: uuid }).parse(params)
+        this.definitions.selectProjectTemplate(p.projectId, p.extractionSchemaId)
         return null
       }
       case 'toggleProjectPin': {
@@ -2932,8 +2951,8 @@ export class Workspace {
         return this.ingestions.queue(p.projectId, p.files, p.ocr, ocrModel)
       }
       case 'retrySourceIngestion': {
-        const p = sourceIngestionIdParams.parse(params)
-        return this.ingestions.retry(p.projectId, 'id' in p ? p.id : p.workflowId)
+        const p = retrySourceIngestionParams.parse(params)
+        return this.ingestions.retry(p.projectId, 'id' in p ? p.id : p.workflowId, p.settings)
       }
       case 'dismissSourceIngestion': {
         const p = sourceIngestionIdParams.parse(params)
@@ -2961,9 +2980,11 @@ export class Workspace {
           schemaRevisionId: p.schemaRevisionId,
           strategy: p.strategy,
           sourceDocumentIds: p.sourceDocumentIds,
+          expectedSourceRevisionIds: p.expectedSourceRevisionIds,
           force: p.force,
           trial: p.trial,
           method: effectiveMethod,
+          currentSettings: () => activeSettings(this.readExtractionSettings(), p.strategy),
           startPage: p.startPage,
           catalogConcurrency: p.catalogConcurrency,
           target: p.target,

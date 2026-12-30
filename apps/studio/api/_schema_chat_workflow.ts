@@ -15,6 +15,7 @@ export const ANSWER_SCHEMA_CHAT = 'answerSchemaChat'
 /** IDs, the message and the temperature only: never the document, never a key (spec, *What DBOS history holds*). */
 export type SchemaChatInput = Readonly<{
   operationId: string
+  expectedModels?: string
   owner: string
   projectContextId: string
   sourceRepresentationRevisionId: string
@@ -77,7 +78,7 @@ export async function answerSchemaChatWorkflow(
     return { ok: false, ...operationFailureOf(persistenceUnavailable(cause, 'Project model context storage is unavailable.')) }
   }
   if (source === null) return { ok: false, status: 404, code: 'not_found', message: 'Project model context was not found.' }
-  const caller = { researcherAccountId: input.owner }
+  const caller = { researcherAccountId: input.owner, ...(input.expectedModels ? { expectedModels: input.expectedModels } : {}) }
   const question = { message: input.message, context: null, history: input.history }
   try {
     const answer = await modelStep(ports.steps, 'answerIfQuestion', (signal) =>

@@ -63,10 +63,10 @@ export async function durableRequest<T>(url:string,body?:unknown,signal?:AbortSi
 }
 export const durableRoot=(id:string)=>`/api/extractions/${id}/durable`
 /** A Source Document's Extractions, as its History list shows them. */
-export const readDocumentHistory=async(projectContextId:string,sourceDocumentId:string,signal?:AbortSignal)=>documentHistoryResponseSchema.parse(
-  await durableRequest<unknown>(`/api/project-contexts/${projectContextId}/source-documents/${sourceDocumentId}/history`,undefined,signal))
-export const readValueHistory=async(projectContextId:string,sourceDocumentId:string,extractionId:string,valueId:string,signal?:AbortSignal)=>valueHistoryResponseSchema.parse(
-  await durableRequest<unknown>(`/api/project-contexts/${projectContextId}/source-documents/${sourceDocumentId}/history/value?${new URLSearchParams({extractionId,valueId})}`,undefined,signal))
+export const readDocumentHistory=async(projectContextId:string,sourceDocumentId:string,signal?:AbortSignal,before?:string)=>documentHistoryResponseSchema.parse(
+  await durableRequest<unknown>(`/api/project-contexts/${projectContextId}/source-documents/${sourceDocumentId}/history${before ? `?${new URLSearchParams({before})}` : ''}`,undefined,signal))
+export const readValueHistory=async(projectContextId:string,sourceDocumentId:string,extractionId:string,valueId:string,signal?:AbortSignal,before?:string)=>valueHistoryResponseSchema.parse(
+  await durableRequest<unknown>(`/api/project-contexts/${projectContextId}/source-documents/${sourceDocumentId}/history/value?${new URLSearchParams({extractionId,valueId,...(before ? {before} : {})})}`,undefined,signal))
 /** Every value of one saved cut (`query` names it), read in pages of the server's largest size. */
 export async function readValues(id:string,query:Record<string,string|number>,signal?:AbortSignal):Promise<DurablePage> {
   const at=(params:Record<string,string|number>)=>`${durableRoot(id)}/values?${new URLSearchParams(Object.entries({limit:500,...params}).map(([k,v])=>[k,String(v)]))}`

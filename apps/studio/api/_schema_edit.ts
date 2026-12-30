@@ -4,6 +4,7 @@ import type {
   SchemaRevisionRecord,
   SchemaSource,
 } from '../../../packages/db/src/project-store.js'
+import { PROJECT_CHAT_TEXT_LIMIT } from '../shared/chatHistory.js'
 import { canonicalUuidSchema } from '../shared/projectContext.contract.js'
 import {
   type SchemaDefinition,
@@ -92,6 +93,15 @@ export async function ownedSourceScope(
       'Project model context was not found.',
     )
   return { sourceDocumentId: descriptor.sourceDocumentId }
+}
+
+export function formChatMessage(form: FormData, name: 'instruction' | 'message'): string {
+  const value = form.get(name)
+  if (typeof value !== 'string' || !value.trim()) throw new ApiError(400, 'invalid_request', `${name} is required`)
+  const text = value.trim()
+  if (text.length > PROJECT_CHAT_TEXT_LIMIT)
+    throw new ApiError(422, 'invalid_request', `Messages can be at most ${PROJECT_CHAT_TEXT_LIMIT.toLocaleString('en-US')} characters.`)
+  return text
 }
 
 /** The form's `history`: the chat before the message, as JSON (422 when malformed); none when absent. */

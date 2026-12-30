@@ -1,6 +1,7 @@
 import { selectionTargetKey as keyOfSelectionTarget, type SelectionTargetMeta } from '../shared/modelTargetKey'
 import { useEffect, useRef, useState } from 'react'
 import {
+  articleSettingsSchema,
   canonicalExtractionSettings,
   canonicalUnified,
   UNIFIED_CATALOG_DEFAULTS,
@@ -111,7 +112,8 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
     // today's service defaults, so saving other inputs keeps its method.
     const config:ModelConfig={connections:[],routes:{interaction:null,schemaSuggestion:null},ingestionModels:{},
       extractionModels:used.models??{},extractionSettings:canonicalExtractionSettings(attempt.strategy==='ARTICLE'
-        ? ('article' in used.settings ? {article:used.settings.article} : {})
+        // Historical local runs may omit defaulted controls such as overlap_passages.
+        ? ('article' in used.settings ? {article:articleSettingsSchema.parse(used.settings.article)} : {})
         : {catalog:used.settings})}
     editor.initialize(config)
     setSchemaId(selection.schemaRevisionId)
@@ -173,7 +175,12 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
       )
     }
   }
+  const selectedReasoning = localSelectionControls
+    ? listing?.models.find(model => model.key === (effectiveReasoningForLimits ?? effectiveTargetForLimits))
+    : undefined
   const localIssues: string[] = [
+    ...(selectedReasoning && !selectedReasoning.roles.includes('reasoning')
+      ? ['Choose a separate instruction model for Reasoning with NuExtract.'] : []),
     ...(!parsedStartPage.valid ? ['Start page must be a whole number (1 or higher).'] : []),
     ...(!parsedConcurrency.valid ? ['Concurrent requests must be between 1 and 4.'] : []),
     ...catalogBudgetIssues,
@@ -230,6 +237,7 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
       {editor.draft&&editor.saved&&<>
         {showModelPickers && (localSelectionControls && listing !== null ? (
           <div className="space-y-2.5">
+            <p className="text-secondary">These choices apply only to this extraction. If they differ from your current models, choose Resume with saved models in Results after applying them.</p>
             <label className="block text-secondary">Field values model
               <ListingPicker ariaLabel="Field values model" group="Saved model connections" value={targetId}
                 defaultKey={listing.defaults.fields}
@@ -246,7 +254,7 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
                 defaultKey={effectiveTargetForLimits ?? listing.defaults.fields}
                 resetLabel="Follow field values model"
                 choices={[
-                  ...listing.models.map(model=>({key:model.key,name:model.repo,serving:model.serving})),
+                  ...listing.models.filter(model=>model.roles.includes('reasoning')).map(model=>({key:model.key,name:model.repo,serving:model.serving})),
                   ...(initialReasoningTargetId && !listing.models.some(model=>model.key===initialReasoningTargetId)
                     ? [{key:initialReasoningTargetId,name:labelOfHistoricalTarget(selectionReasoningTarget,initialReasoningTargetId),serving:true}]
                     : []),
@@ -292,14 +300,8 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
             Connection limits: up to {activeTargetLimits.maxTokens.toLocaleString('en-US')} reply tokens, {activeTargetLimits.contextTokens.toLocaleString('en-US')} total context tokens.
           </p>
         )}
-        {localSelectionControls && attempt.strategy==='ARTICLE' ? (
-          <p className="m-0 text-compact text-ink-muted">
-            Local document extractions use full-source semantic reading. Change the template or extraction model above to revise this run.
-          </p>
-        ) : (
-          <AdvancedTab draft={editor.draft} saved={editor.saved} editor={editor} focusIssue={false} onIssueFocused={noProbe}
-            extractionStrategy={attempt.strategy==='ARTICLE'?'article':'catalog'} previousSettings={used.settings}/>
-        )}
+        <AdvancedTab draft={editor.draft} saved={editor.saved} editor={editor} focusIssue={false} onIssueFocused={noProbe}
+          extractionStrategy={attempt.strategy==='ARTICLE'?'article':'catalog'} previousSettings={used.settings}/>
       </>}
       {editor.settingsIssues.map(issue=><p key={issue.path} role="alert" className="text-secondary text-danger [overflow-wrap:anywhere]">{issue.message}</p>)}
       {localIssues.map(message=><p key={message} role="alert" className="text-secondary text-danger [overflow-wrap:anywhere]">{message}</p>)}

@@ -434,7 +434,9 @@ for (const old of [2, 3] as const) {
     const existing = templates.find((tpl) => tpl.latestRevisionId === savedApproved.id)!
     assert.equal(existing.hasStabilisedRevision, true)
 
-    // Migrated unapproved draft suggestions must NOT mask the pre-existing approved template in directory().
+    // A previous archive without a preference opens the newest migrated template.
+    assert.equal(directory(db).projects[0].summary.currentSchemaRevisionId, templates[0]!.latestRevisionId)
+    defStore.selectProjectTemplate(p.id, existing.id)
     const dir = directory(db)
     assert.equal(dir.projects[0].summary.currentSchemaRevisionId, savedApproved.id)
     assert.equal(dir.projects[0].summary.schemaStabilised, true)

@@ -35,7 +35,7 @@ const plural = (count: number, one: string, many = `${one}s`) =>
 
 /**
  * The guided workflow as one forward path (guided-workflow-phases). The
- * position is the server's `phase`, which never moves back. A change made
+ * position is the active template's phase. A change made
  * upstream afterwards (a revised schema, added or changed documents, new
  * results) is shown as attention on the step it reopens, and Next leads to
  * the earliest such step before anything further.
@@ -63,7 +63,7 @@ export function guidedWorkflow(
     reached('approve') && revised && !summary.currentSchemaRevisionReviewed
       ? 'Revised template not tried yet'
       : null
-  const approveAttention = reached('approve') && revised ? 'Template changed since approval' : null
+  const approveAttention = (reached('approve') || (summary.phase === 'approve' && summary.hasStabilisedSibling)) && revised ? 'Template changed since approval' : null
   const batchAttention = reached('batch') && pending > 0 ? `${plural(pending, 'document')} to extract` : null
   const complete = summary.phase === 'review' && unreviewed === 0 && pending === 0 && !revised
 

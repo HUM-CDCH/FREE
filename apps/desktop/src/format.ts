@@ -56,6 +56,29 @@ function constrain(node: Schema) {
   if (types.includes('array') ? !isRecord(node.items) : 'items' in node) invalid()
 }
 
+/** Mirrors kei_exp.kie.extract.llm.nuextract_template before format() strips FREE annotations. */
+export function nuextractTemplate(schema: unknown): unknown {
+  if (!isRecord(schema)) invalid()
+  if ('enum' in schema) {
+    if (!Array.isArray(schema.enum)) invalid()
+    const values = schema.enum.filter(value => value !== null)
+    if (values.length < 2 || values.some(value => typeof value !== 'string')) invalid()
+    return values
+  }
+  const types = (Array.isArray(schema.type) ? schema.type : [schema.type]).filter(type => type !== 'null')
+  if (types.length !== 1) invalid()
+  const [type] = types
+  if (type === 'object') {
+    if (!isRecord(schema.properties)) invalid()
+    return Object.fromEntries(Object.entries(schema.properties).map(([name, field]) => [name, nuextractTemplate(field)]))
+  }
+  if (type === 'array') return [nuextractTemplate(schema.items)]
+  const scalar = schema['x-free-type'] ?? (type === 'string' ? 'verbatim-string' : type)
+  if (scalar === 'date') return 'verbatim-string'
+  if (typeof scalar !== 'string' || !['verbatim-string', 'string', 'integer', 'number', 'boolean'].includes(scalar)) invalid()
+  return scalar
+}
+
 // Only walk schema positions. Property names and literal values are researcher data.
 export function format(schema: Schema, strict = false): Schema {
   function visit(value: unknown): unknown {

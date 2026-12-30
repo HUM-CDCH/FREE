@@ -20,7 +20,7 @@ import {
 import { newSchemaTreeViolation } from './schemaEditorTree'
 import { sameSchemaDefinition } from './schemaDefinitionEquality'
 import { SchemaRevisionConflictError, trackSchemaWrite } from './schemaRevisions'
-import { generatedDefinition, normalizeSchemaDefinition } from '../shared/generatedSchema'
+import { generatedDefinition, normalizeSchemaDefinition, type NoteRewrite } from '../shared/generatedSchema'
 import { preserveNodeIdsFromBase } from '../shared/schemaChanges'
 import type { SchemaModelContext } from './api'
 import type { SourceCoverage } from '../shared/schemaSuggestionSource.contract'
@@ -484,6 +484,8 @@ export type SchemaEditorSnapshot = {
   generationError: string | null
   /** A Stop whose server-side cancel failed: the generation may still be running and shows after a reload. */
   cancellationError: string | null
+  /** Proposed rewrites of existing field notes are kept outside the extractable draft. */
+  noteRewrites: readonly NoteRewrite[]
   /** Editor payload; null until the first generation or adoption. */
   draft: SchemaDefinition | null
   /** Increments for every whole-draft mutation, including description edits. */
@@ -536,6 +538,7 @@ export type SchemaEditorController = {
     options?: { cancel?: () => Promise<void> },
   ): Promise<void>
   cancelGeneration(): void
+  resolveNoteRewrite(rewrite: NoteRewrite, action: 'accept' | 'discard'): void
   /** The Project Context scope used to recover model operations after reload. */
   operationScope(): { projectContextId: string; extractionSchemaId: string | null }
   /** Saves a generation that finished while no tab waited for it, but only onto its base; true when it was saved. */
@@ -736,6 +739,27 @@ export function createSchemaEditorController(
   let inputBaseScope: RecordScope | null = null
   let preparing = false
   let proposal: symbol | null = null
+  let noteRewrites: readonly NoteRewrite[] = []
+  let noteEpoch = 0
+
+  function offerRewrites(rewrites: readonly NoteRewrite[]) {
+    noteRewrites = rewrites
+    noteEpoch = replacementVersion
+  }
+
+  function pruneRewrites() {
+    if (!noteRewrites.length) return
+    if (!draft || noteEpoch !== replacementVersion || disposed) {
+      noteRewrites = []
+      return
+    }
+    const fields = new Map(enumerateFieldPaths(draft.schemaNodes).map(field => [field.id, field]))
+    noteRewrites = noteRewrites.filter(rewrite => {
+      const field = fields.get(rewrite.id)
+      return field && !field.node.descriptionSource && field.node.description === rewrite.original &&
+        JSON.stringify(field.path) === JSON.stringify(rewrite.path)
+    })
+  }
   let previewRequest = 0
   let pendingAdoption: {
     signal?: AbortSignal
@@ -795,6 +819,7 @@ export function createSchemaEditorController(
       committingGeneration,
       generationError,
       cancellationError,
+      noteRewrites,
       draft,
       draftVersion,
       replacementVersion,
@@ -816,6 +841,7 @@ export function createSchemaEditorController(
     }
   }
   function publish() {
+    pruneRewrites()
     if (input && inputIsStale()) input = { ...input, stale: true }
     snapshot = buildSnapshot()
     for (const listener of listeners) listener()
@@ -1468,7 +1494,7 @@ export function createSchemaEditorController(
         })
         if (abort.signal.aborted || disposed) return
         if (input || proposal || baseScope !== currentScope() || epoch !== replacementVersion || (base === null ? draft !== null : !draft || !sameSchemaDefinition(base, draft))) throw new Error('The template changed during generation. Generate again from the current template.')
-        const definition = generatedDefinition(generatedSchema, notes, base)
+        const { definition, rewrites } = generatedDefinition(generatedSchema, notes, base)
         if (abort.signal.aborted || disposed) return
         // Generation has finished and is entering durable commit: disable Stop so neither an orphaned
         // first template nor a spurious re-appended revision invalidating an approved template can occur.
@@ -1484,6 +1510,7 @@ export function createSchemaEditorController(
           }
           return
         }
+        offerRewrites(rewrites)
         generating = false
         publish()
       } catch (error) {
@@ -1511,9 +1538,9 @@ export function createSchemaEditorController(
         : save?.status === 'saved' && save.acknowledged.schemaRevisionId === baseSchemaRevisionId
           && currentExtractableRevisionId() === baseSchemaRevisionId
       if (!onBase) return false
-      let definition: SchemaDefinition
+      let candidate: ReturnType<typeof generatedDefinition>
       try {
-        definition = generatedDefinition(template, fieldDescriptions, save?.acknowledged ?? null)
+        candidate = generatedDefinition(template, fieldDescriptions, save?.acknowledged ?? null)
       } catch {
         return false
       }
@@ -1521,7 +1548,8 @@ export function createSchemaEditorController(
       // and after Clear + scope change + Generate + reload onto an existing base revision.
       if (baseSchemaRevisionId === null && pendingRecordScope === null && recordScope) pendingRecordScope = recordScope
       try {
-        const saved = await adoptGenerated(definition, coverage, undefined, recordScope)
+        const saved = await adoptGenerated(candidate.definition, coverage, undefined, recordScope)
+        if (saved) offerRewrites(candidate.rewrites)
         publish()
         return saved
       } catch (error) {
@@ -1540,6 +1568,23 @@ export function createSchemaEditorController(
         publish()
         return false
       }
+    },
+    resolveNoteRewrite(rewrite, action) {
+      if (blocked() || generating || persistence.saveState()?.status === 'conflict') return
+      pruneRewrites()
+      if (!noteRewrites.includes(rewrite)) return
+      if (action === 'discard') {
+        noteRewrites = noteRewrites.filter(item => item !== rewrite)
+        publish()
+        return
+      }
+      // An accepted rewrite is an explicit researcher decision. Save it like a manual edit.
+      mutate(nodes => {
+        const updated = structuredClone(nodes)
+        const field = enumerateFieldPaths(updated).find(item => item.id === rewrite.id)!
+        field.node.description = rewrite.proposed
+        return updated
+      }, 'Field note updated.')
     },
     cancelGeneration() {
       // Once model generation has finished and the revision is committing to persistence, Stop is disabled

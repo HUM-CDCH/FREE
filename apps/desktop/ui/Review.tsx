@@ -14,6 +14,7 @@ export type DisplayedSnapshot = {
   jobId: string
   version: number
   failed: boolean
+  pinnedCut?: boolean
 }
 
 export type { DisplayedCutInfo } from '../../studio/src/useRailReview'

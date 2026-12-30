@@ -16,6 +16,7 @@ export const PROPOSE_RESULT_CORRECTIONS = 'proposeResultCorrections'
  *  values the first run read. */
 export type ResultCorrectionInput = Readonly<{
   operationId: string
+  expectedModels?: string
   owner: string
   extractionId: string
   snapshotVersion: number
@@ -69,7 +70,7 @@ export async function proposeResultCorrectionsWorkflow(
   }
   try {
     const proposal = await modelStep(ports.steps, 'proposeCorrections', (signal) =>
-      ports.propose({ researcherAccountId: input.owner }, result, { message: input.message, history: input.history, view: input.view ?? null },
+      ports.propose({ researcherAccountId: input.owner, ...(input.expectedModels ? { expectedModels: input.expectedModels } : {}) }, result, { message: input.message, history: input.history, view: input.view ?? null },
         { ...(input.temperature === null ? {} : { temperature: input.temperature }), signal }))
     return { ok: true, proposal }
   } catch (error) {

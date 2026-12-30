@@ -48,7 +48,6 @@ const {
   approvalBlocker,
   buildDesktopProjectGuide,
   computeGenerateAvailability,
-  computeResultsReadOnly,
   computeRunAvailability,
   createPinnedApprovalTarget,
   eligiblePilotDocuments,
@@ -287,11 +286,6 @@ test('desktopChat: cancellation maps AbortSignal and backend cancelled error to 
 test('desktopChat: projectChat, schemaChat, resultCorrections (multi-value revision advancement), previewWorkbook, and generateSchema', async () => {
   const calls: Array<{ method: string; params: unknown }> = []
   let currentProjectRevision = 4
-  const pageValues = [
-    { id: 'v1', correction: { revision: 0, decision: { action: 'PENDING' } } },
-    { id: 'v2', correction: null },
-  ]
-
   const invoke = async <T>(method: string, params: object = {}): Promise<T> => {
     calls.push({ method, params })
     if (method === 'listProjectChat') {
@@ -327,14 +321,13 @@ test('desktopChat: projectChat, schemaChat, resultCorrections (multi-value revis
         ],
       } as T
     }
-    if (method === 'review') {
-      return { version: 1, revision: currentProjectRevision, finalized: false, remaining: 2, values: pageValues } as unknown as T
-    }
-    if (method === 'decide') {
-      const p = params as { revision: number }
-      assert.equal(p.revision, currentProjectRevision, 'decide must send latest monotonic project revision')
+    if (method === 'durableSaveCorrection') {
+      const p = params as { id: string; snapshotVersion: number; expectedRevision: number }
+      assert.equal(p.id, 'job-1')
+      assert.equal(p.snapshotVersion, 1)
+      assert.equal(p.expectedRevision, 0)
       currentProjectRevision += 1
-      return { version: 1, revision: currentProjectRevision, finalized: false, remaining: 1, values: pageValues } as unknown as T
+      return { feedbackVersion: currentProjectRevision } as T
     }
     if (method === 'previewSchemaImport') {
       return { worksheets: ['Sheet1'], columns: [] } as T
@@ -847,7 +840,6 @@ test('Inspector revision resolution, post-approval Project batch action, and App
         activeDocumentId: DOC_ID,
         openDocument: () => {},
         onOpenTemplate: () => {},
-        onRunBatch: async () => {},
         onHome: () => {},
         onImport: () => {},
         onReprocess: () => {},
@@ -860,7 +852,7 @@ test('Inspector revision resolution, post-approval Project batch action, and App
   assert.match(projectHtml, /catalog\.pdf/)
   assert.match(projectHtml, /Incomplete pages: 3/)
   assert.match(projectHtml, /aria-label="Batch extraction"/)
-  assert.match(projectHtml, />Run extraction<\/button>/)
+  assert.match(projectHtml, />Extract 1 document<\/button>/)
   assert.match(projectHtml, /View runs/)
 
   const approveHtml = renderToStaticMarkup(
@@ -962,33 +954,15 @@ test('HIGH #1 & #2: desktopSchemaChatTransport passes explicit direct=false for 
 
 test('MEDIUM #11: desktopResultCorrectionsTransport rejects stale proposals overtaken by a newer Undo (PENDING) decision', async () => {
   const decideCalls: unknown[] = []
-  let mockPage: {
-    version: number
-    revision: number
-    finalized: boolean
-    remaining: number
-    values: Array<{ id: string; correction: { revision?: number; decision: { action: string } } | null; historicalCorrection?: null }>
-    decisionRevisions?: Record<string, number>
-  } = {
-    version: 1,
-    revision: 4,
-    finalized: false,
-    remaining: 1,
-    // Manual edit at rev 3 was undone at rev 4 (PENDING is hidden in projection -> correction: null, decisionRevisions: { v1: 4 }).
-    values: [{ id: 'v1', correction: null, historicalCorrection: null }],
-    decisionRevisions: { v1: 4 },
-  }
-
+  let revision = 4
   const invoke = async <T>(method: string, params: object = {}): Promise<T> => {
-    if (method === 'review') return mockPage as unknown as T
-    if (method === 'decide') {
-      decideCalls.push(params)
-      mockPage = { ...mockPage, revision: mockPage.revision + 1 }
-      return mockPage as unknown as T
-    }
-    throw Error(`unexpected_${method}`)
+    assert.equal(method, 'durableSaveCorrection')
+    const p = params as { expectedRevision: number; valueId: string; snapshotVersion: number }
+    assert.equal(p.snapshotVersion, 1)
+    if (p.valueId === 'v1' && p.expectedRevision !== revision) throw Error('revision_conflict')
+    decideCalls.push(params)
+    return {} as T
   }
-
   const corr = desktopResultCorrectionsTransport({ projectId: PROJECT_ID, invoke })
   const proposal = {
     extractionId: 'job-1',
@@ -1002,40 +976,12 @@ test('MEDIUM #11: desktopResultCorrectionsTransport rejects stale proposals over
     ],
   }
 
-  // Case 1: Edited value (expectedRevision: 3) was undone at rev 4 -> MUST reject and NEVER call decide.
-  await assert.rejects(
-    corr.saveValue(proposal, proposal.corrections[0]!),
-    /Another view saved a newer correction\./,
-  )
+  // Undo increments the revision even though the projected decision disappeared.
+  await assert.rejects(corr.saveValue(proposal, proposal.corrections[0]!))
+  revision = 2
+  await assert.rejects(corr.saveValue(proposal, { ...proposal.corrections[0]!, expectedRevision: 0 }))
   assert.equal(decideCalls.length, 0)
-
-  // Case 2: Unedited value (expectedRevision: 0) was edited at rev 1 and then undone at rev 2 -> decisionRevisions catches it!
-  mockPage = {
-    version: 1,
-    revision: 2,
-    finalized: false,
-    remaining: 1,
-    values: [{ id: 'v1', correction: null, historicalCorrection: null }],
-    decisionRevisions: { v1: 2 },
-  }
-  await assert.rejects(
-    corr.saveValue(proposal, { ...proposal.corrections[0]!, expectedRevision: 0 }),
-    /Another view saved a newer correction\./,
-  )
-  assert.equal(decideCalls.length, 0)
-
-  // Case 3: Fresh proposal generated AFTER the Undo (expectedRevision: 4 matching decisionRevisions.v1 === 4) saves cleanly!
-  mockPage = {
-    version: 1,
-    revision: 4,
-    finalized: false,
-    remaining: 1,
-    values: [
-      { id: 'v1', correction: null, historicalCorrection: null },
-      { id: 'v2', correction: null, historicalCorrection: null },
-    ],
-    decisionRevisions: { v1: 4 },
-  }
+  revision = 4
   await corr.saveValue(proposal, { ...proposal.corrections[0]!, expectedRevision: 4 })
   assert.equal(decideCalls.length, 1)
 
@@ -1056,16 +1002,18 @@ test('HIGH #5: Inspector disables chat corrections and enters readOnly when view
   const older = { id: 'job-0', version: 2 }
 
   // Live latest snapshot allows chat corrections.
-  assert.equal(computeResultsReadOnly(latest, latest, false), false)
-  assert.deepEqual(resolveCorrectionTarget(latest, latest, false), { extractionId: 'job-1', snapshotVersion: 3 })
+  assert.deepEqual(resolveCorrectionTarget(latest, false), { extractionId: 'job-1', snapshotVersion: 3 })
 
   // Opening an earlier checkpoint/decision revision with Open read-only on the SAME job disables chat corrections.
-  assert.equal(computeResultsReadOnly(latest, latest, true), true)
-  assert.equal(resolveCorrectionTarget(latest, latest, true), null)
+  assert.equal(resolveCorrectionTarget(latest, true), null)
 
-  // Viewing an older extraction job also keeps readOnly and null correction target.
-  assert.equal(computeResultsReadOnly(older, latest, false), true)
-  assert.equal(resolveCorrectionTarget(older, latest, false), null)
+  // Each extraction can be corrected independently, unless a named review is shown.
+  assert.deepEqual(resolveCorrectionTarget(older, false), { extractionId: older.id, snapshotVersion: 2 })
+  assert.equal(resolveCorrectionTarget(older, true), null)
+  const pinned = { jobId: older.id, version: 1, failed: false, pinnedCut: true }
+  assert.deepEqual(resolveCorrectionTarget(older, false, pinned), { extractionId: older.id, snapshotVersion: 1 })
+  assert.equal(resolveCorrectionTarget(older, true, pinned), null)
+  assert.equal(resolveCorrectionTarget(older, false, { ...pinned, version: 3 }), null)
 })
 
 test('HIGH #6: stoppableActiveBatchJobs scopes Stop batch extraction strictly to the active batch and preserves unrelated paused/interrupted pilots', () => {
@@ -1121,6 +1069,10 @@ test('HIGH #6: stoppableActiveBatchJobs scopes Stop batch extraction strictly to
     mkJob('old-batch-failed', 'doc-7', 'failed', 'RUN', 'batch', 'batch-0'),
   ]
 
+  assert.deepEqual(stoppableActiveBatchJobs(jobs, 'no-longer-active'), [])
+  assert.deepEqual(stoppableActiveBatchJobs([
+    mkJob('another', 'doc-3', 'queued', 'RUN', 'batch', 'batch-3'), ...jobs,
+  ], 'batch-2').map(job => job.id), ['batch2-running', 'batch2-queued'])
   const toStop = stoppableActiveBatchJobs(jobs)
   assert.deepEqual(toStop.map(j => j.id), ['batch2-running', 'batch2-queued'])
 
@@ -1228,14 +1180,14 @@ test('HIGH #7: multi-template selection honors explicit template A over higher-o
     },
   }]
 
-  // 1. With A approved and higher-ordinal B unapproved: default selection prefers approved A so batch action stays available.
+  // A new draft is selected by default even if the earlier template is approved.
   const defaultWithDraftB = resolveSelectedProjectTemplate([schemaBDraft, schemaAApproved], null)
-  assert.equal(defaultWithDraftB?.id, SCHEMA_A)
-  const summaryA = projectSummaryForTemplate(baseSummary, { sources, jobs }, defaultWithDraftB)
-  assert.equal(summaryA.schemaStabilised, true)
-  assert.equal(summaryA.currentSchemaRevisionId, REV_A)
-  assert.equal(summaryA.phase, 'batch')
-  assert.equal(summaryA.pendingExtractionSourceDocumentCount, 1)
+  assert.equal(defaultWithDraftB?.id, SCHEMA_B)
+  const summaryB = projectSummaryForTemplate(baseSummary, { sources, jobs }, defaultWithDraftB)
+  assert.equal(summaryB.schemaStabilised, false)
+  assert.equal(summaryB.currentSchemaRevisionId, REV_B)
+  assert.equal(summaryB.phase, 'pilot')
+  assert.equal(summaryB.pendingExtractionSourceDocumentCount, 2)
 
   // 2. With BOTH A and B approved (B later/higher ordinal): explicit selection of A MUST win over B!
   const explicitA = resolveSelectedProjectTemplate([schemaBApproved, schemaAApproved], SCHEMA_A)
@@ -1281,7 +1233,6 @@ test('HIGH #7: multi-template selection honors explicit template A over higher-o
         onSelectSchema: () => {},
         openDocument: () => {},
         onOpenTemplate: () => {},
-        onRunBatch: async () => {},
         onHome: () => {},
         onImport: () => {},
         onReprocess: () => {},
@@ -1290,7 +1241,7 @@ test('HIGH #7: multi-template selection honors explicit template A over higher-o
       }),
     ),
   )
-  assert.match(multiHtml, />Run extraction<\/button>/)
+  assert.match(multiHtml, />Extract 1 document<\/button>/)
   assert.match(multiHtml, /aria-label="Active template"/)
   assert.match(multiHtml, /Template A \(Approved\)/)
 })
@@ -1410,7 +1361,7 @@ test('LOW #14 & #17: desktopImportedSchemaName preserves multi-dot filename suff
   assert.equal(desktopImportedSchemaName('.xlsx'), 'Untitled template')
 })
 
-test('Round 2 HIGH #4: pinSelectedTemplateId keeps implicitly opened template A pinned after autosaving an unapproved revision', () => {
+test('Round 2 HIGH #4: an explicit selection survives autosave while an automatic default follows new templates', () => {
   const SCHEMA_A = '44444444-4444-4444-8444-4444444444a1'
   const SCHEMA_B = '44444444-4444-4444-8444-4444444444b2'
   const approvedA = {
@@ -1436,8 +1387,8 @@ test('Round 2 HIGH #4: pinSelectedTemplateId keeps implicitly opened template A 
     latestStabilisedAt: '2026-12-17T10:10:00.000Z',
   }
 
-  // Initial project open (selectedSchemaId === null) pins latest approved template A.
-  const pinned = pinSelectedTemplateId(null, [approvedB, approvedA])
+  // The remembered selection wins even when approval times differ.
+  const pinned = pinSelectedTemplateId(null, [approvedB, approvedA], null, null, { defaultExtractionSchemaId: SCHEMA_A })
   assert.equal(pinned, SCHEMA_A)
 
   // Editing A produces an unapproved head revision while B remains approved: pinned selection stays on A!
@@ -1445,6 +1396,9 @@ test('Round 2 HIGH #4: pinSelectedTemplateId keeps implicitly opened template A 
   assert.equal(pinSelectedTemplateId(pinned, [approvedB, unapprovedA]), SCHEMA_A)
   assert.equal(resolveSelectedProjectTemplate([approvedB, unapprovedA], pinned)?.id, SCHEMA_A)
 
+  const automatic = { defaultExtractionSchemaId: SCHEMA_B }
+  assert.equal(pinSelectedTemplateId(null, [approvedB, unapprovedA], null, null, automatic), SCHEMA_B)
+  assert.equal(pinSelectedTemplateId(pinned, [approvedB, unapprovedA], null, null, automatic), SCHEMA_A)
   // Deleting A falls back cleanly to B.
   assert.equal(pinSelectedTemplateId(pinned, [approvedB]), SCHEMA_B)
 })
@@ -1881,11 +1835,11 @@ test('Round 3 HIGH #1, #2, #3 + MEDIUM #9, #15, #16, #18 + LOW #20: template iso
   assert.equal(blankGen.reason, 'choose one record or many in the chat first')
 
   // MEDIUM #16: resolveCorrectionTarget returns null when displayed page failed to refresh or lags behind live job.version.
-  assert.equal(resolveCorrectionTarget({ id: 'job-1', version: 2 }, { id: 'job-1' }, false, null), null)
-  assert.equal(resolveCorrectionTarget({ id: 'job-1', version: 2 }, { id: 'job-1' }, false, { jobId: 'job-1', version: 1, failed: true }), null)
-  assert.equal(resolveCorrectionTarget({ id: 'job-1', version: 2 }, { id: 'job-1' }, false, { jobId: 'job-1', version: 1, failed: false }), null)
+  assert.equal(resolveCorrectionTarget({ id: 'job-1', version: 2 }, false, null), null)
+  assert.equal(resolveCorrectionTarget({ id: 'job-1', version: 2 }, false, { jobId: 'job-1', version: 1, failed: true }), null)
+  assert.equal(resolveCorrectionTarget({ id: 'job-1', version: 2 }, false, { jobId: 'job-1', version: 1, failed: false }), null)
   assert.deepEqual(
-    resolveCorrectionTarget({ id: 'job-1', version: 2 }, { id: 'job-1' }, false, { jobId: 'job-1', version: 2, failed: false }),
+    resolveCorrectionTarget({ id: 'job-1', version: 2 }, false, { jobId: 'job-1', version: 2, failed: false }),
     { extractionId: 'job-1', snapshotVersion: 2 },
   )
 
@@ -1982,7 +1936,8 @@ test('Round 4 MEDIUM #4, #5, #7, #18: stale fetchedSchemas invalidation, late sa
   assert.equal(shouldSelectMutatedSchema({ mounted: false, currentSelectedSchemaId: SCHEMA_A, mutatedSchemaId: SCHEMA_A }), false)
   assert.equal(shouldSelectMutatedSchema({ mounted: true, currentSelectedSchemaId: SCHEMA_B, mutatedSchemaId: SCHEMA_A }), false)
   assert.equal(shouldSelectMutatedSchema({ mounted: true, currentSelectedSchemaId: null, mutatedSchemaId: SCHEMA_A }), true)
-  assert.equal(shouldSelectMutatedSchema({ mounted: true, currentSelectedSchemaId: SCHEMA_A, mutatedSchemaId: SCHEMA_A }), true)
+  assert.equal(shouldSelectMutatedSchema({ mounted: true, currentSelectedSchemaId: SCHEMA_A, mutatedSchemaId: SCHEMA_A }), false,
+    'autosaving an implicitly selected template is not an explicit user choice')
 
   // MEDIUM #7: computeRunAvailability exposes restartUnavailableReason when provider is missing, while allowing restart when only openSourceJob is active.
   const validSnap = {
@@ -2020,7 +1975,7 @@ test('Round 4 MEDIUM #4, #5, #7, #18: stale fetchedSchemas invalidation, late sa
   })
   assert.match(noProviderRestart.restartUnavailableReason ?? '', /Configure an extraction model/i)
 
-  const openJobOnlyRestart = computeRunAvailability({
+  const restartInputs = {
     schemaSnap: validSnap,
     hasPendingProposal: false,
     hasExtractTarget: true,
@@ -2029,7 +1984,10 @@ test('Round 4 MEDIUM #4, #5, #7, #18: stale fetchedSchemas invalidation, late sa
     savingForRun: false,
     readOnly: false,
     latestActive: false,
-  })
+  }
+  const openJobOnlyRestart = computeRunAvailability(restartInputs)
+  const anotherBlocked = computeRunAvailability({ ...restartInputs, blockedByOtherJob: true })
+  assert.match(anotherBlocked.restartUnavailableReason ?? '', /open extraction/i)
   assert.equal(openJobOnlyRestart.restartUnavailableReason, null)
   assert.match(openJobOnlyRestart.railRunUnavailableReason ?? '', /open extraction/i)
 
@@ -2353,33 +2311,13 @@ test('Round 5 HIGH #2, #3, MEDIUM #5, #6, #10, #11, #12: executable restart guar
   assert.equal(resolveDisplayedSourceRevisionId('chat', reprocessedSource, historicalJob), SRC_REV_2)
   assert.equal(resolveDisplayedSourceRevisionId('schema', reprocessedSource, historicalJob), SRC_REV_2)
 
-  // MEDIUM #11: eligiblePilotDocuments excludes documents with unfinished extractions (paused/running/failed/interrupted).
+  // A pilot can include PDFs with unfinished extractions.
   const docA = { id: 'src-a', documentId: 'doc-a', name: 'a.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' }
   const docB = { id: 'src-b', documentId: 'doc-b', name: 'b.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' }
   const docC = { id: 'src-c', documentId: 'doc-c', name: 'c.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' }
-  const pausedJobA = {
-    id: 'job-paused-a',
-    documentId: 'doc-a',
-    state: 'paused' as const,
-    intent: 'PAUSE' as const,
-    version: 1,
-    epoch: 1,
-    unknown: 0,
-    error: null,
-    reviewed: false,
-    inputs: { projectId: PROJECT_ID, sourceRevisionId: 'src-a', sourceName: 'a.pdf', schemaRevisionId: REV_A1, strategy: 'CATALOG' as const, mode: 'single' as const, target: TARGET },
-  }
-  const completeJobC = {
-    ...pausedJobA,
-    id: 'job-complete-c',
-    documentId: 'doc-c',
-    state: 'complete' as const,
-    intent: 'RUN' as const,
-    inputs: { ...pausedJobA.inputs, sourceRevisionId: 'src-c', sourceName: 'c.pdf' },
-  }
   assert.deepEqual(
-    eligiblePilotDocuments([docA, docB, docC], [pausedJobA, completeJobC]),
-    [{ id: 'doc-b', name: 'b.pdf' }, { id: 'doc-c', name: 'c.pdf' }],
+    eligiblePilotDocuments([docA, docB, docC]),
+    [{ id: 'doc-a', name: 'a.pdf' }, { id: 'doc-b', name: 'b.pdf' }, { id: 'doc-c', name: 'c.pdf' }],
   )
 
   // MEDIUM #12: buildDesktopProjectGuide scoped to selected template B excludes template A's newer unreviewed trial.
@@ -3572,7 +3510,7 @@ test('Round 10 HIGH #3, MEDIUM #4, MEDIUM #8, and LOW #10: compact state.schemas
 
   // MEDIUM #4 (UI side): Client-side 4 MiB schema pre-check rejects locally BEFORE invoking IPC!
   assert.equal(MAX_SCHEMA_DEFINITION_BYTES, 4 * 1024 * 1024)
-  assert.match(explainDesktopError('schema_too_large'), /4 MB/i)
+  assert.match(explainDesktopError('schema_too_large'), /4 MiB/i)
   assert.match(explainDesktopError('request_too_large'), /16 MB/i)
 
   const hugeDefinition: SavedSchemaDefinition = {
@@ -3580,7 +3518,7 @@ test('Round 10 HIGH #3, MEDIUM #4, MEDIUM #8, and LOW #10: compact state.schemas
     recordScope: 'records',
     schemaNodes: [{ id: 'huge', name: 'huge', type: 'string', description: 'x'.repeat(MAX_SCHEMA_DEFINITION_BYTES + 1024) }],
   }
-  assert.throws(() => assertSchemaDefinitionSize(hugeDefinition), /4 MB/i)
+  assert.throws(() => assertSchemaDefinitionSize(hugeDefinition), /4 MiB/i)
 
   let invokeCalled = 0
   const spyInvoke = async <T,>(): Promise<T> => {
@@ -3589,7 +3527,7 @@ test('Round 10 HIGH #3, MEDIUM #4, MEDIUM #8, and LOW #10: compact state.schemas
   }
   await assert.rejects(
     () => createDesktopExtractionSchema({ projectId: PROJECT_ID, name: 'Huge', definition: hugeDefinition }, spyInvoke),
-    /4 MB/i,
+    /4 MiB/i,
   )
   const sizePersistence = createDesktopSchemaPersistence({
     projectId: PROJECT_ID,
@@ -3597,7 +3535,7 @@ test('Round 10 HIGH #3, MEDIUM #4, MEDIUM #8, and LOW #10: compact state.schemas
     debounceMs: 0,
     invoke: spyInvoke,
   })
-  await assert.rejects(() => sizePersistence.initialize(hugeDefinition, undefined, null, 'records'), /4 MB/i)
+  await assert.rejects(() => sizePersistence.initialize(hugeDefinition, undefined, null, 'records'), /4 MiB/i)
   const existingSizePersistence = createDesktopSchemaPersistence({
     projectId: PROJECT_ID,
     initial: {
@@ -3613,7 +3551,7 @@ test('Round 10 HIGH #3, MEDIUM #4, MEDIUM #8, and LOW #10: compact state.schemas
     invoke: spyInvoke,
   })
   existingSizePersistence.edit(hugeDefinition, null, 'records')
-  await assert.rejects(() => existingSizePersistence.flush(), /4 MB/i)
+  await assert.rejects(() => existingSizePersistence.flush(), /4 MiB/i)
   assert.equal(invokeCalled, 0, 'oversized > 4 MiB schema MUST be rejected locally without calling IPC')
 
   // LOW #10: Opening Excel codebook import blocks late blank-template creation from navigating away.
@@ -5359,8 +5297,7 @@ test('Round 16 #2, #3, #8 & #11: extractToken forwarding, pre-autosave expectedT
   assert.equal(stepA?.title, 'Review the trial results')
   assert.equal(stepA?.options[0]?.action, 'review')
 
-  // When template A has NO extraction yet (only jobB exists), latestJob is undefined (NOT jobB),
-  // and an open/running job on template B still surfaces so Pause/Stop controls remain reachable.
+  // Work on template B never replaces A's results, even if it is still running.
   assert.equal(
     resolveLatestDocumentJob({
       jobs: [jobB],
@@ -5380,8 +5317,12 @@ test('Round 16 #2, #3, #8 & #11: extractToken forwarding, pre-autosave expectedT
       schemas: schemasAB,
       extractionSchemas: [summaryA],
     })?.id,
-    'job-running-b',
+    jobA.id,
   )
+  assert.equal(resolveLatestDocumentJob({
+    jobs: [runningB], documentId: 'doc-sole', selectedSchemaId: SCHEMA_A,
+    schemas: schemasAB, extractionSchemas: [summaryA],
+  }), undefined)
 })
 
 test('Round 17 #1, #3, #8, #10 & #12: capture extract target + explicit nulls, cross-template restart pin, template-scoped pendingBatchSources, Project Stop batch for all-PDF pilots, and Stop IPC failure propagation', async () => {
@@ -5585,8 +5526,7 @@ test('Round 17 #1, #3, #8, #10 & #12: capture extract target + explicit nulls, c
     intent: 'RUN',
     inputs: { ...pausedA.inputs, schemaRevisionId: REV_B1 },
   }
-  // While paused, job-a-paused surfaces via openAny; once stopped during cross-template restart, pinnedJobId keeps it
-  // surfaced as STOPPED so RailChat triggers template B's replacement run!
+  // Only an explicit restart pins a different template's job through the stop handoff.
   assert.equal(
     resolveLatestDocumentJob({
       jobs: [pausedA, olderB],
@@ -5824,7 +5764,11 @@ test('Round 17 #1, #3, #8, #10 & #12: capture extract target + explicit nulls, c
     sources: [src1, src2],
     schemas: [{ ...schemasAB[0]!, approved: false }],
     extractionSchemas: [draftSummaryA],
-    jobs: [pilotJob2, pilotJob1],
+    jobs: [
+      { ...pilotJob2, id: 'unrelated', extractionSchemaId: 'other-template',
+        inputs: { ...pilotJob2.inputs, schemaRevisionId: 'other-revision', batchId: 'other-batch' } },
+      pilotJob2, pilotJob1,
+    ],
     connections: [],
     roles: { chat: null, schema: null, extract: null },
     sessionMissing: [],
@@ -5853,7 +5797,6 @@ test('Round 17 #1, #3, #8, #10 & #12: capture extract target + explicit nulls, c
             selectedSchemaId: SCHEMA_A,
             openDocument: () => {},
             onOpenTemplate: () => {},
-            onRunBatch: async () => {},
             onStopJob: async id => {
               projectStopCalls.push(id)
               if (id === 'job-pilot-2') throw 'terminal_extraction'
@@ -6087,7 +6030,7 @@ test('Round 18 #1, #5, #8 & #10: assignedTarget preserves unavailable Extraction
   )
   assert.equal(resolveSelectedProjectTemplate([newerDraftB, reviewedDraftA], null, hintsFromHome)?.id, SCHEMA_A)
   assert.equal(pinSelectedTemplateId(null, [newerDraftB, reviewedDraftA], null, null, hintsFromHome), SCHEMA_A)
-  assert.equal(resolveSelectedProjectTemplate([newerDraftB, reviewedDraftA], null, { jobs: [reviewedJobA] })?.id, SCHEMA_A)
+  assert.equal(resolveSelectedProjectTemplate([newerDraftB, reviewedDraftA], null, { jobs: [reviewedJobA] })?.id, SCHEMA_B)
 
   // #8 (MEDIUM): Locked Stop dialog disables Cancel AND ignores Escape/dismiss while Stopping IPC is in flight!
   const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
@@ -6236,13 +6179,12 @@ test('Round 19 #3, #6 & #10: keyring_unavailable recovery guidance, current sour
     currentSourceRevisionId: SRC_REV_2,
   })
   assert.equal(latestWithR2?.id, 'job-r19-r2-complete')
-  assert.equal(computeResultsReadOnly(completedR2, latestWithR2, false), false)
-  assert.deepEqual(resolveCorrectionTarget(completedR2, latestWithR2, false), {
+  assert.deepEqual(resolveCorrectionTarget(completedR2, false), {
     extractionId: 'job-r19-r2-complete',
     snapshotVersion: 1,
   })
 
-  // Before any R2 run exists for the selected template, paused R1 still surfaces so controls stay reachable.
+  // A paused run on a superseded reading stays accessible through History.
   assert.equal(
     resolveLatestDocumentJob({
       jobs: [pausedR1],
@@ -6251,10 +6193,14 @@ test('Round 19 #3, #6 & #10: keyring_unavailable recovery guidance, current sour
       schemas: schemasR19,
       currentSourceRevisionId: SRC_REV_2,
     })?.id,
-    'job-r19-r1-paused',
+    undefined,
   )
+  assert.equal(resolveLatestDocumentJob({
+    jobs: [completedR2, pausedR2], documentId: 'doc-r19-reproc',
+    selectedSchemaId: SCHEMA_A, schemas: schemasR19, currentSourceRevisionId: SRC_REV_2,
+  })?.id, completedR2.id)
 
-  // An open job on current source revision R2 still beats an older completed job on R2.
+  // A newer open job on R2 takes precedence over an older completed job on R2.
   assert.equal(
     resolveLatestDocumentJob({
       jobs: [pausedR2, completedR2, pausedR1],
@@ -6317,12 +6263,12 @@ test('Round 19 #3, #6 & #10: keyring_unavailable recovery guidance, current sour
     defaultExtractionSchemaId: SCHEMA_C,
     currentSchemaRevisionId: REV_C1,
   }
-  // Summaries arrive in creation-descending order [C, B, A]: deleting C MUST select A (ordinal 3 > 2), NOT B!
+  // Deleting C selects B. Editing A does not change its creation date.
   assert.equal(
     pinSelectedTemplateId(null, [deletedDraftC, untouchedDraftB, editedDraftA], null, new Set([SCHEMA_C]), staleHintsPointingToC),
-    SCHEMA_A,
+    SCHEMA_B,
   )
-  // Same timestamp tie-break uses latestRevisionOrdinal.
+  // Equal revision times and a higher revision ordinal do not affect creation order.
   assert.equal(
     resolveSelectedProjectTemplate(
       [
@@ -6331,9 +6277,9 @@ test('Round 19 #3, #6 & #10: keyring_unavailable recovery guidance, current sour
       ],
       null,
     )?.id,
-    SCHEMA_A,
+    SCHEMA_B,
   )
-  // Without latestRevisionOrdinal, falls back to latestRevisionCreatedAt / latestCreatedAt.
+  // Older archives can omit the revision ordinal.
   assert.equal(
     resolveSelectedProjectTemplate(
       [
@@ -6342,7 +6288,7 @@ test('Round 19 #3, #6 & #10: keyring_unavailable recovery guidance, current sour
       ],
       null,
     )?.id,
-    SCHEMA_A,
+    SCHEMA_B,
   )
 })
 
@@ -6357,9 +6303,7 @@ test('Round 20 #8, #9 & #11: pilot eligibility scopes to current source revision
     maxTokens: 4096,
   }
 
-  // #9 (MEDIUM): Pause extraction on doc A revision R1, reprocess doc A to R2 ->
-  //              eligiblePilotDocuments MUST include doc A (current revision R2 has no open job),
-  //              while an open job on R2 itself STILL excludes doc A!
+  // A paused job on either revision leaves this document available to a new batch.
   const docAR2: DesktopWorkspaceState['sources'][number] = {
     id: SRC_REV_2,
     documentId: 'doc-r20-a',
@@ -6397,23 +6341,16 @@ test('Round 20 #8, #9 & #11: pilot eligibility scopes to current source revision
     },
   }
   assert.deepEqual(
-    eligiblePilotDocuments([docAR2, docB], [pausedOnR1]),
+    eligiblePilotDocuments([docAR2, docB]),
     [
       { id: 'doc-r20-a', name: 'doc-a.pdf' },
       { id: 'doc-r20-b', name: 'doc-b.pdf' },
     ],
     'Paused extraction on superseded R1 MUST NOT block current R2 from pilot selection',
   )
-  const pausedOnR2: DesktopWorkspaceState['jobs'][number] = {
-    ...pausedOnR1,
-    id: 'job-r20-r2-paused',
-    inputs: { ...pausedOnR1.inputs, sourceRevisionId: SRC_REV_2 },
-  }
-  assert.deepEqual(
-    eligiblePilotDocuments([docAR2, docB], [pausedOnR2]),
-    [{ id: 'doc-r20-b', name: 'doc-b.pdf' }],
-    'Open extraction on current source revision R2 MUST still exclude doc A from pilot selection',
-  )
+  assert.equal(pendingBatchSources({ sources: [docAR2, docB], jobs: [
+    { ...pausedOnR1, inputs: { ...pausedOnR1.inputs, sourceRevisionId: SRC_REV_2 } },
+  ] }, REV_1).length, 2, 'Paused work on the current revision does not exclude it from a new batch')
 
   // #11 (LOW): Identical copied JSON (same field IDs & recordScope) across two separate templates A and B:
   //            getRevision on template B MUST reject template A's revision, AND definesSavedTemplate returns false,

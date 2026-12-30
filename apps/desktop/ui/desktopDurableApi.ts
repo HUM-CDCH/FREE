@@ -17,6 +17,7 @@ import type { DocumentHistory, ValueHistory } from '../../studio/shared/document
 import type { ExtractionModelListing } from '../../studio/shared/extraction.contract'
 import type { DurableApi, DurableValuesQuery } from '../../studio/src/durableApi'
 import type { DurableState, PinnedExtractionSource } from '../../studio/src/durableExtractionApi'
+import { supportsReasoning } from '../../studio/shared/providerCatalog.ts'
 import type { Target } from '../src/connections.ts'
 import { sameCompatBaseUrl } from '../src/provider-url.ts'
 import { bytesToBase64, makeAbortError } from './desktopChat.ts'
@@ -225,7 +226,7 @@ export function buildDesktopExtractionModelListing(
     return {
       key: encodeDesktopTargetDescriptorKey(conn),
       repo: `${accountLabel ? `${accountLabel} · ` : ''}${conn.model} · ${providers[conn.provider]} (${conn.baseUrl})`,
-      roles: ['fields', 'reasoning'],
+      roles: supportsReasoning(conn.provider, conn.model) ? ['fields', 'reasoning'] : ['fields'],
       reachable: serving,
       serving,
     }
@@ -475,12 +476,13 @@ export function createDesktopDurableApi(
       }
     },
 
-    async readDocumentHistory(projectContextId, sourceDocumentId, signal) {
+    async readDocumentHistory(projectContextId, sourceDocumentId, signal, before) {
       checkAborted(signal)
       try {
         const history = await invoke<DocumentHistory>('documentHistory', {
           projectId: projectContextId,
           sourceDocumentId,
+          ...(before ? { before } : {}),
         })
         checkAborted(signal)
         return history
@@ -490,12 +492,13 @@ export function createDesktopDurableApi(
       }
     },
 
-    async readValueHistory(projectContextId, sourceDocumentId, extractionId, valueId, signal) {
+    async readValueHistory(projectContextId, sourceDocumentId, extractionId, valueId, signal, before) {
       checkAborted(signal)
       try {
         const history = await invoke<ValueHistory>('valueHistory', {
           projectId: projectContextId,
           sourceDocumentId,
+          ...(before ? { before } : {}),
           extractionId,
           valueId,
         })

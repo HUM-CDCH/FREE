@@ -47,6 +47,22 @@ const definition = {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('template revision client', () => {
+  it('keeps older templates reachable after the first page without widening a bounded read', async () => {
+    const rows = Array.from({ length: 21 }, (_, index) => ({
+      extractionSchemaId: SCHEMA.slice(0, -3) + String(index + 1).padStart(3, '0'),
+      name: `Template ${index + 1}`, createdAt: revision.createdAt, currentRevision: null,
+    }))
+    const fetch = vi.fn(async (url: string) => {
+      const offset = Number(new URL(url, 'http://test').searchParams.get('offset'))
+      return Response.json({ extractionSchemas: rows.slice(offset, offset + 20) })
+    })
+    vi.stubGlobal('fetch', fetch)
+    expect(await listExtractionSchemas(PROJECT)).toEqual(rows)
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(await listExtractionSchemas(PROJECT, 20)).toHaveLength(20)
+    expect(fetch).toHaveBeenCalledTimes(3)
+  })
+
   it('lists project templates through the bounded same-origin DTO', async () => {
     const fetch = vi.fn().mockResolvedValue(
       Response.json({

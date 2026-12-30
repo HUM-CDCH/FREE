@@ -106,7 +106,7 @@ The schema revision, Extraction Method and resolved settings associated with par
 _Avoid_: current schema, mutable run settings
 
 **Batch Extraction**:
-A researcher-initiated operation that applies one Current Schema Revision and one Extraction Strategy to a selected set of Source Documents, creating a separate Extraction and Extraction Result for each Source Document. Admission pins the Schema Revision Run saved and each Source Document's current Source Representation, whatever a Schema Suggestion was generated from.
+A researcher-initiated operation that applies one Current Schema Revision and one Extraction Strategy to a selected set of Source Documents, creating a separate Extraction and Extraction Result for each Source Document. Admission pins the Schema Revision Run saved and each Source Document's current Source Representation, whatever a Schema Suggestion was generated from. Repeating an equal selection reopens the most recent matching Batch Extraction, including one explicitly run again. Reprocessing does not change those pins. Run again creates a fresh set of Extractions using the current Source Representations. Separate Batch Extractions can share Source Documents.
 _Avoid_: annotation set, combined extraction, project-wide extraction
 
 **Extraction Result**:
@@ -163,7 +163,9 @@ Decision Version. It never finalizes implicitly, never freezes later work, and
 a deliberately older pair may be finalized when it is clearly named. "Latest
 reviewed" opens the most recently finalized pair. Studio offers it as *Mark as
 reviewed*: the results stay shown and editable, and the marked pair opens from
-History. Since the Decision Version is the Project's, a later cut of the same
+History in read-only mode. Every Extraction retains its own editable live
+results, even after another run with the same Schema Revision. Since the
+Decision Version is the Project's, a later cut of the same
 snapshot still counts as reviewed while this Extraction's decisions are the ones
 the review named (its decision digest); once one changes, the results are
 *changed after review* and are to be marked again (ADR 0039).
@@ -189,11 +191,11 @@ A Researcher Account's choice of Model Connection and model for a related family
 _Avoid_: task route, model setting, project model
 
 **Schema Suggestion Route**:
-The Capability Route used for Schema Suggestion, including the edit proposals of the schema chat and, unless it is NuExtract, reading what each chat message asks for, answering its questions and proposing its corrections to results (ADR 0034, ADR 0035). It uses the *NuExtract protocol* — NuExtract's own template generation, driven through its chat template — exactly when its connection is vLLM and its model is NuExtract; nothing stores or selects the protocol. Left unset, it follows the Interaction Route. It does not run Extraction, which runs in the Parsing Service.
+The Capability Route for generating an Extraction Schema and proposing changes to it. When its connection is vLLM and its model is NuExtract, these operations use NuExtract's native template protocol. The route follows the Interaction Route when left unset. Extraction has its own field and reasoning model choices.
 _Avoid_: extraction route, extraction model, ext route
 
 **Extraction Model Choice**:
-A Researcher Account's choice of the Parsing Service's extraction models by role: the *field model* reads values off the source for the Extraction Schema, and the *reasoning model* decides over labelled source text (where records start, which passage grounds a value, which competing candidate is right). A role left unchosen uses the deployment's default; the choice is not a Capability Route and names no Model Connection.
+The choice of extraction models by role. The field model reads values off the source for the Extraction Schema. The reasoning model decides where records start, which passage grounds a value and which competing candidate is right. Studio uses the Parsing Service, with the deployment's default for an unchosen role. Desktop uses the configured local or remote model connections. A vLLM NuExtract field model needs a separate reasoning model for reasoning work.
 _Avoid_: extraction model, extraction route, model setting
 
 **Extraction Method Settings**:
@@ -213,7 +215,7 @@ A Researcher Account's choice of the Parsing Service's OCR model (text recogniti
 _Avoid_: OCR setting, parser model
 
 **Interaction Route**:
-The Capability Route an unset Schema Suggestion Route follows. Conversational Extraction Schema editing (the schema chat's "Describe a change to the schema…") is a Schema Suggestion request; the Interaction Route's own work is reading what each schema chat message asks for, answering its questions and proposing its corrections to results when the Schema Suggestion Route is NuExtract, which only generates templates (ADR 0023, ADR 0034, ADR 0035). The Model Configuration page calls it the *Assistant model*.
+The Capability Route for understanding document chat messages, answering questions about the document and proposing corrections to results. The Model Configuration page calls it the *Assistant model*. An instruction to edit or generate the Extraction Schema is carried out by the Schema Suggestion Route.
 _Avoid_: chat model, chat route
 
 **Model Attribution**:

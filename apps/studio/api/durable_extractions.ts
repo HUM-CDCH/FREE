@@ -112,9 +112,10 @@ export function createResearcherApiHandlers(store: ResearcherProjectStore) {
       const documentHistory=/^\/api\/project-contexts\/([^/]+)\/source-documents\/([^/]+)\/history(\/value)?$/.exec(url.pathname)
       if(documentHistory && request.method==='GET') {
         const [projectId,sourceDocumentId]=[documentHistory[1],documentHistory[2]].map(id=>canonicalUuidSchema.parse(id))
-        if(!documentHistory[3]) return json(documentHistoryResponseSchema.parse(await repository.documentHistory(projectId!,sourceDocumentId!)),{headers:noStore})
+        const before=url.searchParams.has('before') ? canonicalUuidSchema.parse(url.searchParams.get('before')) : undefined
+        if(!documentHistory[3]) return json(documentHistoryResponseSchema.parse(await repository.documentHistory(projectId!,sourceDocumentId!,before)),{headers:noStore})
         const extractionId=canonicalUuidSchema.parse(url.searchParams.get('extractionId')), valueId=z.string().min(1).max(512).parse(url.searchParams.get('valueId'))
-        return json(valueHistoryResponseSchema.parse(await repository.valueHistory(projectId!,sourceDocumentId!,extractionId,valueId)),{headers:noStore})
+        return json(valueHistoryResponseSchema.parse(await repository.valueHistory(projectId!,sourceDocumentId!,extractionId,valueId,before)),{headers:noStore})
       }
       const match=/^\/api\/extractions\/([0-9a-f-]+)\/durable(?:\/(control|selection|adopt|values|history|finalize|source))?(?:\/([^/]+)(\/cells)?)?$/.exec(url.pathname)
       if(!match || match[4] && (match[2]!=='values' || request.method!=='POST')) throw new ApiError(404,'not_found','API route not found.')

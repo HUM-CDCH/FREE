@@ -20,8 +20,9 @@ import type { LiveProgress } from './durable.ts'
 import { fingerprint } from './queue.ts'
 import { z } from 'zod'
 import type { DurableCommandInput, DurableCommandResult, Job, Queue, ResumeRollback } from './queue.ts'
-import type { Library, Source } from './library.ts'
+import { hasIncompletePages, type Library, type Source } from './library.ts'
 import {
+  assertReasoningTarget,
   credentialFingerprint,
   normalizeLegacyTarget,
   pinnedTarget as target,
@@ -30,7 +31,8 @@ import {
   type ModelConfig,
   type Target,
 } from './connections.ts'
-import { canonicalizeStoredBaseUrlForCompat } from './provider-url.ts'
+import { computeBatchSelectionDigest } from './batch-identity.ts'
+export { computeBatchSelectionDigest, type BatchTargetDigestIdentity } from './batch-identity.ts'
 
 export type AdmissionPin = {
   initialConfig?: ModelConfig
@@ -62,6 +64,7 @@ const request = z.strictObject({
   methodSettings: z.unknown().optional(),
 })
 const preflightErrors = new Set([
+  'source_incomplete',
   'credential_rejected', 'model_not_found', 'incompatible_schema', 'context_exceeded', 'credential_missing', 'keyring_unavailable', 'provider_unavailable', 'connection_changed', 'connection_missing',
   'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target', 'codex_unsafe_path', 'codex_platform_blocked',
   'claude_not_installed',
@@ -78,7 +81,7 @@ const MAX_CATALOG_STAGE_RESERVE = Math.max(
   ...Object.values(UNIFIED_CATALOG_DEFAULTS[UNIFIED_CATALOG_DEFAULTS_VERSION].reserves),
 )
 
-/** Accept current Desktop admissions, validated advanced method overrides, and historical pins (Catalog v12/v13, Article full source_spans batches, plus display-only start_page). */
+/** Accept current Desktop admissions, validated advanced method overrides, and historical pins (Catalog v12/v13, Article with or without source spans, plus display-only start_page). */
 export function supportedOptions(
   strategy: 'ARTICLE' | 'CATALOG',
   candidate: unknown,
@@ -118,79 +121,21 @@ export function supportedOptions(
   const parsed = articleSettingsSchema.safeParse(normalized.article)
   if (!parsed.success || articleSettingsIssues(parsed.data).length > 0) return false
   const art = parsed.data
-  return (
-    sourceBatchReading(art) === 'source_spans' &&
-    art.reading === 'source_spans' &&
-    art.document_overflow === 'batches' &&
-    supportsDesktopArticlePins(art)
-  )
+  const reading = sourceBatchReading(art)
+  return art.reading === reading && art.document_overflow === 'batches' &&
+    supportsDesktopArticlePins(art) && (reading !== undefined || (art.batches_version === undefined && art.row_blocks === undefined))
 }
 
 function effectiveTargetBounds(
-  fieldsTarget: { contextTokens: number; maxTokens: number },
-  reasoningTarget?: { contextTokens: number; maxTokens: number },
+  fieldsTarget: Target,
+  reasoningTarget?: Target,
 ): { contextTokens: number; maxTokens: number } {
+  assertReasoningTarget(reasoningTarget ?? fieldsTarget)
   if (!reasoningTarget) return fieldsTarget
   return {
     contextTokens: Math.min(fieldsTarget.contextTokens, reasoningTarget.contextTokens),
     maxTokens: Math.min(fieldsTarget.maxTokens, reasoningTarget.maxTokens),
   }
-}
-
-export type BatchTargetDigestIdentity = {
-  id: string
-  provider: string
-  model: string
-  baseUrl: string
-  credential: string
-  contextTokens?: number
-  maxTokens?: number
-}
-
-function batchTargetDigestPart(t: BatchTargetDigestIdentity) {
-  const provider = t.provider === 'codex' ? 'codex-cli' : t.provider
-  const baseUrl = canonicalizeStoredBaseUrlForCompat(provider, t.baseUrl) ?? t.baseUrl
-  return {
-    id: t.id,
-    provider,
-    model: t.model,
-    baseUrl,
-    credential: t.credential,
-    ...(typeof t.contextTokens === 'number' ? { contextTokens: t.contextTokens } : {}),
-    ...(typeof t.maxTokens === 'number' ? { maxTokens: t.maxTokens } : {}),
-  }
-}
-
-export function computeBatchSelectionDigest(params: {
-  projectId: string
-  schemaRevisionId: string
-  strategy: 'ARTICLE' | 'CATALOG'
-  sourceRevisionIds: readonly string[]
-  options: unknown
-  targetId: string
-  target?: BatchTargetDigestIdentity
-  reasoningTarget?: BatchTargetDigestIdentity | null
-  reasoningTargetId?: string | null
-  reasoningModel?: string | null
-  startPage: number | null
-  catalogConcurrency: number
-}): string {
-  return fingerprint({
-    projectId: params.projectId,
-    schemaRevisionId: params.schemaRevisionId,
-    strategy: params.strategy,
-    sourceRevisionIds: [...params.sourceRevisionIds].sort(),
-    options: params.options,
-    targetId: params.targetId,
-    ...(params.target ? { target: batchTargetDigestPart(params.target) } : {}),
-    ...(params.reasoningTarget
-      ? { reasoningTarget: batchTargetDigestPart(params.reasoningTarget) }
-      : params.reasoningTargetId
-        ? { reasoningTargetId: params.reasoningTargetId, reasoningModel: params.reasoningModel ?? null }
-        : {}),
-    startPage: params.startPage,
-    catalogConcurrency: params.catalogConcurrency,
-  })
 }
 
 export function buildValidatedOptions(
@@ -252,7 +197,7 @@ export function buildValidatedOptions(
         throw Error('selection_invalid')
       }
       const art = parsed.data
-      const reading = art.reading ?? sourceBatchReading(art)
+      const reading = sourceBatchReading(art)
       const nextOverflow = art.document_overflow ?? 'batches'
       // Preserve omitted defaults and execution pins on unchanged selections. The exact
       // representation is part of the v2/v3 replay binding, even on reasoning-only edits.
@@ -269,8 +214,8 @@ export function buildValidatedOptions(
         ...art,
         reading,
         document_overflow: nextOverflow,
-        batches_version: pins.batches_version,
-        row_blocks: pins.row_blocks,
+        batches_version: reading ? pins.batches_version : undefined,
+        row_blocks: reading ? pins.row_blocks : undefined,
         object_batches: pins.object_batches,
       })
       const prevCanonical = prior && canonicalArticle(prior)
@@ -299,6 +244,7 @@ export class Engine {
   private readonly admissionPins = new Map<string, AdmissionPin>()
   private readonly liveProgress = new Map<string, LiveProgress>()
   private pump?: Promise<void>
+  private currentExecution?: Promise<void>
   private closing?: Promise<void>
   private executing?: { id: string; projectId: string; documentId?: string; sourceRevisionId: string }
   private active?: { id: string; projectId: string; documentId?: string; sourceRevisionId: string; control: Worker['control'] }
@@ -483,6 +429,7 @@ export class Engine {
     const inputs = sourceIds.map(sourceRevisionId => {
       const source = current.get(sourceRevisionId)
       if (!source) throw Error('source_missing')
+      if (hasIncompletePages(source.info.incompletePages)) throw Error('source_incomplete')
       return {
         projectId, sourceRevisionId, documentId: source.documentId, sourceName: source.name,
         sourceSha256: source.sha256, sourceDigest: source.digest, generation: source.generation,
@@ -581,16 +528,11 @@ export class Engine {
       input.reasoningTarget && !isDeepStrictEqual(input.reasoningTarget, input.target)
         ? input.reasoningTarget
         : undefined
+    assertReasoningTarget(distinctReasoning ?? input.target)
+    if (input.members.some(member => hasIncompletePages(member.incompletePages))) throw Error('source_incomplete')
     const mode = input.trial ? 'sample' : 'batch'
     const replayKeyVersion = 3
     const jobs = this.q.write(() => {
-      const placeholders = input.members.map(() => '?').join(',')
-      const busy = this.q.db
-        .prepare(
-          `SELECT 1 FROM job WHERE source IN (${placeholders}) AND state NOT IN ('complete','stopped') LIMIT 1`,
-        )
-        .get(...input.members.map(m => m.sourceRevisionId))
-      if (busy) throw Error('document_busy')
       const created = input.members.map((member, i) => {
         const key = i ? `${input.batchId}/${i}` : input.batchId
         return this.q.admit(key, {
@@ -685,6 +627,8 @@ export class Engine {
     if (opts?.expectedSelectionId !== undefined && existing.inputs.selectionId !== opts.expectedSelectionId) {
       throw Error('control_conflict')
     }
+    if (hasIncompletePages(existing.inputs.incompletePages))
+      throw Error('source_incomplete')
     const nextFields = replacement.data ?? normalizeLegacyTarget(existing.inputs.target)
     const nextReasoningRaw =
       reasoningReplacement.data ??
@@ -693,6 +637,7 @@ export class Engine {
       nextReasoningRaw && nextFields && !isDeepStrictEqual(nextReasoningRaw, nextFields)
         ? nextReasoningRaw
         : undefined
+    if (nextFields) assertReasoningTarget(distinctReasoning ?? nextFields)
     const hasReplacement = Boolean(replacement.data || reasoningReplacement.data)
     const cleanRestart = opts?.cleanRestart === true
     const resumeOpts =
@@ -974,6 +919,9 @@ export class Engine {
           source.digest !== inputs.sourceDigest || source.projectId !== inputs.projectId ||
           schema.projectId !== inputs.projectId || !isDeepStrictEqual(currentSchema, inputs.schema) ||
           !currentSchema.recordScope || !supportedOptions(strategyOf(currentSchema.recordScope), inputs.options, pinBounds)) return
+      // Pending work admitted by older builds must fail before probing the provider.
+      if (hasIncompletePages(source.info.incompletePages) || hasIncompletePages(inputs.incompletePages))
+        throw Error('source_incomplete')
       error = 'provider_unavailable'
       if (admissionPin?.invalidated) {
         throw Error('connection_changed')
@@ -1053,9 +1001,12 @@ export class Engine {
           const next = this.q.claim()
           if (!next) break
           try {
-            await this.execute(next)
+            this.currentExecution = this.execute(next)
+            await this.currentExecution
           } catch {
             this.unsaved = true
+          } finally {
+            this.currentExecution = undefined
           }
         }
       } catch {
@@ -1064,6 +1015,21 @@ export class Engine {
         this.pump = undefined
       }
     })
+  }
+
+  /** Only a confirmed document deletion can interrupt all its queued and active runs.
+   * Wait for the specific worker holding the PDF, never for the rest of the batch. */
+  async stopForDocumentDeletion(projectId: string, documentId: string) {
+    const ids = this.q.write(() => {
+      const rows = this.q.db.prepare(`SELECT j.id, j.intent FROM job j
+        JOIN source_revision sr ON sr.id=j.source
+        WHERE sr.documentId=? AND j.project=? AND j.state IN ('queued','running')`).all(documentId, projectId)
+      for (const row of rows) if (row.intent !== 'STOP') this.q.command(String(row.id), 'STOP')
+      return new Set(rows.map(row => String(row.id)))
+    })
+    this.pruneAdmissionPins()
+    if (this.active && ids.has(this.active.id)) this.active.control('STOP')
+    if (this.isDocumentActive(documentId)) await this.currentExecution
   }
 
   idle() { return this.pump ?? Promise.resolve() }

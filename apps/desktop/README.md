@@ -96,16 +96,16 @@ private runtime), **Claude Code** (user-installed external `claude` CLI with
 isolated env, empty temp cwd, stdin-only dynamic prompts and schemas, no tools,
 and eager auth-epoch/account pinning across queued jobs and continuation
 tokens), **OpenAI compatible**, and **vLLM** (with `enable_thinking: false`
-and NuExtract template-generation protocol on Schema Suggestion). Use HTTPS for
+and NuExtract's native protocol for template generation, template edits and
+field extraction). Use a separate reasoning model with NuExtract. Use HTTPS for
 any remote key (loopback HTTP is permitted for local servers). Named
-connections are decoupled from model selection and persisted in SQLite v10
+connections are decoupled from model selection and persisted in SQLite v11
 (`connection` + `route`), allowing separate **Interaction** (Chat), **Schema
 Suggestion**, **Extraction Fields**, and **Extraction Reasoning** routes with
 realistic per-model token limits and saved **Advanced** extraction settings in
-`preference` (`extractionSettings`). Desktop's Article reader currently runs
-the `source_spans` batched regime (`grounding_overflow` configurable; non-`source_spans`
-Article controls are clearly gated in the UI and validated on Apply), while all
-Unified Catalog settings are supported. New Article selections pin automatic
+`preference` (`extractionSettings`). Article supports the same context windows,
+batching, grounding and verification options as Studio, alongside the
+Unified Catalog settings. New Article selections pin automatic
 table row blocks. Resuming a selection or changing just its models keeps the
 original reader settings, including any omitted pins.
 
@@ -138,9 +138,12 @@ template generation/edit, result-correction, and extraction actions send directl
 to the assigned provider (matching the web UX). A remote model receives extracted
 text and source excerpts and provider fees can apply. **Resume** immediately
 retries outstanding requests, including ones that may have been billed.
-If a model assignment changed, use **Restart with current models** on the
-document or restore the original assignments. Batch resume skips changed
-destinations.
+If a model assignment changes, open Results and review the destinations.
+**Resume with saved models** continues with the displayed connections when
+they remain available. **Restart with current models** starts over. Batch
+resume skips changed destinations. Extraction requests time out after
+30 minutes without new response data. For CLI models, only output the
+provider actually sends to FREE can extend that wait.
 
 ## Templates and review
 
@@ -154,7 +157,9 @@ Open any PDF to work in the same docked right rail as the web Studio:
 - **Generate template** reads the parsed Markdown of the active PDF (with zero
   or more optional instructions) to propose a nested schema with field notes,
   supporting in-flight cancellation (**Stop generating**) and regeneration that
-  preserves field IDs and researcher-authored notes.
+  preserves field IDs and researcher-authored notes at matching paths.
+  Review a proposed rewrite in Template. **Accept suggestion** saves it as
+  your edit. **Keep my note** or closing the editor leaves your original in use.
 - **Template (`SchemaPanel`)** supports inline auto-saved editing in **Fields**
   and **Edit as code** views, inline **Record scope** selection, **Excel (.xlsx)
   codebook import**, and **Template history** with historical revision preview
@@ -162,8 +167,10 @@ Open any PDF to work in the same docked right rail as the web Studio:
   delete unreferenced templates from the project's **Templates** tab.
 - **Docked chat (`RailChat`)** stays accessible across Chat, Template, and
   Results views for document Q&A, guided workflow steps, conversational template
-  edits with diff review, and chat-proposed result corrections applied directly
-  to the active review snapshot. Model turns (Q&A, template edits, and
+  edits with diff review, and chat-proposed corrections to the visible result.
+  The Assistant model interprets messages, answers questions and proposes
+  corrections. The Template model generates and edits templates. Check both
+  recipients above the composer. Messages allow up to 20,000 characters. Model turns (Q&A, template edits, and
   correction proposal generation) are cancellable mid-flight; once you apply a
   proposed correction batch, saving completes for the accepted values with
   **Discard** disabled until the save finishes.
@@ -183,8 +190,9 @@ Open any PDF to work in the same docked right rail as the web Studio:
 - **Start from a project spreadsheet**. Choose an ordinary `.xlsx` file and
   select **Save spreadsheet**. Each upload keeps a separate version of the
   first sheet's headers and nonblank rows. The archive excludes the workbook
-  itself. Limits are 5 MiB compressed, 25 MiB expanded, 200 columns, 5,000
-  data rows and 64 KiB per cell. Select **Generate template suggestion** to
+  itself. The [shared workbook limits](../studio/README.md#project-spreadsheets)
+  apply to uploads and generated templates. Codebook preview retains its
+  separate 200-column and 5,000-row limits. Select **Generate template suggestion** to
   create a new template from the headers without a model call. The
   `filename` column is excluded. Optionally enter a separator such as `.`
   to turn `sample.year` into a nested field. The template retains its
@@ -192,14 +200,15 @@ Open any PDF to work in the same docked right rail as the web Studio:
 - Choose Article or Catalog before extracting with a suggested template.
 - **Single-document and pilot extraction before approval**: run single-document
   or pilot (up to 5 documents) extractions before template approval. Decide
-  each reviewable value and choose **Mark as reviewed** on an extraction using that template revision to
-  enable **Approve template** (first approval); later revisions of an already
-  approved template can be re-approved immediately. Full batch runs require an
+  each reviewable value and choose **Mark as reviewed**. A first approval
+  needs a current review with at least one saved value, all produced by
+  that revision. Changing a decision requires marking the result again.
+  Later revisions of an approved template can be re-approved immediately. Full batch runs require an
   approved template revision. A completed Catalog extraction can contain zero
   entries.
 - **Durable results, review, history & comparison**: Desktop shares the Studio
   `DurableResults`, `DocumentMarkdown`, `DocumentHistory`, `ValueHistory`, and
-  `ExtractionCompareView` workspace components backed by the local SQLite v10
+  `ExtractionCompareView` workspace components backed by the local SQLite v11
   archive and `parsed_document.v2` projection (including incomplete-page
   `completed_with_warnings` diagnostics).
   - **Mid-run input changes (`Change inputs`)**: pause an extraction to edit its
@@ -217,14 +226,21 @@ Open any PDF to work in the same docked right rail as the web Studio:
     documents on an unapproved template) or full batches (up to 50 documents on
     an approved template) persisted in `batch_extraction` and
     `batch_extraction_member` with digest-based replay, explicit re-runs
-    (`force`), all-or-nothing busy checks, side-by-side **Batch Compare** (both
+    (**Run again**), side-by-side **Batch Compare** (both
     `model` and `reviewed` projections), and multi-document CSV/XLSX/JSON
     **Batch Export** sharing `packages/extraction-result-export`.
+    Chat and the project page reopen the most recent matching batch,
+    regardless of document order. After reprocessing, the old results keep
+    their original readings. **Run again** starts all selected documents on
+    their current readings. Different batches can include the same PDFs.
+    A single start waits for the newest extraction on the same reading to
+    finish or stop.
   - **Project pins, per-document management & async multi-PDF ingestion**: pin
     projects locally in `project_pin`, save copies of stored PDFs through the
-    native save dialog (`saveSourcePdf`), delete individual PDFs when idle
-    (cleaning up orphaned runs and unreferenced PDF blobs), and queue multiple
-    PDF imports asynchronously in `source_ingestion` (staging immutable PDF
+    native save dialog (`saveSourcePdf`), and confirm removal of a PDF
+    together with its extractions, including stopping unfinished work.
+    A selection over 256 PDFs is refused as a whole. Queue multiple PDF
+    imports asynchronously in `source_ingestion` (staging immutable PDF
     bytes with SHA-256 inside `<profile>/ingestions/<id>.pdf` at enqueue time so
     external host paths never enter SQLite) with per-file page layout
     (`single` / `spread`, splitting 1-bit scanned two-page spreads).
@@ -233,12 +249,12 @@ Open any PDF to work in the same docked right rail as the web Studio:
     estimate blank and the import continues. The initial estimate uses 20 seconds
     per PDF plus 6.3 seconds per page. After three successful conversions, Desktop
     uses the median per-page cost from up to 50 recent conversions in this session.
-  - **Value & document history**: inspect up to the 100 most recent extractions of a document across
+  - **Value & document history**: inspect all extractions of a document, 100 at a time, across
     source revisions (**Document history**), compare extractions side by side,
     and trace whole-value decisions across runs (**Value history**, per ADR 0049).
     If the latest reviewed extraction used an older PDF revision, **Open latest
     reviewed** opens the exact results and decisions that were confirmed, even
-    when that extraction is older than the 100 displayed in the list.
+    when that extraction is older than the first page of the list.
   - **Exports** use the same CSV, XLSX and nested JSON formats as Studio.
     Batch JSON includes each document, even before its first saved result.
     The XLSX workbook lists all batch documents on **Members**. For a single
@@ -262,10 +278,12 @@ text. In that case the review can show the exact match in a short, unambiguous
 excerpt of the saved text. It verifies the original page and keeps the reader's
 PDF coordinates. For conflicting readings choose a value for every disputed part
 before approving, or correct or reject the whole field. A table can be reviewed
-cell by cell, or a whole-field decision in Results can replace cell decisions
-directly (matching web Studio). In a field containing both a table and other
+cell by cell. Saving a whole-field decision in Results, including a proposed
+chat correction, can replace those decisions. In a field containing both a table and other
 data, use a whole-field decision to finish the review. Open the results and decisions header to read or export an
-earlier version.
+earlier version. Every extraction has editable live results, even after a
+newer run with the same template. A finalized review opened from History is
+read-only. Use **Show the latest results** to return to its live results.
 
 For precise word highlights on scans, select **Tesseract 5** in Step 2
 or download it later from **PDF models**. This optional download includes
@@ -349,8 +367,9 @@ FREE checks GPU and memory locally in an isolated native helper process (no
 external CLIs, no network, no telemetry; hardware facts stay in memory and never
 enter SQLite, backups, archives, exports, or AI requests). Both **Easy setup**
 and **PDF models** display a **This computer** summary (with **Check again** in
-**PDF models**) and provisional fit badges. **Surya 2** always remains the
-default OCR engine:
+**PDF models**) and provisional fit badges. Your saved OCR choice takes
+priority. With no saved choice, FREE selects **Surya 2** unless **Granite
+Docling v2 2B** is the only installed OCR engine.
 
 - **NVIDIA GPUs (CUDA 13.0, compute capability ≥ 7.5, driver API ≥ 13000)**:
   - `< 3.5 GiB` VRAM (or pre-Turing / `nouveau`): CUDA not advised; Surya 2 on CPU.
@@ -372,13 +391,18 @@ per-process CUDA memory on Windows to prevent silent WDDM shared-memory spill
 apps/desktop/python/.venv/Scripts/python.exe apps/desktop/test/measure_vram.py --dense
 ```
 
-Select **Local OCR** for scans and choose the **OCR model** if you want to override
-the active default for that import or reprocess. If **Local OCR** is off, FREE
+**Local OCR** starts enabled when the selected OCR engine is installed. It
+reads scans and unread regions at 250 dpi. You can turn it off or choose an
+**OCR model** for an import or reread. FREE automatically uses a verified
+**TableFormer** installation for native tables independently of OCR. The
+import and reread controls list missing models. Downloading them always
+requires confirmation in **PDF models** or setup. If **Local OCR** is off, FREE
 identifies unread pages on the project page. Choose **Reprocess** with **Local
 OCR** enabled to queue a new source revision using the selected OCR engine.
 You can keep working with the previous revision while Desktop reads the PDF.
 The project shows progress in the import queue and refreshes on completion.
-If reading fails or is interrupted, the previous revision remains available.
+If reading fails, leaves unread pages or is interrupted, the previous
+revision remains available.
 Choose **Retry** while that revision is still current, or dismiss the error.
 Once the new revision has no unread pages, start a new extraction to use it.
 **Retry** and **Resume** on an earlier extraction use its original PDF revision

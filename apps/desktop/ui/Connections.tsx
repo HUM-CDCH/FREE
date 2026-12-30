@@ -509,7 +509,7 @@ export async function saveAndAssignConnection(
   const assignment: Partial<Record<Role, string>> & { onlyIfUnset?: Array<'chat' | 'schema' | 'extract'> } = {
     ...(!preserveSeparateReasoning ? { extract: target.id } : {}),
     ...(!existingRoles?.chat ? { chat: target.id } : {}),
-    ...(!existingRoles?.schema ? { schema: target.id } : {}),
+    ...(!existingRoles?.chat && !existingRoles?.schema ? { schema: target.id } : {}),
   }
   if (assignment.chat) onlyIfUnset.push('chat')
   if (assignment.schema) onlyIfUnset.push('schema')
@@ -1718,7 +1718,9 @@ export function NewConnection({
       <p>
         {hasSeparateReasoningRoute(data.roles)
           ? 'Saving adds this connection without overwriting your separate Extraction and Reasoning routes. Manage extraction routes in Configure models.'
-          : 'Saving sets this model for extraction, and for chat and template suggestions if unset.'}
+          : 'Saving sets this model for extraction.'}
+        {!data.roles.chat && ' It also sets the Assistant for chat.'}
+        {!data.roles.schema && ' Template suggestions and edits use the Assistant.'}
       </p>
     </div>
   </div>
@@ -1742,11 +1744,7 @@ export function RoleAssignmentsSection() {
           const assignedTarget = role === 'extract' ? fieldsTarget : assigned[role]
           const source = effectiveRoleSource(data, role)
           const fallback = roleFallbackSource(data, role)
-          const emptyLabel = fallback.kind === 'chat'
-            ? 'Follows Chat'
-            : fallback.kind === 'extract'
-              ? 'Follows Extraction'
-              : 'None'
+          const emptyLabel = fallback.kind === 'chat' ? 'Follows Chat' : 'None'
           const matchedIndex = assignedTarget ? connections.findIndex(t => t.id === assignedTarget.id) : -1
           const matchedConn = matchedIndex >= 0 ? connections[matchedIndex] : undefined
           const isCustomRoleModel = Boolean(
@@ -1818,7 +1816,7 @@ export function RoleAssignmentsSection() {
           )}
         </div>
       )}
-      <p>Unset roles fall back automatically: Template suggestions → Chat → Extraction. Existing runs keep their original settings.</p>
+      <p>Chat uses the Assistant model for questions and corrections. Template suggestions and edits follow Chat unless you choose another model. Existing runs keep their original settings.</p>
     </section>
   )
 }

@@ -438,7 +438,7 @@ class SuryaConvert(unittest.TestCase):
                 stop=None, capped=False, payload={"blocks": []}, stats={}, markdown="", text="",
                 incomplete=None, source_page=2,
             )
-            regions = [(OcrRegion(2, (0.0, 0.0, *source.sizes[2])), "page", False)]
+            regions = [pdf.HybridRegion(OcrRegion(2, (0.0, 0.0, *source.sizes[2])), "page", 0, 0)]
             return Transcription({}, [native_page, scan_page]), regions, False
 
         def responder(_idx, prompt, image, _max_tokens):
@@ -466,12 +466,12 @@ class SuryaConvert(unittest.TestCase):
              patch.object(_AutoModelForImageTextToText, "from_pretrained", FakeModel.from_pretrained):
             summary = pdf.convert(mixed, run, ocr=True, local=self.local, ocr_model="surya")
 
-        self.assertTrue(dpis and all(d == pdf.SURYA_DPI for d in dpis))
+        self.assertTrue(dpis and all(d == 250 for d in dpis))
         self.assertEqual(summary["ocr"]["model"], "datalab-to/surya-ocr-2")
         self.assertEqual(summary["incompletePages"], [])
         data = load_result(run / "result", source_sha256=sha256_file(mixed))
         self.assertEqual(data.manifest.result_version, 5)
-        self.assertEqual(data.manifest.recipe["crop_dpi"], 192)
+        self.assertEqual(data.manifest.recipe["crop_dpi"], 250)
         self.assertEqual(data.manifest.recipe["model"], "surya")
         self.assertEqual(data.manifest.effective["ocr"], summary["ocr"])
         self.assertIn("A01", data.pages[1].markdown)
@@ -497,7 +497,7 @@ class SuryaConvert(unittest.TestCase):
                 stats={}, markdown="Native heading", text="Native heading",
                 incomplete=None, source_page=1,
             )
-            regions = [(OcrRegion(1, (72.0, 242.0, 372.0, 542.0)), "figure", False)]
+            regions = [pdf.HybridRegion(OcrRegion(1, (72.0, 242.0, 372.0, 542.0)), "figure", 1, 0)]
             return Transcription({}, [native_page]), regions, False
 
         def responder(_idx, prompt, _image, _max_tokens):
@@ -534,7 +534,7 @@ class SuryaConvert(unittest.TestCase):
                 stop=None, capped=False, payload={"blocks": []}, stats={}, markdown="", text="",
                 incomplete=None, source_page=2,
             )
-            return Transcription({}, [p1, p2]), [(OcrRegion(2, (0.0, 0.0, *source.sizes[2])), "page", False)], False
+            return Transcription({}, [p1, p2]), [pdf.HybridRegion(OcrRegion(2, (0.0, 0.0, *source.sizes[2])), "page", 0, 0)], False
 
         seen_devices = []
 
@@ -600,15 +600,15 @@ class SuryaConvert(unittest.TestCase):
                 stop=None, capped=False, payload={"blocks": []}, stats={}, markdown="", text="",
                 incomplete=None, source_page=1,
             )
-            return Transcription({}, [p1]), [(OcrRegion(1, (0.0, 0.0, *source.sizes[1])), "page", False)], False
+            return Transcription({}, [p1]), [pdf.HybridRegion(OcrRegion(1, (0.0, 0.0, *source.sizes[1])), "page", 0, 0)], False
 
         FakeProcessor, FakeModel, _ = _make_surya_mocks(lambda *_a: ("", 1))
         with patch.object(pdf, "_layout", side_effect=fake_layout), \
              patch.object(pdf, "decide_device", return_value="cpu"), \
              patch.object(_AutoProcessor, "from_pretrained", FakeProcessor.from_pretrained), \
              patch.object(_AutoModelForImageTextToText, "from_pretrained", FakeModel.from_pretrained):
-            summary = pdf.convert(blank_pdf, run_blank, ocr=True, local=self.local, ocr_model="surya")
-        self.assertEqual(summary["incompletePages"], [])
+            with self.assertRaisesRegex(pdf.ConversionError, "No readable content"):
+                pdf.convert(blank_pdf, run_blank, ocr=True, local=self.local, ocr_model="surya")
 
         # Non-blank scan (>1% ink) where both full-page and layout fallback fail -> incomplete page.
         nonblank = self.base / "nonblank.pdf"
@@ -643,7 +643,7 @@ class SuryaConvert(unittest.TestCase):
                                      "html": "<h2>Heading</h2>"}]},
                 stats={}, markdown="Heading", text="Heading", incomplete=None, source_page=1,
             )
-            return Transcription({}, [native_page]), [(OcrRegion(1, (72.0, 242.0, 372.0, 542.0)), "figure", False)], False
+            return Transcription({}, [native_page]), [pdf.HybridRegion(OcrRegion(1, (72.0, 242.0, 372.0, 542.0)), "figure", 1, 0)], False
 
         def responder(_idx, prompt, _image, _max_tokens):
             if prompt == pdf.HIGH_ACCURACY_BBOX_PROMPT:
@@ -682,7 +682,7 @@ class SuryaConvert(unittest.TestCase):
                 stop=None, capped=False, payload={"blocks": []}, stats={}, markdown="", text="",
                 incomplete=None, source_page=2,
             )
-            return Transcription({}, [p1, p2]), [(OcrRegion(2, (0.0, 0.0, *source.sizes[2])), "page", False)], False
+            return Transcription({}, [p1, p2]), [pdf.HybridRegion(OcrRegion(2, (0.0, 0.0, *source.sizes[2])), "page", 0, 0)], False
 
         # On GPU/MPS layout success: _release_accelerator runs BEFORE OCR preflight/fraction.
         for dev in ("cuda:0", "mps"):
@@ -772,7 +772,7 @@ class SuryaConvert(unittest.TestCase):
                 stop=None, capped=False, payload={"blocks": []}, stats={}, markdown="", text="",
                 incomplete=None, source_page=2,
             )
-            return Transcription({}, [p1, p2]), [(OcrRegion(2, (0.0, 0.0, *source.sizes[2])), "page", False)], False
+            return Transcription({}, [p1, p2]), [pdf.HybridRegion(OcrRegion(2, (0.0, 0.0, *source.sizes[2])), "page", 0, 0)], False
 
         granite_devices = []
         with patch.object(pdf, "_layout", side_effect=fake_layout), \

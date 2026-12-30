@@ -45,7 +45,17 @@ export function ProjectRoutes() {
       actor.send({ type: 'NAVIGATE', route: nextRoute, replace,fromExtractionId }),
     [actor],
   )
-  const { sourceRevisions } = useProjectContexts()
+  const { sourceRevisions, selectTemplate } = useProjectContexts()
+  // Remember a deliberate History or batch link only after its own document has loaded.
+  const routedTemplate = route.kind === 'document' && route.extractionId &&
+    route.projectContextId === openDocument?.projectContext.projectContextId &&
+    route.sourceDocumentId === openDocument.sourceDocument.sourceDocumentId &&
+    route.extractionId === openDocument.latestAttempt?.extractionId
+      ? openDocument.latestAttempt.extractionSchema.extractionSchemaId : null
+  const loadedProject = openDocument?.projectContext.projectContextId
+  useEffect(() => {
+    if (loadedProject && routedTemplate) selectTemplate?.(loadedProject, routedTemplate)
+  }, [loadedProject, routedTemplate, selectTemplate])
   const publishedRevision =
     route.kind === 'document' && !route.extractionId
       ? sourceRevisions[route.sourceDocumentId]

@@ -204,7 +204,7 @@ export default function BatchReviewGrid({ batch, schemaNodes, documentName, onBa
   // here it is said and not reviewed.
   const superseded = useMemo(() => new Set(batch.members.filter((member) => supersededMember(member, newest))
     .map((member) => member.extractionId)), [batch.members, newest])
-  const grid = useBatchReviewGrid(batch, onFinalized, superseded)
+  const grid = useBatchReviewGrid(batch, onFinalized)
   const descriptionId = useId()
   const containerRef = useRef<HTMLDivElement | null>(null)
   const zoom = useGridZoom(containerRef)
@@ -225,14 +225,14 @@ export default function BatchReviewGrid({ batch, schemaNodes, documentName, onBa
   const remaining = approvable(() => true)
   const toCheckCount = ready.reduce((total, [, state]) => total + state.page.reviewCounts.toCheck, 0)
   const reviewed = batch.members.filter((member) => member.currentReview !== null).length
-  const outside = batch.members.filter((member) => !gridMember(member) || superseded.has(member.extractionId)).length
+  const outside = batch.members.filter((member) => !gridMember(member)).length
   const needsReview = (row: Row) => row.kind === 'values' ? reviewState(row.state.page) !== 'reviewed'
-    : row.member.currentReview === null && !superseded.has(row.member.extractionId)
+    : row.member.currentReview === null
   const rows = gridRows(batch, grid.members).filter((row) => filter === 'all' || needsReview(row))
   const needsReviewCount = batch.members.filter((member) => {
     const state = grid.members.get(member.extractionId)
     return state?.status === 'ready' ? reviewState(state.page) !== 'reviewed'
-      : gridMember(member) && !superseded.has(member.extractionId) && member.currentReview === null
+      : gridMember(member) && member.currentReview === null
   }).length
 
   const decide = (decisions: GridDecision[]) => { setOpenCell(null); setEditingCell(null); if (decisions.length) void grid.decide(decisions) }
@@ -304,9 +304,14 @@ export default function BatchReviewGrid({ batch, schemaNodes, documentName, onBa
               {rows.map((row) => {
                 const { member } = row
                 const name = documentName(member.sourceDocumentId)
-                // A document run again since opens on its newer run, the one to review.
-                const openDocument = () => onOpenMember(member.sourceDocumentId,
-                  superseded.has(member.extractionId) ? undefined : member.extractionId)
+                const openDocument = () => onOpenMember(member.sourceDocumentId, member.extractionId)
+                const comparison = superseded.has(member.extractionId) && (
+                  <span className="inline-flex flex-wrap items-center gap-2 text-ink-muted">
+                    A newer run exists.
+                    {onCompareSuperseded && <button type="button" className="cursor-pointer font-semibold text-accent underline"
+                      onClick={() => onCompareSuperseded(member.sourceDocumentId, member.extractionId)}>Compare with newer run</button>}
+                  </span>
+                )
                 if (row.kind === 'status') {
                   const status = memberStatus(member)
                   return (
@@ -316,21 +321,8 @@ export default function BatchReviewGrid({ batch, schemaNodes, documentName, onBa
                         <div className="mt-1"><StatusPill tone={status.tone} label={status.label} /></div>
                       </td>
                       <td className="px-3 py-2 text-ink-faint" colSpan={Math.max(columns.length, 1)}>
-                        {superseded.has(member.extractionId) ? (
-                          <span className="inline-flex flex-wrap items-center gap-2">
-                            <span>This document has a newer run. Open it to review that one.</span>
-                            {onCompareSuperseded && (
-                              <button
-                                type="button"
-                                className="cursor-pointer font-semibold text-accent underline outline-none hover:text-ink"
-                                onClick={() => onCompareSuperseded(member.sourceDocumentId, member.extractionId)}
-                              >
-                                Compare with newer run
-                              </button>
-                            )}
-                          </span>
-                        )
-                          : row.state?.status === 'loading' ? <Spinner label="Loading…" />
+                        {comparison}
+                        {row.state?.status === 'loading' ? <Spinner label="Loading…" />
                           : row.state?.status === 'error' ? <><span className="text-danger [overflow-wrap:anywhere]">{row.state.message}</span>{' '}
                             <button type="button" className="font-semibold text-accent outline-none hover:underline" onClick={() => grid.retry(member.extractionId)}>Retry</button></>
                           : member.reviewable ? 'Still running: shown here once it stops. Open it to see what it saved so far.'
@@ -363,6 +355,7 @@ export default function BatchReviewGrid({ batch, schemaNodes, documentName, onBa
                       </div>
                       {row.first && (
                         <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                          {comparison}
                           {reviewState(page) === 'reviewed' ? <StatusPill tone="success" label="Reviewed" />
                             : <span className="text-ink-muted">{page.reviewCounts.toCheck} of {page.reviewCounts.required} to check</span>}
                           {state.saving && <span role="status" className="text-ink-muted">Saving…</span>}

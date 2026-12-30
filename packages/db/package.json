@@ -6,6 +6,8 @@
   "private": true,
   "exports": {
     ".": "./src/index.ts",
+    "./current-reviews": "./src/current-reviews.ts",
+    "./review-values": "./src/review-values.ts",
     "./canonical-package-worker": "./src/canonical-package-worker.ts",
     "./kei-role": "./src/kei-role.ts",
     "./studio-role": "./src/studio-role.ts",

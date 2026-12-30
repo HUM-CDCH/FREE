@@ -327,7 +327,7 @@ function StoredMethod({ordinal,method,effective}:{ordinal:number;method:unknown;
 
 const savedAt=(at:unknown)=>at?new Date(String(at)).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'}):null
 
-/** The full history for audit, read once it is opened: every call's exact request and output and every snapshot's
+/** The full history for audit, read once it is opened: each call’s available capture data and every snapshot's
  *  values, which grow with the run (tens of megabytes for a long Catalog). */
 function HistoryAudit({id}:{id:string}) {
   const api=useDurableApi()
@@ -376,7 +376,7 @@ function HistoryAudit({id}:{id:string}) {
         <p className="text-compact text-ink-muted">Omissions are evaluated for this call’s target and budget.</p>
         <pre className="overflow-x-auto whitespace-pre-wrap break-words text-compact">{JSON.stringify({examples:capture.request?.examples??[],omissions:capture.request?.omissions??[],budget:capture.request?.budget??null,candidates:capture.candidates??[]},null,2)}</pre>
       </details>
-      <details><summary className="cursor-pointer">Exact producing request and output</summary><pre className="overflow-x-auto whitespace-pre-wrap break-words text-compact">{JSON.stringify({descriptor:capture.descriptor??null,inputDigest:capture.inputDigest??null,request:capture.request??null,outputDigest:capture.outputDigest??null,output:capture.output??null},null,2)}</pre></details>
+      <details><summary className="cursor-pointer">Recorded request and output details</summary><pre className="overflow-x-auto whitespace-pre-wrap break-words text-compact">{JSON.stringify({descriptor:capture.descriptor??null,inputDigest:capture.inputDigest??null,request:capture.request??null,outputDigest:capture.outputDigest??null,output:capture.output??null},null,2)}</pre></details>
     </details>})}
     {history.snapshots.map(snapshot=><details key={snapshot.id}>
       <summary className="cursor-pointer">Saved result snapshot {snapshot.version} · values and lineage</summary>
@@ -1264,7 +1264,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   const active=ACTIVE.has(state.status)
   const idle=['PAUSED','FAILED','COMPLETED'].includes(state.status)
   const command=async(action:string)=> {
-    if(isLockedNow())return null
+    if(displayedReadOnly||isLockedNow())return null
     setBusy(true);setError(null)
     try {const receipt=await api.control(id,{id:crypto.randomUUID(),expectedVersion:state.controlVersion,action});await reader.refresh();return receipt}
     catch(e){setError(e instanceof Error?e.message:'Unable to save control.');return null}
@@ -1312,6 +1312,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   }
   const closeReview=()=>{clearFlushError();++selectedGeneration.current;pendingReveal.current=null;pendingOccurrence.current=null;setSelectionTarget(previous=>({...previous,occurrenceIndex:0}));setPassageKeys([]);setSavingReview(null);dispatch({type:'review-closed'});setFocus(false)}
   const showLatest=()=>{
+    linkedCut.current=null
     ++readGenerations.current.snapshot
     // A review opened on a decision cut goes with it (the reducer drops it).
     if(results.review?.opened==='decision'||part&&pinned){
@@ -1321,10 +1322,14 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     dispatch({type:'latest-shown'})
   }
   const openNext=()=> {const next=nextToCheck(queue,activeQueueKey,blocked);if(next)selectValue(next);else dispatch({type:'review-closed'})}
-  /** Marks the shown results reviewed (a Finalized Review of their cut). They stay shown and editable, now reviewed; the
-   *  marked cut itself is History's to open. `then`: once marked, e.g. the next document to review opened. */
+  // A named pair locks the values, but the researcher may still finalize that exact pair once. An
+  // existing Finalized Review stays immutable. No action here implicitly approves newer decisions.
+  const reviewed=reviewState(page)
+  const canSave=!readOnly&&!effectiveLocked&&!active&&settled&&reviewed!=='reviewed'&&page.total>0&&page.reviewCounts.toCheck===0
+  const readOnlyNote=!displayedReadOnly?undefined:historical&&reviewed!=='reviewed'
+    ?`Results ${page.snapshotVersion} · decisions ${page.feedbackVersion} · values locked.`:'Saved review, view only.'
   const finalize=(then?:()=>void)=> {
-    if(!settled||readOnly||isLockedNow())return
+    if(!canSave||isLockedNow())return
     setAskSave(false)
     // A cut opened while it is being marked (History's Open, Show the latest results) stays shown.
     const generation=readGenerations.current.snapshot
@@ -1365,9 +1370,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     } finally {exportRequest.current=null}
   }
   const counts={...model.counts,...page.reviewCounts}
-  const quiet=quietRevision({page,state,current:currentSchema,controlled,readOnly})
-  const reviewed=reviewState(page)
-  const canSave=!readOnly&&!effectiveLocked&&!active&&settled&&reviewed!=='reviewed'&&page.total>0&&page.reviewCounts.toCheck===0
+  const quiet=quietRevision({page,state,current:currentSchema,controlled,readOnly:displayedReadOnly})
   // While History is open only the live head is polled; its cached page can predate that head.
   const headSnapshot=pinned?Math.max(latestPage.snapshotVersion,state.snapshotVersion):latestPage.snapshotVersion
   const headFeedback=pinned?Math.max(latestPage.feedbackVersion,observedHead):latestPage.feedbackVersion
@@ -1520,8 +1523,8 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   return <div ref={keyboardRoot} className="relative flex h-full min-h-0 flex-col"
     onKeyDown={event=>{if((!focus||readOnly||!review)&&event.key==='Escape'&&menuOpen&&!event.defaultPrevented&&!event.repeat&&!event.altKey&&!event.ctrlKey&&!event.metaKey&&!event.currentTarget.closest('[hidden]')){event.preventDefault();setMenuOpen(false)}}}>
     <ResultsHeader status={status} slot={headerSlot}
-      counts={counts} running={active} hasParts={hasParts} reviewSaved={reviewed==='reviewed'} changedAfterReview={reviewed==='changed'} readOnlyNote={readOnly?'Saved review, view only.':undefined}
-      actions={{oneByOne:!readOnly&&!focus?{disabled:queue.length===0?(active?'Available once a record is read':'Nothing to review here'):nextToCheck(queue,null,blocked)===null?'Nothing left to check here':null}:null,
+      counts={counts} running={active} hasParts={hasParts} reviewSaved={reviewed==='reviewed'} changedAfterReview={reviewed==='changed'} readOnlyNote={readOnlyNote}
+      actions={{oneByOne:!displayedReadOnly&&!focus?{disabled:queue.length===0?(active?'Available once a record is read':'Nothing to review here'):nextToCheck(queue,null,blocked)===null?'Nothing left to check here':null}:null,
         saveReview:canSave?'Mark as reviewed':null,list:focus}}
       chips={!focus} filter={filter} onFilter={setFilter} detailsOpen={detailsOpen} menuOpen={menuOpen} menuRef={menuButton}
       onDetails={()=>setDetailsOpen(open=>!open)} onMenu={()=>setMenuOpen(open=>!open)} onShowDetails={()=>setDetailsOpen(true)}
@@ -1531,7 +1534,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       {previews.length>0&&<span>Preview highlights show matching text. Citations are still being checked.</span>}</p>}
     {(!observed||syncMessage||awaitingCellRead||pinnedBehindHead||pageBehindState&&shownError)&&<div className="p-3 text-secondary"><p role="status">{syncMessage??'Decision saved. Synchronizing the displayed result…'}</p>
       <Button onClick={()=>void reloadCells().catch(()=>{})}>Reload saved result</Button></div>}
-    <ResultSchemaNotice page={page} state={state} current={currentSchema} controlled={controlled} readOnly={readOnly} onSchema={onSchema}
+    <ResultSchemaNotice page={page} state={state} current={currentSchema} controlled={controlled} readOnly={displayedReadOnly} onSchema={onSchema}
       diffRevisionId={noticeDiffRevId}
       schemaDiff={noticeSchemaDiff}
       sameDefinition={allProducersSameDefinition}
@@ -1545,7 +1548,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       {label:'Export…',disabled:exportState?.status==='pending'?'Exporting…':!settled?'Saving your decision…':page.total===0?'Nothing saved to export yet':null,onSelect:()=>{setMenuOpen(false);setExportOpen(true)}},
       ...(onCompare&&id?[{label:'Compare with another run…',onSelect:()=>{setMenuOpen(false);onCompare({mode:'runs',targetExtractionId:id,...(results.cut!==null?{targetCut:{snapshotVersion:page.snapshotVersion,feedbackVersion:page.feedbackVersion}}:{})})}}]:[]),
       // Offered once per edit session: another acknowledgement would move the open draft's fence.
-      ...(!readOnly&&!terminal&&editing===null?[{label:'Change inputs',disabled:busy?'Saving…':effectiveLocked?'Locked…':null,
+      ...(!displayedReadOnly&&!terminal&&editing===null?[{label:'Change inputs',disabled:busy?'Saving…':effectiveLocked?'Locked…':null,
         onSelect:()=>{if(isLockedNow())return;setMenuOpen(false);void command('editing').then(receipt=>{if(receipt)setEditing(receipt.controlVersion)})}}]:[]),
       // What the header no longer says at rest: the open value's history, the Template revision the results used,
       // and the workspace's own entries.
@@ -1582,7 +1585,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
         </dl>
         {onShowHistory&&<button type="button" className={linkClass} onClick={onShowHistory}>History of this extraction</button>}
       </div>}
-      {state.pendingSelection&&<div className="space-y-2 text-secondary"><p>Changes pending — apply or discard, then resume.</p><div className="flex gap-2">
+      {!displayedReadOnly&&state.pendingSelection&&<div className="space-y-2 text-secondary"><p>Changes pending — apply or discard, then resume.</p><div className="flex gap-2">
         <Button variant="positive" disabled={!idle||busy||effectiveLocked||state.pendingSelection.id===state.selection.id} onClick={()=> {if(isLockedNow())return;setBusy(true);void api.adoptSelection(id,{expectedVersion:state.controlVersion,selectionId:state.pendingSelection.id,reprocessValueIds:requiresCleanRestart?[]:[...reprocess]}).then(()=>{setReprocess(new Set());saved()}).catch(e=>setError(e.message)).finally(()=>setBusy(false))}}>Apply changes</Button>
         <Button disabled={busy||effectiveLocked} onClick={()=>void command('discard').then(receipt=>{if(receipt)setReprocess(new Set())})}>Discard changes</Button>
       </div>{requiresCleanRestart
@@ -1590,7 +1593,9 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
         :<details><summary className="cursor-pointer">Reprocess completed values (optional)</summary><p className="text-compact text-ink-muted">Selected values receive new model versions. Earlier versions and corrections remain saved.</p>
           {page.values.filter(v=>v.processing==='saved').map(v=><label key={v.id} className="flex gap-2"><input type="checkbox" className="shrink-0" checked={reprocess.has(v.id)} onChange={e=>setReprocess(previous=>{const next=new Set(previous);if(e.target.checked)next.add(v.id);else next.delete(v.id);return next})}/><span className="min-w-0 [overflow-wrap:anywhere]">{v.node.name} · {v.recordId.slice(0,8)}</span></label>)}
         </details>}</div>}
-      {editing!==null&&<DurableInputs attempt={attempt} state={state} acknowledged={editing} currentSchema={currentSchema?.schemaRevisionId??null} locked={effectiveLocked} onSaved={saved} onEdited={reader.refresh} onCancel={()=>setEditing(null)}/>}
+      {editing!==null&&<div hidden={displayedReadOnly}><DurableInputs attempt={attempt} state={state} acknowledged={editing}
+        currentSchema={currentSchema?.schemaRevisionId??null} locked={displayedReadOnly||effectiveLocked}
+        onSaved={saved} onEdited={reader.refresh} onCancel={()=>setEditing(null)}/></div>}
       {shownError&&<p role="alert" className="text-secondary text-danger [overflow-wrap:anywhere]">{shownError}</p>}
       {reconnect}
       {notice&&<p role="status" className="text-secondary">{notice}</p>}

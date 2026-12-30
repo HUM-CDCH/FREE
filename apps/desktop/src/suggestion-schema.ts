@@ -68,7 +68,9 @@ export function parseStoredSuggestion(row: Record<string, unknown>): BatchSchema
     sources: JSON.parse(String(row.sources)),
     proposal: row.proposal === null ? null : parseBatchSuggestionDefinition(JSON.parse(String(row.proposal))),
     sourceCoverage: JSON.parse(String(row.coverage)),
-    savedSchema: row.savedRevisionId === null ? null
+    // The link belongs to the previous proposal. Keep it on disk for failed or
+    // stopped retries, but never let the panel adopt it during regeneration.
+    savedSchema: row.status === 'RUNNING' || row.savedRevisionId === null ? null
       : { extractionSchemaId: row.savedSchemaId, schemaRevisionId: row.savedRevisionId },
     failure: row.failure === null ? null : { code, message: failureMessages[code] },
     createdAt: row.createdAt,

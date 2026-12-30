@@ -123,6 +123,7 @@ export type BatchApi = {
   listSchemaSuggestions: (
     projectContextId: string,
     signal?: AbortSignal,
+    documentsOnly?: boolean,
   ) => Promise<BatchSchemaSuggestion[]>
   createSchemaSuggestion: (
     projectContextId: string,
@@ -247,21 +248,19 @@ export const defaultHttpBatchApi: BatchApi = {
   },
   async readSavedMethod(signal) {
     assertDefaultBatchApiAllowed()
-    const { config } =
+    const { config, deployment } =
       signal === undefined
         ? await providerConfigData.getModelConfig()
         : await providerConfigData.getModelConfig(signal)
-    return { config }
+    return { config, deployment }
   },
   subscribeSavedMethod(listener) {
     assertDefaultBatchApiAllowed()
     return providerConfigData.onModelConfigSaved(listener)
   },
-  listSchemaSuggestions(projectContextId, signal) {
+  listSchemaSuggestions(projectContextId, signal, documentsOnly) {
     assertDefaultBatchApiAllowed()
-    return signal === undefined
-      ? batchExtractionsHttp.listBatchSchemaSuggestions(projectContextId)
-      : batchExtractionsHttp.listBatchSchemaSuggestions(projectContextId, signal)
+    return batchExtractionsHttp.listBatchSchemaSuggestions(projectContextId, signal, documentsOnly)
   },
   createSchemaSuggestion(projectContextId, sourceDocumentIds, signal) {
     assertDefaultBatchApiAllowed()

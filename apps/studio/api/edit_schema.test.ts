@@ -92,6 +92,16 @@ describe('POST /api/edit_schema', () => {
     await expect(failed.json()).resolves.toMatchObject({ error: { code: 'model_key_required' } })
   })
 
+  it('accepts 20,000 characters and refuses longer instructions before scheduling a model call', async () => {
+    const { client, enqueued } = operations()
+    const instruction = 'x'.repeat(20_000)
+    const post = createPostEditSchema(store(), () => client)
+    expect((await post(form({ ...base, instruction: instruction + 'x' }))).status).toBe(422)
+    expect(enqueued).toHaveLength(0)
+    expect((await post(form({ ...base, instruction }))).status).toBe(200)
+    expect(enqueued[0]?.input).toMatchObject({ instruction })
+  })
+
   it('records the chat history the form sends, and refuses a malformed one with 422', async () => {
     const { enqueued, client } = operations()
     const history = [{ role: 'user', text: 'Which fields hold dates?' }, { role: 'assistant', text: 'None yet.' }]

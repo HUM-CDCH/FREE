@@ -308,6 +308,35 @@ describe('authentication gate and route contract', () => {
     expect((await test.app.request(`${ORIGIN}${basePath}/api/example`, { method: 'POST', headers, body: new Uint8Array(1024 * 1024 + 1) })).status).toBe(413)
   })
 
+  it.each(['', '/free'])('admits project workbooks and wide templates only at their authenticated endpoints at %s', async basePath => {
+    const test = await fixture({ basePath: basePath || '/' })
+    const api = `${ORIGIN}${basePath}/api`
+    const sheet = `${api}/project-spreadsheets`
+    const headers = { origin: ORIGIN, cookie: (await signIn(test, '/projects', basePath)).sessionCookie! }
+    const mib = 1024 * 1024
+    const form = () => {
+      const body = new FormData()
+      body.append('file', new File([new Uint8Array(5 * mib)], 'large.xlsx'))
+      body.append('projectContextId', ACCOUNT_ID)
+      return body
+    }
+    expect((await test.app.request(sheet, { method: 'POST', headers: { origin: ORIGIN }, body: form() })).status).toBe(401)
+    expect((await test.app.request(sheet, { method: 'POST', headers: { ...headers, origin: 'https://other.example' }, body: form() })).status).toBe(403)
+    expect((await test.app.request(sheet, { method: 'POST', headers, body: form() })).status).toBe(200)
+    const send = async (path: string, bytes: number, method = 'POST') =>
+      test.app.request(path, { method, headers, body: new Uint8Array(bytes) })
+    const tooBig = await send(sheet, 5 * mib + 64 * 1024 + 1)
+    expect(tooBig.status).toBe(413)
+    expect(await tooBig.text()).toContain('5 MiB')
+    expect((await send(sheet + '/other', mib + 1)).status).toBe(413)
+    for (const route of ['/schema-revisions', '/extraction-schemas']) {
+      const path = api + route
+      expect((await send(path, 4 * mib + 64 * 1024)).status).toBe(200)
+      expect((await send(path, 4 * mib + 64 * 1024 + 1)).status).toBe(413)
+      expect((await send(path, mib + 1, 'PATCH')).status).toBe(413)
+    }
+  })
+
   it('redirects protected pages, denies protected APIs, and keeps signed-out public', async () => {
     const test = await fixture()
     const page = await test.app.request(

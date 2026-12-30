@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { SchemaEditorController, SchemaEditorSnapshot } from './currentSchemaRevision'
 import FieldEditForm, { type FieldEditing } from './FieldEditForm'
 import {
@@ -119,6 +119,7 @@ export function useSchemaFields({
   const [mutationError, setMutationError] = useState<string | null>(null)
   const { toast: panelToast, showToast: showPanelToast, dismissToast: dismissPanelToast, holdToast: holdPanelToast } = useToast()
   const pending = proposalReview?.pending
+  const changes = useMemo(() => new Map(pending?.changes.map(change => [change.id, change])), [pending?.changes])
   const [moving, setMoving] = useState<{ id: string; parentId: string | null; isGroup: boolean; epoch: number } | null>(null)
   const [moveParent, setMoveParent] = useState<string | null>(null)
   const [moveIndex, setMoveIndex] = useState(0)
@@ -421,7 +422,7 @@ export function useSchemaFields({
     const isDragging = dragging?.id === node.id
     const intoGroup = dragMode === 'normal' && overTarget?.type === 'group' && overTarget.id === node.id
     const isExpanded = !collapsedIds.has(node.id) || intoGroup
-    const change = pending?.changes.find((item) => item.id === node.id)
+    const change = changes.get(node.id)
     const diffStatus = change?.kind ?? (ancestorRemoved ? 'removed' : null)
     const isDiff = diffStatus !== null
     if (inlineEditing && editing.id === node.id) return editForm
@@ -483,13 +484,12 @@ export function useSchemaFields({
   const list = (
     <>
       {mutationError && <p className="mb-2 text-compact font-semibold text-danger [overflow-wrap:anywhere]" role="alert">{mutationError}</p>}
-      {/* The list carries its rows' 8px bleed, so no row's box overflows it (§6, the 264px rail). */}
-      <div ref={fieldListRef} role="list" aria-label="Template fields" className="-mx-2 flex flex-col px-2">
-        <SchemaTree nodes={pending ? pending.reviewNodes : nodes} expanded={node => !collapsedIds.has(node.id) || (dragMode === 'normal' && overTarget?.type === 'group' && overTarget.id === node.id)} renderRow={renderField}
-          removed={node => pending?.changes.some(change => change.id === node.id && change.kind === 'removed') ?? false}
-          renderSlot={(parentId, index) => <div className={slotCls(parentId, index)} onMouseEnter={() => setSlotTarget(parentId, index)} />} />
-        {editing?.newField && !snap.input?.stale && editForm}
-      </div>
+      <SchemaTree listRef={fieldListRef} nodes={pending ? pending.reviewNodes : nodes} expanded={node => !collapsedIds.has(node.id) || (dragMode === 'normal' && overTarget?.type === 'group' && overTarget.id === node.id)} renderRow={renderField}
+        editingId={editing?.id}
+        reveal={revealed && { seq: revealed.seq, id: pending?.changes[0]?.id }}
+        removed={node => changes.get(node.id)?.kind === 'removed'}
+        renderSlot={(parentId, index) => <div className={slotCls(parentId, index)} onMouseEnter={() => setSlotTarget(parentId, index)} />} />
+      {editing?.newField && !snap.input?.stale && editForm}
       {!editorReadOnly && <button
         ref={addFieldRef}
         className="mt-2.5 block w-full cursor-pointer rounded-lg border-[1.5px] border-dashed border-line-strong bg-transparent py-2 text-xs font-semibold text-ink-muted outline-none transition-colors hover:border-line-strong hover:text-ink focus-visible:border-accent focus-visible:text-accent"

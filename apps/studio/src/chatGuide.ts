@@ -1,5 +1,5 @@
 import type { RecordScope } from 'extraction/schema'
-import { PILOT_BATCH_SELECTION_LIMIT, batchExtractionProgress, currentBatch, reviewableMember, type BatchExtraction,
+import { PILOT_BATCH_SELECTION_LIMIT, batchExtractionProgress, reviewableMember, type BatchExtraction,
   type BatchExtractionMember, type LatestExtraction } from '../shared/batchExtraction.contract'
 import type { ExtractionExecutionStatus } from '../shared/extraction.contract'
 import { CHAT_OFFER_LIMIT } from '../shared/schemaChat.contract'
@@ -58,6 +58,8 @@ export type StepOption = {
   picks?: boolean
   /** The document `open-document` opens, on its Extraction in its Batch Extraction. */
   target?: { sourceDocumentId: string; extractionId: string; batchExtractionId: string | null }
+  /** Stop applies only to the batch named by the displayed card. */
+  batchExtractionId?: string
 }
 
 export type ProjectDocument = { id: string; name: string }
@@ -93,10 +95,12 @@ export type ProjectGuideInput = {
   /** The project's Batch Extractions; null until read. */
   batches: readonly BatchExtraction[] | null
   /** Each document's latest Extraction as the project's summary counts it, its most recently reviewed one, and the
-   *  newest each document shows (any state); null until read. */
+   *  newest for each document and template (any state). Null until read. */
   latest: { extractions: readonly LatestExtraction[]; reviewed: readonly LatestExtraction[]; newest: readonly string[] } | null
   /** The Batch Extraction (a pilot round, or a batch) this document was opened from to review, if any. */
   roundId: string | null
+  extractionSchemaId?: string | null
+  runningBatchId?: string
   /** A batch start or an approval is under way. */
   busy: boolean
   /** Why the last batch start failed. */
@@ -135,7 +139,7 @@ export type GuideInput = {
   revision: { id: string | null; number: number | null; fieldCount: number }
   /** Run extraction, where the host offers it: why it cannot start now, and whether it can. */
   run: { unavailableReason: string | null; available: boolean; restartUnavailableReason?: string | null } | null
-  /** Pause, Resume, Retry and Stop for the latest Extraction, where the host offers them: whether a command is under
+  /** Pause, Resume, Retry and Stop for the displayed Extraction, where the host offers them: whether a command is under
    *  way, and why continuing waits (pending inputs) with what it continues with. */
   control: { busy: boolean; continueBlocked: string | null; continueDescription: string; pauseDescription: string } | null
   latest: {
@@ -211,7 +215,7 @@ function runDescription(input: GuideInput, rerun: boolean): string {
   return rerun ? `${what}. A new Extraction: the current results and your review stay saved.` : what
 }
 
-/** The latest Extraction while it can still go on: its progress and its controls, the chat being their only place. */
+/** The displayed Extraction while it can still go on: its progress and its controls, the chat being their only place. */
 function controlStep(input: GuideInput): StepCard | null {
   const { latest, control } = input
   if (!latest || !control || !(ACTIVE.has(latest.status) || latest.status === 'PAUSED' || latest.status === 'FAILED')) return null
@@ -297,7 +301,7 @@ export function reviewFollowing(input: GuideInput): ReviewFollowing | null {
 }
 
 function currentStep(input: GuideInput): StepCard | null {
-  // An older Extraction or revision shown read-only takes no schema step; a run is still the host's to allow. The
+  // A saved review or revision shown read-only takes no schema step; a run is still the host's to allow. The
   // open document's own run goes on before anything else; then the project's workflow leads, then this document.
   return (input.readOnly ? null : schemaStep(input)) ?? controlStep(input) ?? resultsReadyStep(input) ?? projectStep(input)
     ?? runStep(input)
@@ -326,8 +330,8 @@ function resultsReadyStep(input: GuideInput): StepCard | null {
 
 /**
  * What to extract, once a chat message asked for it (`requested`, ADR 0027): this document alone, or the project's
- * documents ticked here. Studio offers only what may run now: before the template's approval the project's documents
- * run as a pilot of at most PILOT_BATCH_SELECTION_LIMIT, after it as a batch; nothing runs while a batch does.
+ * documents ticked here. Before approval this offers a pilot of at most PILOT_BATCH_SELECTION_LIMIT. After
+ * approval it opens the project page for batch selection. Separate batches may include the same documents.
  */
 export function extractStep(input: GuideInput, request: number): StepCard {
   const { run, project } = input
@@ -365,7 +369,7 @@ export function extractStep(input: GuideInput, request: number): StepCard {
       }
       options.push({ action: 'pilot', label: 'Documents in this project · {n}', tone: 'positive', picks: true,
         hint: `Until the template is approved, try it on at most ${plural(PILOT_BATCH_SELECTION_LIMIT, 'document')}`,
-        disabled: !schemaExecutable || project.busy || summary.runningBatch !== null || blocker !== null || documents.length === 0 })
+        disabled: !schemaExecutable || project.busy || blocker !== null || documents.length === 0 })
     }
   }
   const blocked = options.every(({ disabled }) => disabled)
@@ -374,7 +378,7 @@ export function extractStep(input: GuideInput, request: number): StepCard {
     key: `extract:${request}`,
     title: 'Extract',
     question: 'Which documents should be extracted?',
-    notice: !blocked && blocker === null && emptyFieldsNotice === null ? undefined : project?.summary.runningBatch ? 'A batch extraction is running: wait for it to finish.'
+    notice: !blocked && blocker === null && emptyFieldsNotice === null ? undefined
       : blocker?.message ?? emptyFieldsNotice ?? run?.unavailableReason ?? 'Nothing can be extracted until the template is ready.',
     error: project?.error ?? undefined,
     picker,
@@ -435,13 +439,28 @@ function projectStep(input: GuideInput): StepCard | null {
   const { summary, documents, batches, currentDocumentId } = project
   const workflow = guidedWorkflow(summary)
   if (workflow.waiting) {
-    const running = (batches ?? []).filter(batchStoppable)
-    return { key: 'project-running', title: 'Batch extraction', notice: workflow.waiting, busy: true, error: project.error ?? undefined,
+    // A project can have several unfinished rounds, including on the same PDF.
+    // Prefer the opened round. Never let a stale card stop a different batch.
+    const pinned = project.roundId ?? project.runningBatchId
+    const running = (batches ?? []).filter(batch => (
+      (project.extractionSchemaId ? batch.extractionSchemaId === project.extractionSchemaId
+        : batch.schemaRevisionId === summary.currentSchemaRevisionId)
+      && (!pinned || batch.batchExtractionId === pinned) && batchStoppable(batch)
+    )).toSorted((a, b) => b.createdAt.localeCompare(a.createdAt))[0]
+    const notice = running ? guidedWorkflow({ ...summary, runningBatch: {
+      memberCount: running.members.length,
+      completedMemberCount: running.members.filter(m => ['COMPLETED', 'STOPPED', 'FAILED'].includes(m.executionStatus)).length,
+    } }).waiting : workflow.waiting
+    return { key: running ? `project-running:${running.batchExtractionId}` : 'project-running',
+      title: 'Batch extraction', notice: notice ?? undefined, busy: true, error: project.error ?? undefined,
+      detail: running ? [['Template', `${running.extractionSchemaName} · Template Revision ${running.schemaRevisionNumber}`],
+        ['Batch', running.batchExtractionId.slice(0, 8)]] : undefined,
       options: [
         // An approved template's batch is followed on the project page (ADR 0041); a trial round, here.
         ...summary.schemaStabilised ? [{ action: 'open-project', label: 'Open project page', tone: 'secondary' } as const] : [],
-        ...running.length === 0 ? [] : [{ action: 'stop-batch', label: 'Stop batch extraction', tone: 'danger', disabled: project.busy,
-          description: 'Stop every document still being extracted; finished ones keep their results' } as const]] }
+        ...!running ? [] : [{ action: 'stop-batch', label: 'Stop batch extraction', tone: 'danger', disabled: project.busy,
+          batchExtractionId: running.batchExtractionId,
+          description: 'Stop unfinished work in this batch only. Finished documents keep their results.' } as const]] }
   }
   const blocker = input.blocker ?? null
   const schemaReady = input.view === 'editing' && input.recordScope !== null && input.revision.id !== null
@@ -471,7 +490,7 @@ function projectStep(input: GuideInput): StepCard | null {
     if (!schemaReady && blocker === null) return null
     const initial = [currentDocumentId, ...documents.map(({ id }) => id).filter((id) => id !== currentDocumentId)]
       .filter((id) => documents.some((document) => document.id === id)).slice(0, 3)
-    const pilotDisabled = !schemaExecutable || project.busy || summary.runningBatch !== null || blocker !== null || documents.length === 0
+    const pilotDisabled = !schemaExecutable || project.busy || blocker !== null || documents.length === 0
     const pilotNotice = blocker?.message ?? (!hasFields ? 'Add at least one field before trying the template.' : undefined)
     return {
       key: `pilot:${input.revision.id ?? 'blocked'}`,
@@ -483,7 +502,8 @@ function projectStep(input: GuideInput): StepCard | null {
       picker: { documents, initial, limit: PILOT_BATCH_SELECTION_LIMIT },
       options: [
         { action: 'pilot', label: 'Try on {n}', tone: 'positive', picks: true, disabled: pilotDisabled },
-        ...(input.run ? [{ action: 'run', label: 'Only this document', hint: 'One Extraction here, without trying other documents', tone: 'secondary',
+        ...(input.run ? [{ action: 'run', label: input.latest ? RERUN_LABEL : 'Only this document',
+          hint: 'One Extraction here, without trying other documents', tone: 'secondary',
           disabled: !input.run.available || blocker !== null, description: runDescription(input, input.latest !== null) } as const] : []),
         ...viewTemplate(input),
         ...blockerOption(input, blocker),
@@ -492,12 +512,12 @@ function projectStep(input: GuideInput): StepCard | null {
     }
   }
   if (next.step === 'pilot')
-    // Every round's review counts, of an older template too, as the project page's count of results to review does.
+    // A round of an earlier revision still counts within the selected template.
     return reviewStep(input, project, () => true)
   if (next.step === 'approve') {
     const approve = { action: 'approve', label: next.label, disabled: project.busy || !revisionId || blocker !== null } as const
     // The server's phase turns to the approval at the pilot's first review: the round's review leads, with the approval
-    // beside it, since a member re-run since can never be reviewed.
+    // beside it, so other unreviewed runs need not block an approval.
     return reviewStep(input, project, (batch) => batch.schemaRevisionId === revisionId, { ...approve, tone: 'secondary' })
       ?? moreDocumentsStep(input, project, revisionId) ?? {
       // The approval asks whether the template is ready for the batch (ADR 0041); not yet, it is tried on more documents.
@@ -566,7 +586,7 @@ function moreDocumentsStep(input: GuideInput, project: ProjectGuideInput, revisi
   const upload: StepOption[] = project.canUpload ? [{ action: 'upload', label: 'Upload documents', tone: left.length > 0 ? 'secondary' : 'positive',
     disabled: project.uploading, description: 'Add PDFs to this project' }] : []
   if (left.length > 0) {
-    const pilotDisabled = !schemaExecutable || project.busy || project.summary.runningBatch !== null || blocker !== null
+    const pilotDisabled = !schemaExecutable || project.busy || blocker !== null
     const pilotNotice = blocker?.message ?? (input.revision.fieldCount === 0 ? 'Add at least one field before trying the template.' : undefined)
     return {
       key: `more-trial:${revisionId}`,
@@ -605,13 +625,21 @@ function moreDocumentsStep(input: GuideInput, project: ProjectGuideInput, revisi
 function reviewStep(input: GuideInput, project: ProjectGuideInput, counts: (run: { schemaRevisionId: string }) => boolean,
   also?: StepOption): StepCard | null {
   if (project.batches === null) return null
-  // Only the Extraction a document shows, its newest, can be reviewed: this document's is the one open here.
+  // "Open Results" acts on this view. A different extraction must be opened by its own ID.
   const shown = (sourceDocumentId: string, extractionId: string) => sourceDocumentId === project.currentDocumentId && input.latest
     ? input.latest.extractionId === extractionId : project.latest?.newest.includes(extractionId) ?? true
-  const waiting = (member: BatchExtractionMember) => reviewableMember(member) && !member.currentReview && shown(member.sourceDocumentId, member.extractionId)
-  const opened = project.batches.find((batch) => batch.batchExtractionId === project.roundId)
+  const rounds = project.extractionSchemaId
+    ? project.batches.filter(batch => batch.extractionSchemaId === project.extractionSchemaId)
+    : project.batches
+  const opened = rounds.find((batch) => batch.batchExtractionId === project.roundId)
+  // Inside an explicitly opened round, the next-document link names the exact extraction,
+  // even when a newer run has since become the document's default.
+  const waiting = (member: BatchExtractionMember) => reviewableMember(member) && !member.currentReview && (
+    shown(member.sourceDocumentId, member.extractionId)
+    || (member.sourceDocumentId !== project.currentDocumentId && opened?.members.includes(member))
+  )
   const round = opened && counts(opened) && opened.members.some(waiting) ? opened
-    : project.batches.filter(counts).toSorted((left, right) => right.createdAt.localeCompare(left.createdAt))
+    : rounds.filter(counts).toSorted((left, right) => right.createdAt.localeCompare(left.createdAt))
       .find((batch) => batch.members.some(waiting))
   const queue = [...(round?.members ?? []).map((member) => ({ ...member, batchExtractionId: round!.batchExtractionId as string | null, waits: waiting(member) })),
     // A run alone of an older template is its document's to run again, not to review.
@@ -630,8 +658,7 @@ function reviewStep(input: GuideInput, project: ProjectGuideInput, counts: (run:
   // The round says whether it was a trial; a document run alone is one before the template's approval.
   const trial = round?.trial ?? !project.summary.schemaStabilised
   const title = trial ? 'Review the trial results' : 'Review results'
-  // A member whose document was run again since is that run's to review, never this round's progress.
-  const progress = round && batchExtractionProgress(currentBatch(round, project.latest ? new Set(project.latest.newest) : null))
+  const progress = round && batchExtractionProgress(round)
   const detail: [string, string][] | undefined = progress && [['Progress', `${progress.reviewed} of ${plural(progress.reviewable, 'document')} reviewed`]]
   const mine = queue.filter(({ sourceDocumentId }) => sourceDocumentId === project.currentDocumentId)
   const here = mine.find(({ waits }) => waits) ?? mine[0]

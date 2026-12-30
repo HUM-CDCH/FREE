@@ -13,6 +13,7 @@ import {
 
 import {
   DEMO_PROJECT_ID,
+  DEMO_REPRESENTATION_ID,
   projectContextFixture,
 } from './project_contexts.fixture.js'
 import {
@@ -104,6 +105,7 @@ describe('Project Context routes', () => {
         {
           name: 'Beretning_Elmbrooke_8_13.pdf',
           pageCount: parsedDocument.page_count,
+          sourceRepresentationRevisionId: DEMO_REPRESENTATION_ID,
         },
       ],
     })

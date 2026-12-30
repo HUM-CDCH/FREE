@@ -195,8 +195,8 @@ export async function createBatchSchemaSuggestion(
  *  suggestion spec). `separator` splits a column header into a nested
  *  path when given (e.g. "." groups `measurement.temperature` under a
  *  `measurement` object); omit it to keep every column flat. Every field
- *  is a plain `string` — the upload read the header row alone, so there
- *  are no cell values to guess a type from. */
+ *  is a plain `string`. The suggestion reads only headers. Uploaded rows
+ *  are stored separately for evaluation. */
 export function createSpreadsheetBatchSchemaSuggestion(
   projectContextId: string,
   separator?: string,
@@ -271,8 +271,10 @@ export async function getCurrentProjectSpreadsheet(
 export async function listBatchSchemaSuggestions(
   projectContextId: string,
   signal?: AbortSignal,
+  documentsOnly = false,
 ): Promise<BatchSchemaSuggestion[]> {
   const query = new URLSearchParams({ projectContextId })
+  if (documentsOnly) query.set('documentsOnly', '1')
   return batchSchemaSuggestionListResponseSchema.parse(
     await read(`/api/batch-schema-suggestions?${query}`, { signal }),
   ).batchSchemaSuggestions

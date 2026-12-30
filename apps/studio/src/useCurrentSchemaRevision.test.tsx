@@ -467,6 +467,50 @@ describe('Issue #491 disposal barrier, prop sync, and focus hub integration', ()
     expect(readReleased).toBe(true)
   })
 
+  it.each(['cancel', 'save', 'discard proposal'] as const)('adopts the requested template after %s on the old one', async action => {
+    const a = revision(1)
+    const b = { ...revision(3, 'Template B.'), extractionSchemaId: '66666666-6666-4666-8666-666666666666' }
+    const hook = renderHook((initial: AcknowledgedSchemaRevision) => useDurableCurrentSchemaRevision(scope(initial)),
+      { initialProps: a })
+    const editor = hook.result.current
+    const saved = Promise.withResolvers<AcknowledgedSchemaRevision>()
+    vi.mocked(revisions.appendSchemaRevision).mockReturnValue(saved.promise as never)
+    const finish = action === 'discard proposal'
+      ? editor.markProposal().release
+      : (() => {
+          const base = editor.snapshot().draft!
+          const input = editor.beginInput('description', 'Edited A.', recordDescription => ({ ...base, recordDescription }))
+          return () => { if (action === 'save') input.save(); else input.cancel() }
+        })()
+    hook.rerender(b)
+    expect(editor.snapshot().extractionSchemaId).toBe(SCHEMA_ID)
+    await act(async () => { finish() })
+    if (action === 'save') {
+      expect(editor.snapshot().extractionSchemaId).toBe(SCHEMA_ID)
+      const pending = editor.flush()
+      saved.resolve(revision(2, 'Edited A.'))
+      await act(async () => { await pending })
+      expect(vi.mocked(revisions.appendSchemaRevision).mock.calls[0]?.[1]).toBe(SCHEMA_ID)
+    }
+    expect(editor.snapshot()).toMatchObject({
+      extractionSchemaId: b.extractionSchemaId, extractableSchemaRevisionId: b.schemaRevisionId,
+      draft: { recordDescription: 'Template B.' },
+    })
+  })
+
+  it('cancels a deferred template switch when the original template is reopened', async () => {
+    const a = revision(1)
+    const b = { ...revision(3), extractionSchemaId: '66666666-6666-4666-8666-666666666666' }
+    const hook = renderHook((initial: AcknowledgedSchemaRevision) => useDurableCurrentSchemaRevision(scope(initial)),
+      { initialProps: a })
+    const editor = hook.result.current
+    const handle = editor.markProposal()
+    hook.rerender(b)
+    hook.rerender(a)
+    await act(async () => handle.release())
+    expect(editor.snapshot().extractionSchemaId).toBe(SCHEMA_ID)
+  })
+
   it('reconciles meaningful extractionSchema prop transitions and ignores null -> null re-renders', () => {
     const rev1 = { ...revision(1), name: 'Initial Template' }
     const rev2 = { ...revision(2, 'Updated from reopen.'), name: 'Renamed Template' }

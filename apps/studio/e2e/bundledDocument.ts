@@ -27,7 +27,7 @@ export async function routeBundledDocument(page: Page): Promise<void> {
   const reopen = createGetDocumentReopen(store, emptyExtractions)
   await page.route('**/api/project-contexts**', async (route) => {
     const request = new Request(route.request().url())
-    const response = await (request.url.endsWith('/reopen')
+    const response = await (new URL(request.url).pathname.endsWith('/reopen')
       ? reopen(request)
       : projectContexts(request))
     await route.fulfill({

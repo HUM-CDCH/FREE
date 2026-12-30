@@ -54,8 +54,18 @@ test('an admitted upload survives a Studio kill, stays on the page, and publishe
   await page.goto(e2eStudioPath(`/projects/${project}`))
   await expect(page.getByRole('region', { name: 'Project' }).getByText('restart.pdf', { exact: true })).toBeVisible()
 
+  const projectUrl = page.url()
+  const originalPage = await page.evaluate(() => performance.timeOrigin)
   await killStudio()
-  await page.reload()
+  // Vite can already be reloading on reconnect. A simultaneous manual reload
+  // aborts one of the navigations. Require a fresh document at the same URL.
+  await expect(async () => {
+    if (await page.evaluate(() => performance.timeOrigin) === originalPage) {
+      await page.reload({ waitUntil: 'commit' })
+    }
+    expect(page.url()).toBe(projectUrl)
+    expect(await page.evaluate(() => performance.timeOrigin)).not.toBe(originalPage)
+  }).toPass({ timeout: 30_000 })
   await expect(page.getByRole('region', { name: 'Project' }).getByText('restart.pdf', { exact: true })).toBeVisible({ timeout: 30_000 })
   for (const work of await heldConversions()) await standIn!.answer(work.workflowId, { convert: 'auto' })
 

@@ -162,6 +162,30 @@ export function selectedRoute(routes: ModelConfig['routes'], key: RouteKey, defa
     : routes.interaction ?? defaultRoute
 }
 
+export type ChatRecipients = Readonly<{ assistant: string | null; template: string | null }>
+
+/** Resolve the same two public destinations for the composer and the provider. Display names
+ * may change freely. A different connection, endpoint, model or key policy requires a fresh click. */
+export function chatRecipients(config: ModelConfig, deployment?: DeploymentModels) {
+  const recipient = (key: RouteKey) => {
+    const route = selectedRoute(config.routes, key, deployment?.defaultRoute ?? null)
+    if (!route) return null
+    const connection = [...config.connections, ...(deployment?.connections ?? [])].find(c => c.id === route.connectionId)
+    if (!connection) return null
+    return {
+      label: `${connection.name} · ${route.modelId} (${connection.provider})`,
+      binding: [connection.id, connection.provider, connection.baseUrl, connection.hasKey, route.modelId],
+    }
+  }
+  const assistant = recipient('interaction')
+  const template = recipient('schemaSuggestion')
+  return {
+    assistant: assistant?.label ?? null,
+    template: template?.label ?? null,
+    binding: JSON.stringify([assistant?.binding ?? null, template?.binding ?? null]),
+  }
+}
+
 export function apiBaseIssue(value: string): string | null {
   if (value.trim() !== value) return 'API base must not have surrounding whitespace.'
   if (/\p{Cc}/u.test(value)) return 'API base must not contain control characters.'

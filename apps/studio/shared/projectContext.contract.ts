@@ -58,13 +58,17 @@ export const projectContextActivitySummarySchema = z
     extractionCount: nonNegativeCount,
     extractedSourceDocumentCount: nonNegativeCount,
     reviewedSourceDocumentCount: nonNegativeCount,
+    /** Documents with a finalized cut on this revision, even if a newer result needs review. */
+    exportableSourceDocumentCount: nonNegativeCount.optional(),
+    /** Whether any revision of this same template has already been approved. */
+    hasStabilisedSibling: z.boolean().optional(),
     staleSourceDocumentCount: nonNegativeCount,
     /** Source Documents whose latest Extraction is missing, on another revision than the current one, or stale. */
     pendingExtractionSourceDocumentCount: nonNegativeCount,
     currentSchemaRevisionId: canonicalUuidSchema.nullable(),
     /** The Current Schema Revision is approved for Batch Extraction. */
     schemaStabilised: z.boolean(),
-    /** The Current Schema Revision has a reviewed Extraction: it has been piloted. */
+    /** The revision qualifies for approval through a reviewed pilot or earlier approval. */
     currentSchemaRevisionReviewed: z.boolean(),
     lastActivityAt: timestamp,
     runningBatch: z
@@ -82,6 +86,12 @@ export const projectContextListItemSchema = projectContextSummarySchema
   .extend({
     sourceDocumentCount: z.number().int().nonnegative(),
     summary: projectContextActivitySummarySchema,
+    templateSummaries: z.array(z.strictObject({
+      extractionSchemaId: canonicalUuidSchema,
+      name: z.string(),
+      revisionNumber: z.number().int().positive(),
+      summary: projectContextActivitySummarySchema,
+    })).optional(),
   })
   .strict()
 export const sourceDocumentSummarySchema = z
@@ -92,7 +102,10 @@ export const sourceDocumentSummarySchema = z
   })
   .strict()
 const projectContextSourceDocumentSchema = sourceDocumentSummarySchema
-  .extend({ pageCount: z.number().int().positive().nullable() })
+  .extend({
+    pageCount: z.number().int().positive().nullable(),
+    sourceRepresentationRevisionId: canonicalUuidSchema.optional(),
+  })
   .strict()
 export const projectContextWriteRequestSchema = z
   .object({ name: projectContextNameSchema })
@@ -217,7 +230,9 @@ export const documentReopenResponseSchema = z
       .nullable(),
     latestAttempt: reopenedExtractionSchema.nullable(),
     latestReviewed: reopenedExtractionSchema.nullable(),
-    /** The Extraction the document opens on without a routed one: the newest on its current Source Representation. */
+    /** Newest attempt across templates on the current Source Representation. Guards single-run admission. */
     newestAttempt: reopenedExtractionSchema.nullable(),
+    /** When History pins an older run, "Open latest" follows that run's template. */
+    newestTemplateExtractionId: canonicalUuidSchema.optional(),
   })
   .strict()

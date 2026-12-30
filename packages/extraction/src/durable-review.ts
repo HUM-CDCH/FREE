@@ -79,7 +79,7 @@ export function reviewComplete(
   })
 }
 
-type Revision = { schemaRevisionId: string; revisionNumber: number }
+type Revision = { schemaRevisionId: string; revisionNumber: number; templateName?: string }
 
 export function historyRevisions(
   head: { selectionId: string; pendingSelectionId?: string | null },
@@ -114,12 +114,12 @@ export function valueHistoryWindow<T>(shown: readonly T[], anchor: string, revis
 
 /** Pass the latest whole-value decision only. Cell decisions never approve a historical reading (ADR 0049). */
 export function historyReading(
-  value: DurableValue, revisionNumber: number, whole: ReviewCorrection | null, legacyMatch = false,
+  value: DurableValue, revisionNumber: number, whole: ReviewCorrection | null, legacyMatch = false, templateName?: string,
 ) {
   const { correction, correctionCompatibility } = reviewProjection(whole, value, legacyMatch)
   const decision = correction?.decision
   return {
-    schemaRevision: { schemaRevisionId: value.schemaRevisionId, revisionNumber },
+    schemaRevision: { schemaRevisionId: value.schemaRevisionId, revisionNumber, ...(templateName ? { templateName } : {}) },
     node: value.node,
     processing: value.processing,
     modelValue: value.modelValue,
@@ -179,11 +179,12 @@ export function projectReviewPage<C extends ReviewCorrection>(
 
 export function countReviews(values: readonly {
   processing: string
+  lineage?: unknown
   correction?: { decision: { action: string } } | null
 }[]) {
   const reviewCounts = { required: 0, approved: 0, edited: 0, rejected: 0, toCheck: 0 }
   for (const value of values) {
-    if (value.processing !== 'saved') continue
+    if (value.processing !== 'saved' || isRetiredNativePlaceholder(value)) continue
     reviewCounts.required++
     switch (value.correction?.decision.action) {
       case 'APPROVED': reviewCounts.approved++; break

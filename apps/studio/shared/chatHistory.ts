@@ -1,5 +1,8 @@
 import type { ChatHistory } from './schemaChat.contract.js'
 
+/** Maximum length of a single chat entry in the composer, on the wire and in storage. */
+export const PROJECT_CHAT_TEXT_LIMIT = 20_000
+
 /** The conversation a request's model reads: at most this many characters of the latest messages… */
 export const HISTORY_CHARACTER_BUDGET = 24_000
 /** …and at most this many messages, well under the server's cap. */

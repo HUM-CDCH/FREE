@@ -52,8 +52,10 @@ type RightRailProps = {
   onViewChange: (view: RailView) => void
   schema: SchemaEditorController
   onGenerateInstructions?: (instruction: string) => void
+  pendingTemplate?: string
   onClearDraft: () => void | Promise<void>
   extraction: ExtractionController
+  onOpenBlockingExtraction?: () => void
   inspection: ExtractionInspection
   /** The latest Extraction's reader: the banner reports its connection once admission is settled. */
   latestReader?: DurableReader | null
@@ -62,6 +64,7 @@ type RightRailProps = {
   /** Why the tab strip's Run cannot start now (its disabled title); Results' empty state says it. */
   runUnavailableReason?: string | null
   sourceDocumentName: string
+  recipients?: (NonNullable<RailChatProps['recipients']> & { binding: string }) | null
   /** The open project, whose chat this is. */
   projectName?: string | null
   sourceRepresentationId: string
@@ -87,7 +90,7 @@ type RightRailProps = {
   onReviewFinalized?:()=>void
   /** Run extraction from the chat's step, where the workspace offers it. */
   run?: { start: () => void; available: boolean; restartUnavailableReason?: string | null } | null
-  /** The latest Extraction's commands, which the chat's step offers while it can go on. */
+  /** Commands for the extraction displayed in Results. */
   control?: { command: (action: 'pause' | 'resume' | 'retry' | 'stop') => void; busy: boolean } | null
   /** The project's workflow, which the chat's steps lead. */
   project?: RailChatProps['project']
@@ -117,8 +120,11 @@ function RightRail({
   onViewChange,
   schema,
   onGenerateInstructions,
+  pendingTemplate,
+  recipients,
   onClearDraft,
   extraction,
+  onOpenBlockingExtraction,
   inspection,
   latestReader = null,
   currentSchemaRevision,
@@ -161,13 +167,8 @@ function RightRail({
   const statusError = extraction.monitorError ?? latestReading?.error ?? null
 
   // The schema chat lives with the rail, under every tab, so its conversation and next step follow the researcher.
-  const chat = useSchemaChat({ schema, sourceRepresentationId, scope: chatScope })
+  const chat = useSchemaChat({ schema, sourceRepresentationId, scope: chatScope, expectedModels: recipients?.binding })
   const latestAttempt = extraction.attempt
-  const latestPage = latestReading?.latestPage?.extractionId === latestAttempt?.extractionId ? latestReading?.latestPage ?? null : null
-  const latestModel = useMemo(() => latestPage ? durableRailModel(latestPage, null) : null, [latestPage])
-  const latestStatus = latestReading?.state && latestModel && latestAttempt
-    ? statusLine(latestReading.state, latestModel, latestAttempt.strategy === 'ARTICLE', latestPage ? reviewState(latestPage) === 'reviewed' : false)
-    : null
   const schemaSnap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const shown = inspection.attempt ?? extraction.attempt
   const shownReader = inspection.reader
@@ -178,8 +179,9 @@ function RightRail({
   // R23-4: Explicit reset nonce so requesting a live (or different) cut of the already-displayed
   // extraction from Compare remounts DurableResults and clears any local History cut override.
   const [resultsResetNonce, setResultsResetNonce] = useState(0)
-  const { activeDisplayedCut, handleDisplayedCut, localHistoricalCutReadOnly, shownReadOnly, routeCutKey, shownCut } = useDisplayedReview({
+  const { activeDisplayedCut, handleDisplayedCut, localHistoricalCutReadOnly, shownReadOnly, resultsKey, shownCut } = useDisplayedReview({
     extractionId: shownExtractionId, initialCut: inspection.cut, readOnly: inspection.readOnly, nonce: resultsResetNonce,
+    onLive: next => onOpenExtraction?.(next.extractionId),
   })
   const shownPage = shownReading?.latestPage?.extractionId === shownExtractionId
     ? shownReading.latestPage
@@ -223,13 +225,16 @@ function RightRail({
   })
   const activeCompareRequest = controlledCompareRequest !== undefined ? controlledCompareRequest : compareRequest
   const { corrections, proposed } = useRailCorrections({
-    chat, view: activeView, onView: handleViewChange, target: correctionTarget,
+    chat, view: activeView, onView: handleViewChange, target: correctionTarget, expectedModels: recipients?.binding,
     document: chatScope ? { sourceDocumentId: chatScope.sourceDocumentId, name: chatScope.name } : null,
     onSaved: useCallback(() => { void shownReader?.refresh() }, [shownReader]),
   })
   // Text typed for a cell outlives Results, which is mounted anew for each review cut (its key below).
   const [cellDrafts] = useState(createCellDrafts)
-  const resultCount = shown && shown.extractionId === latestAttempt?.extractionId ? latestPage?.total : undefined
+  const shownModel = useMemo(() => shownPage ? durableRailModel(shownPage, null) : null, [shownPage])
+  const shownStatus = shownReading?.state && shownModel && shownPage && shown
+    ? statusLine(shownReading.state, shownModel, shown.strategy === 'ARTICLE', reviewState(shownPage) === 'reviewed')
+    : null
 
   return (
     <DocumentRail
@@ -246,27 +251,36 @@ function RightRail({
         <button type="button" className={`${iconButtonClass} w-auto px-1.5 text-overline font-bold uppercase`} title="Evidence" aria-label="Evidence"
           onClick={() => handleViewChange('evidence')}>Ev{parsedDocument ? ` ${parsedDocument.evidence_index.anchors.length}` : ''}</button>
       ) : undefined}
-      workflow={{ shown, resultCount }}
+      workflow={{ shown, resultCount: shownPage?.total }}
       template={{ schema, onClearDraft, sourceDocumentName, sourceRepresentationId, schemaName, onRenameSchema, recordScope }}
       guidance={{
-        chat, corrections, readOnly: shownReadOnly,
-        onGenerate: shownReadOnly ? undefined : onGenerateInstructions,
+        chat, corrections, readOnly: shownReadOnly || !!pendingTemplate, recipients,
+        readOnlyReason: pendingTemplate ? 'Finish the previous template edit to continue in chat.' : undefined,
+        onGenerate: shownReadOnly || (recipients !== undefined && !recipients?.template) ? undefined : onGenerateInstructions,
         run: localHistoricalCutReadOnly ? null : run && { ...run, unavailableReason: runUnavailableReason ?? null },
         control: localHistoricalCutReadOnly ? null : control && (() => {
-          const { blocked, description } = continuation(latestReading?.state)
+          const { blocked, description } = continuation(shownReading?.state)
           return { ...control, continueBlocked: blocked, continueDescription: description, pauseDescription: PAUSE_DESCRIPTION }
         })(),
-        latest: latestAttempt ? {
-          extractionId: latestAttempt.extractionId,
-          previousExtractionId,
-          schemaRevisionId: latestAttempt.schemaRevisionId,
-          status: latestAttempt.executionStatus,
-          progress: latestStatus && `${latestStatus.word} ${latestStatus.rest}`.trim(),
-          toCheck: latestModel?.counts.toCheck ?? null,
+        monitored: latestAttempt && { extractionId: latestAttempt.extractionId, status: latestAttempt.executionStatus },
+        latest: shown ? {
+          extractionId: shown.extractionId,
+          previousExtractionId: shown.extractionId === latestAttempt?.extractionId ? previousExtractionId : null,
+          schemaRevisionId: shown.schemaRevisionId,
+          status: shown.extractionId === latestAttempt?.extractionId ? shown.executionStatus : shownReading?.state?.status ?? shown.executionStatus,
+          progress: shownStatus && `${shownStatus.word} ${shownStatus.rest}`.trim(),
+          toCheck: shownModel?.counts.toCheck ?? null,
         } : null,
         project: localHistoricalCutReadOnly ? null : project,
       }}
       alerts={<>
+        {pendingTemplate && <p role="status" className="border-b border-line px-3 py-2 text-compact">
+          Finish or cancel the open edit or proposal on {schemaName ?? 'the previous template'} to switch to {pendingTemplate}.
+        </p>}
+        {open && onOpenBlockingExtraction && <div className="flex flex-col items-start gap-2 border-b border-line px-3 py-3 text-compact">
+          <p role="status">{runUnavailableReason}</p>
+          <Button onClick={onOpenBlockingExtraction}>Open other extraction</Button>
+        </div>}
         {/* Status belongs to the latest run, including an unanswered re-run while prior results remain visible. Mounted only
             while open, so expanding announces its alert. */}
         {open&&shown&&(extraction.admitting||extraction.retryAdmission)&&<p role="status" className="m-0 shrink-0 border-b border-line px-3 py-2 text-compact text-ink-muted">A new extraction has not been acknowledged yet. These are previous results.</p>}
@@ -286,7 +300,7 @@ function RightRail({
       resultsMenuItems={resultsMenuItems}
       results={shown ? ({ headerSlot, historySlot, nextReview }) => (
         <DurableResults
-          key={`${shown.extractionId}:${routeCutKey}:${resultsResetNonce}`}
+          key={resultsKey}
           attempt={shown}
           reader={inspection.reader}
           connectionShown={inspection.reader === latestReader}

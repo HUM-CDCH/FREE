@@ -61,6 +61,13 @@ describe('GET /api/extraction-schemas', () => {
     ])
     expect(JSON.stringify(body)).not.toContain('schemaTree')
     expect(fixture.listExtractionSchemas).toHaveBeenCalledWith(PROJECT, 10)
+    const page = (offset: string) => fixture.GET(
+      new Request(`http://test/api/extraction-schemas?projectContextId=${PROJECT}&limit=10&offset=${offset}`),
+    )
+    expect((await page('20')).status).toBe(200)
+    expect(fixture.listExtractionSchemas).toHaveBeenLastCalledWith(PROJECT, 10, 20)
+    for (const offset of ['-1', '1.2', '', '2147483648']) expect((await page(offset)).status).toBe(422)
+    expect(fixture.listExtractionSchemas).toHaveBeenCalledTimes(2)
   })
 
   it('validates the project and limit, distinguishes missing projects, and sanitizes failures', async () => {
@@ -92,6 +99,19 @@ describe('POST /api/extraction-schemas', () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     })
+
+  it('rejects a template beyond the 4 MiB UTF-8 budget before persistence', async () => {
+    const createExtractionSchema = vi.fn(async () => null)
+    const POST = createPostExtractionSchema({ createExtractionSchema })
+    const response = await POST(request({
+      projectContextId: PROJECT,
+      ...definition,
+      schemaNodes: [{ ...definition.schemaNodes[0], description: 'é'.repeat(2 * 1024 * 1024) }],
+    }))
+    expect(response.status).toBe(413)
+    expect(await response.text()).toContain('4 MiB')
+    expect(createExtractionSchema).not.toHaveBeenCalled()
+  })
 
   it.each([undefined, '  Workbook name  '])('creates revision 1 with an optional initial name (%s)', async (name) => {
     const createExtractionSchema = vi.fn(async (_project: string, tree: unknown) => ({

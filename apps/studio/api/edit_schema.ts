@@ -7,9 +7,10 @@ import {
   parseFormRequest,
 } from './_http.js'
 import { json, parseTemperature } from './_http.js'
-import { awaitOperation, startOrJoinOperation, type ModelOperationClient } from './_model_operation.js'
+import { awaitOperation, expectedModelRoutes, startOrJoinOperation, type ModelOperationClient } from './_model_operation.js'
 import {
   formChatHistory,
+  formChatMessage,
   formChatOffer,
   formChatWhere,
   formContextIdentity,
@@ -31,6 +32,7 @@ const FIELDS = [
   'results',
   'direct',
   'temperature',
+  'expected_models',
 ] as const
 
 type EditSchemaStore = Pick<
@@ -51,9 +53,7 @@ export function createPostEditSchema(
     try {
       const form = await parseFormRequest(request)
       assertFormFields(form, FIELDS)
-      const instruction = form.get('instruction')
-      if (typeof instruction !== 'string' || !instruction.trim())
-        throw new ApiError(400, 'invalid_request', 'instruction is required')
+      const instruction = formChatMessage(form, 'instruction')
       const projectContextId = formContextIdentity(form, 'project_context_id')
       const extractionSchemaId = formContextIdentity(form, 'extraction_schema_id')
       const schemaRevisionId = formContextIdentity(form, 'schema_revision_id')
@@ -69,12 +69,13 @@ export function createPostEditSchema(
       const where = formChatWhere(form)
       const input: SchemaEditInput = {
         operationId,
+        ...expectedModelRoutes(form),
         owner: store.researcherAccountId,
         projectContextId,
         extractionSchemaId,
         baseSchemaRevisionId: schemaRevisionId,
         sourceRepresentationRevisionId,
-        instruction: instruction.trim(),
+        instruction,
         history: formChatHistory(form),
         offer: formChatOffer(form),
         // Where the message was said (ADR 0040): only when the page names it.

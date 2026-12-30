@@ -21,7 +21,17 @@ fn ticket_excludes_internal_files_and_paths_and_is_consumed_once() {
         fs::write(path, b"%PDF-1.6").unwrap();
     }
     let tickets = archive.offer(&[private, source.clone(), other]);
-    assert_eq!(tickets, json!([{"name":"Atlante à.PDF","ticket":1}]));
+    assert_eq!(
+        tickets,
+        json!({
+            "selected": 3,
+            "files": [{"name": "Atlante à.PDF", "ticket": 1}],
+            "rejected": [
+                {"position": 1, "reason": "unavailable"},
+                {"position": 3, "reason": "not_pdf"}
+            ]
+        })
+    );
     assert_eq!(archive.consume(1).unwrap(), source.canonicalize().unwrap());
     assert!(archive.consume(1).is_err());
 
@@ -31,8 +41,8 @@ fn ticket_excludes_internal_files_and_paths_and_is_consumed_once() {
     fs::write(&multi_a, b"%PDF-1.6").unwrap();
     fs::write(&multi_b, b"%PDF-1.6").unwrap();
     let offered_multi = archive.offer(&[multi_a.clone(), multi_b.clone()]);
-    let ta = offered_multi[0]["ticket"].as_u64().unwrap();
-    let tb = offered_multi[1]["ticket"].as_u64().unwrap();
+    let ta = offered_multi["files"][0]["ticket"].as_u64().unwrap();
+    let tb = offered_multi["files"][1]["ticket"].as_u64().unwrap();
     assert!(archive.consume_many(&[ta, ta]).is_err());
     assert!(archive.consume_many(&[ta, 999_999]).is_err());
     let consumed = archive.consume_many(&[ta, tb]).unwrap();
@@ -46,7 +56,7 @@ fn ticket_excludes_internal_files_and_paths_and_is_consumed_once() {
     assert!(archive.consume(ta).is_err());
     assert!(archive.consume(tb).is_err());
     let latest = archive.offer(&vec![source; LIMIT]);
-    let first = latest[0]["ticket"].as_u64().unwrap();
+    let first = latest["files"][0]["ticket"].as_u64().unwrap();
     let extra = dir.path().join("another.pdf");
     fs::write(&extra, b"%PDF-1.6").unwrap();
     archive.offer(&[extra]);
@@ -60,6 +70,66 @@ fn ticket_excludes_internal_files_and_paths_and_is_consumed_once() {
         .unwrap()
         .0 -= TTL;
     assert!(archive.consume(first + 1).is_err());
+}
+
+#[test]
+fn pdf_selection_is_complete_or_refused_without_evicting_any_existing_ticket() {
+    let dir = tempdir().unwrap();
+    let archive = Archive::open(dir.path().join("archive")).unwrap();
+    let paths = (1..=257)
+        .map(|i| {
+            let path = dir.path().join(format!("document-{i}.pdf"));
+            fs::write(&path, b"%PDF-1.6").unwrap();
+            path
+        })
+        .collect::<Vec<_>>();
+    for size in [255, 256] {
+        let selection = archive.offer(&paths[..size]);
+        assert_eq!(selection["selected"], size);
+        assert_eq!(selection["files"].as_array().unwrap().len(), size);
+        assert_eq!(selection["rejected"], json!([]));
+        assert_eq!(
+            selection["files"][size - 1]["name"],
+            format!("document-{size}.pdf")
+        );
+        let first = selection["files"][0]["ticket"].as_u64().unwrap();
+        assert_eq!(
+            archive.offer(&paths),
+            json!({"selected": 257, "files": [], "rejected": [], "limit": 256})
+        );
+        assert_eq!(archive.tickets.lock().unwrap().files.len(), size);
+        assert_eq!(
+            archive.consume(first).unwrap(),
+            paths[0].canonicalize().unwrap()
+        );
+        archive.tickets.lock().unwrap().files.clear();
+    }
+}
+
+#[test]
+fn pdf_selection_reports_positions_and_counts_unicode_scalars_including_the_extension() {
+    let dir = tempdir().unwrap();
+    let archive = Archive::open(dir.path().join("archive")).unwrap();
+    let pdf = |n: usize| {
+        let path = dir.path().join(format!("📄{}.pdf", "x".repeat(n - 5)));
+        fs::write(&path, b"%PDF-1.6").unwrap();
+        path
+    };
+    let mixed = archive.offer(&[pdf(181), PathBuf::new(), pdf(180)]);
+    assert_eq!(mixed["selected"], 3);
+    assert_eq!(mixed["files"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        mixed["files"][0]["name"].as_str().unwrap().chars().count(),
+        180
+    );
+    assert_eq!(
+        mixed["rejected"],
+        json!([
+            {"position": 1, "reason": "filename_too_long"},
+            {"position": 2, "reason": "unavailable"}
+        ])
+    );
+    assert_eq!(archive.tickets.lock().unwrap().files.len(), 1);
 }
 
 #[test]
@@ -195,6 +265,7 @@ fn operations() {
         "compareBatchExtractions",
         "listProjectPins",
         "toggleProjectPin",
+        "selectProjectTemplate",
         "deleteSourceDocument",
         "listSourceIngestions",
         "retrySourceIngestion",

@@ -3,6 +3,19 @@ import type { ScalarFieldType } from 'extraction/allowed-values'
 
 export const IMPORT_LIMITS = { compressed: 5 * 1024 * 1024, expanded: 25 * 1024 * 1024, columns: 200, rows: 5000, cell: 64 * 1024 } as const
 
+// A project sheet is a table, separate from a codebook preview. Bound its actual
+// volume independently of its shape and allow sparse addresses up to Excel's edge.
+export const PROJECT_SHEET_LIMITS = {
+  ...IMPORT_LIMITS,
+  rows: 1_048_575, // The first row supplies headers.
+  columns: 16_384,
+  cells: 1_000_000,
+} as const
+
+export function compressedWorkbookLimitMessage(bytes: number) {
+  return `Workbook exceeds 5 MiB compressed input. File size is ${bytes.toLocaleString('en-US')} bytes.`
+}
+
 export type ImportColumn = {
   id: string; column: number; name: string; type: ScalarFieldType; include: boolean
 }

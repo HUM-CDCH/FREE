@@ -34,7 +34,7 @@ import {
   type ExtractionMethodIntent,
 } from './extraction-method.js'
 import { documentAttempts } from './postgres-attempts.js'
-import { batchSelectionId, readBatchForResearcher, snapshot } from './postgres-batches.js'
+import { batchSelectionId, newestEqualBatch, readBatchForResearcher, snapshot } from './postgres-batches.js'
 import { ownsResearcherExtraction } from './postgres-ownership.js'
 import { refuseRecordScope, storedRecordScope } from './record-scope.js'
 import { type RecordScope } from './schema.js'
@@ -290,12 +290,13 @@ export async function admitBatchExtraction(
     input.repetition === 'create-new' ? randomUUID() : batchSelectionId({ ...input, method })
   const selected = canonicalIds(input.sourceDocumentIds)
   /** An equal selection committed first: it answers this request when it is this selection with this method. */
+  let replayId = batchExtractionId
   const replayedBatch = async (error?: unknown): Promise<ScheduleBatchResult> => {
     const batch = await readBatchForResearcher(
       database,
       researcherAccountId,
       input.projectContextId,
-      batchExtractionId,
+      replayId,
     )
     if (
       !batch ||
@@ -330,7 +331,15 @@ export async function admitBatchExtraction(
         new Set(input.sourceDocumentIds).size !== input.sourceDocumentIds.length
       )
         return 'invalid' as const
-      // An equal selection already admitted replays before today's settings are consulted.
+      // Resolve both ordinary and explicit repeats before consulting today's settings.
+      if (input.repetition !== 'create-new') {
+        const previous = await newestEqualBatch(orm, { ...input, method })
+        if (previous) {
+          replayId = previous
+          return 'existing' as const
+        }
+      }
+      // A spent deterministic identity must never silently dispatch more work.
       if (await orm.public.BatchExtraction.select('id').first({ id: batchExtractionId }))
         return 'existing' as const
       const schema =

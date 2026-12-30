@@ -10,6 +10,7 @@ import {
 import {
   PROJECT_CONTEXT_NAME_LIMIT,
   type ResearcherProjectStore,
+  type ProjectContextActivitySummary,
 } from '../../../packages/db/src/project-store.js'
 import {
   canonicalPackageStore,
@@ -56,32 +57,30 @@ type ReadArtifact = (
   artifact: 'source',
 ) => Promise<CanonicalArtifactRead>
 
-async function sourceDocumentPageCount(
+/** The same snapshot provides the PDF revision for batch review and the optional page count. */
+async function sourceDocumentReading(
   store: ProjectContextReadStore,
   readArtifact: ReadArtifact,
   projectContextId: string,
   sourceDocumentId: string,
-): Promise<number | null> {
-  if (!store.getDocumentReopenSnapshot || !store.getSourceRepresentation)
-    return null
+): Promise<{ sourceRepresentationRevisionId?: string; pageCount: number | null }> {
+  let sourceRepresentationRevisionId: string | undefined
   try {
-    const snapshot = await store.getDocumentReopenSnapshot(
-      projectContextId,
-      sourceDocumentId,
-    )
-    if (!snapshot) return null
-    const descriptor = await store.getSourceRepresentation(
-      projectContextId,
-      snapshot.sourceRepresentation.sourceRepresentationId,
-    )
-    if (!descriptor) return null
-    const artifact = await readArtifact(descriptor, 'source')
-    return decodeParsedDocument(
-      JSON.parse(new TextDecoder().decode(artifact.bytes)) as unknown,
-    ).page_count
+    const snapshot = await store.getDocumentReopenSnapshot?.(projectContextId, sourceDocumentId)
+    if (!snapshot) return { pageCount: null }
+    sourceRepresentationRevisionId = snapshot.sourceRepresentation.sourceRepresentationId
+    const descriptor = await store.getSourceRepresentation?.(projectContextId, sourceRepresentationRevisionId)
+    if (descriptor) {
+      const artifact = await readArtifact(descriptor, 'source')
+      const pageCount = decodeParsedDocument(
+        JSON.parse(new TextDecoder().decode(artifact.bytes)) as unknown,
+      ).page_count
+      return { sourceRepresentationRevisionId, pageCount }
+    }
   } catch {
-    return null
+    // A missing artifact must not hide a known revision or prevent listing other documents.
   }
+  return { sourceRepresentationRevisionId, pageCount: null }
 }
 
 function projectId(pathname: string): string | null {
@@ -148,19 +147,21 @@ export function createGetProjectContexts(
             ? await enrichRunningBatches(rawProjectContexts).catch(() => null)
             : null
         const projectContexts = rawProjectContexts.map((project) => {
-          const running = project.summary.runningBatch
-          if (!running) return project
-          const publicRunning = {
-            completedMemberCount: running.completedMemberCount,
-            memberCount: running.memberCount,
+          // Keep the internal batch id in the store. A duration estimate is valid only
+          // for the batch it was computed for, even when another template is running.
+          const visible = (summary: ProjectContextActivitySummary) => {
+            const running = summary.runningBatch
+            if (!running) return summary
+            const eta = running.batchExtractionId === project.summary.runningBatch?.batchExtractionId
+              ? enrichment?.get(project.projectContextId) : undefined
+            return { ...summary, runningBatch: {
+              completedMemberCount: running.completedMemberCount, memberCount: running.memberCount, ...eta,
+            } }
           }
-          const eta = enrichment?.get(project.projectContextId)
           return {
             ...project,
-            summary: {
-              ...project.summary,
-              runningBatch: eta ? { ...publicRunning, ...eta } : publicRunning,
-            },
+            summary: visible(project.summary),
+            templateSummaries: project.templateSummaries?.map(item => ({ ...item, summary: visible(item.summary) })),
           }
         })
         return json({ projectContexts, recentActivity }, { headers: noStore })
@@ -175,7 +176,7 @@ export function createGetProjectContexts(
       const sourceDocuments = await Promise.all(
         projectContext.sourceDocuments.map(async (document) => ({
           ...document,
-          pageCount: await sourceDocumentPageCount(
+          ...await sourceDocumentReading(
             store,
             readArtifact,
             id,

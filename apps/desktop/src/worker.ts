@@ -3,7 +3,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import type { LiveProgress, PlannedUnitProgress } from './durable.ts'
 import type { Job, Packet, Queue } from './queue.ts'
-import type { Source } from './library.ts'
+import { hasIncompletePages, type Source } from './library.ts'
 import { readReviewChecks, type ReviewModels } from './review-signals.ts'
 import { PreviewRound, type PreviewScreen } from './field-preview.ts'
 import { DESKTOP_PROVIDERS } from './connections.ts'
@@ -55,7 +55,7 @@ export async function screenGuidance(
 }
 const failures = new Set([
   'credential_missing', 'connection_changed', 'connection_missing', 'keyring_unavailable',
-  'provider_unavailable', 'model_not_found', 'credential_rejected', 'incompatible_schema',
+  'provider_unavailable', 'inference_timeout', 'model_not_found', 'credential_rejected', 'incompatible_schema',
   'invalid_answer', 'invalid_budget', 'context_exceeded', 'stale_source', 'reader_failed',
   'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target',
   'codex_unsafe_path', 'codex_platform_blocked', 'claude_not_installed',
@@ -148,7 +148,7 @@ function workerConcurrency(inputs: Job['inputs']): number {
   return http(inputs.target) && http(inputs.reasoningTarget ?? inputs.target) ? ARTICLE_CONCURRENCY : 1
 }
 
-export const EXTRACT_INFERENCE_TIMEOUT_MS = 300_000
+export const EXTRACT_INFERENCE_TIMEOUT_MS = 30 * 60_000
 export type StartOptions = {
   reviewModels?: ReviewModels
   tokenize?: (role: 'fields' | 'reasoning', request: TokenizeRequest, signal: AbortSignal,
@@ -168,7 +168,6 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
   const output = child.stdout[Symbol.asyncIterator]()
   const { id, inputs } = job
   const concurrency = workerConcurrency(inputs)
-  const missing = Array.isArray(inputs.incompletePages) && inputs.incompletePages.length > 0
   let cursor = job, sequence = 0, draining = false, unsaved = false
 
   function kill() {
@@ -246,6 +245,8 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
 
   async function run() {
     if (intent() !== 'RUN') return
+    if (hasIncompletePages(source.info?.incompletePages) || hasIncompletePages(inputs.incompletePages))
+      return 'source_incomplete'
     const isCleanRestart = inputs.cleanRestart === true
     const inputsCleanFloor =
       typeof inputs.cleanRestartAfterVersion === 'number' &&
@@ -365,7 +366,7 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
             : (progress.reading ?? []).slice(0, concurrency)
         options?.onProgress?.({ ...progress, reading: activeReading })
       }
-      if (done && !missing && snapshot.coverage.processingComplete && !failure && intent() === 'RUN') {
+      if (done && snapshot.coverage.processingComplete && !failure && intent() === 'RUN') {
         draining = false
         const checks = await readReviewChecks(snapshot, reviewKinds, options?.reviewModels, child, output, abort.signal, kill)
         if (checks && intent() === 'RUN') snapshot.reviewChecks = checks
@@ -378,15 +379,15 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
         failure ??= 'invalid_answer'
       }
       const readerComplete = snapshot.coverage.processingComplete
-      const complete = done && !missing && readerComplete && command === 'RUN' && !failure
+      const complete = done && readerComplete && command === 'RUN' && !failure
       if (done || answered.size) {
         if (!complete) {
           snapshot.coverage.processingComplete = false
           snapshot.coverage.incomplete = true
           delete snapshot.coverage.finalizedAttempt
-          if (done && !readerComplete && command === 'RUN' && !missing) {
+          if (done && !readerComplete && command === 'RUN') {
             // Drop only reader-identified unrecovered truncated leaves so Retry re-asks them
-            // without wiping subdivided parents or anything on Pause / incomplete-source stops.
+            // without wiping subdivided parents or anything on Pause.
             for (const key of truncated) delete answers[key]
           }
         }
@@ -399,7 +400,7 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
       draining = false
       if (complete || command === 'PAUSE') return
       if (failure) return failure
-      if (done) return missing ? 'source_incomplete' : 'incomplete'
+      if (done) return 'incomplete'
       // Fail cleanly ONLY after committing already-paid replies and BEFORE dispatching new calls (#10).
       if (guidanceFailure) return guidanceFailure
 
@@ -446,8 +447,14 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
           timer.unref()
           let response: Packet['answers'][string]
           try {
-            response = await ask(listener ? { ...request, onFieldText: listener.onFieldText } : request,
-              AbortSignal.any([abort.signal, timeout.signal]))
+            const signal = AbortSignal.any([abort.signal, timeout.signal])
+            response = await ask({
+              ...request,
+              timeoutMs: inferenceTimeoutMs,
+              onProviderData: () => { if (!signal.aborted) timer.refresh() },
+              ...(listener && { onFieldText: listener.onFieldText }),
+            }, signal)
+            signal.throwIfAborted()
           } catch (error) {
             timedOut = timeout.signal.aborted && !abort.signal.aborted
             throw error
@@ -500,7 +507,7 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
               if (active && active !== 'STOP') q.answered(cursor, call)
             } catch { /* Attempt lost its lease or became inactive. */ }
           }
-          failure ??= timedOut ? 'provider_unavailable' :
+          failure ??= timedOut ? 'inference_timeout' :
             error instanceof SyntaxError ? 'invalid_answer' :
             error instanceof Error && failures.has(error.message) ? error.message : 'provider_unavailable'
         } finally {

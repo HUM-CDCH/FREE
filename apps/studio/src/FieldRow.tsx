@@ -3,6 +3,7 @@ import { useRef, useState } from 'react'
 import type { SchemaNode } from 'extraction/schema'
 import type { Change, ReplayOutcome, SchemaRevisionFieldChange } from '../shared/schemaChanges'
 import { Pill } from './ui'
+import { NextGlyph, PreviousGlyph } from './ui/icons'
 import { fieldTypeWords } from './fieldTypeWords'
 
 export type FieldRowProps = {
@@ -403,27 +404,93 @@ export default function FieldRow({ node, isGroup, expanded, onToggleExpanded, ch
   )
 }
 
+const FIELDS_PER_PAGE = 200
+
+/** A field occupies one position, followed by those of its expanded descendants.
+ *  Include ancestors on a page boundary. Keep the original sibling offsets for
+ *  insertions, drag and drop, deletion and undo. */
+function fieldPage(nodes: readonly SchemaNode[], expanded: (node: SchemaNode) => boolean, page: number, target?: string) {
+  const start = page * FIELDS_PER_PAGE
+  const end = start + FIELDS_PER_PAGE
+  const shown = new Set<SchemaNode>()
+  const completed = new Set<readonly SchemaNode[]>()
+  let count = 0
+  let targetPage: number | undefined
+  function visit(fields: readonly SchemaNode[]) {
+    for (const field of fields) {
+      const first = count++
+      if (field.children && expanded(field)) visit(field.children)
+      if (first < end && count > start) shown.add(field)
+      else if (target === field.id) targetPage = Math.floor(first / FIELDS_PER_PAGE)
+    }
+    if (!fields.length || (count > start && count <= end)) completed.add(fields)
+  }
+  visit(nodes)
+  return { shown, completed, count, pages: Math.ceil(count / FIELDS_PER_PAGE), targetPage }
+}
+
 /** Shared tree geometry for editing, proposal review and verbatim historical reading. Hosts supply row actions only. */
-export function SchemaTree({ nodes, expanded, renderRow, renderSlot, removed, parentId = null, ancestorRemoved = false }: {
+export function SchemaTree({
+  nodes, expanded, renderRow, renderSlot, removed, editingId, reveal, listLabel = 'Template fields', listClassName, listRef,
+}: {
   nodes: readonly SchemaNode[]
   expanded(node: SchemaNode): boolean
   renderRow(node: SchemaNode, parentId: string | null, index: number, ancestorRemoved: boolean): React.ReactNode
   renderSlot?(parentId: string | null, index: number): React.ReactNode
   removed?(node: SchemaNode): boolean
-  parentId?: string | null
-  ancestorRemoved?: boolean
+  editingId?: string
+  reveal?: { seq: number; id?: string }
+  listLabel?: string
+  listClassName?: string
+  listRef?: React.RefObject<HTMLDivElement | null>
 }) {
+  const localList = useRef<HTMLDivElement>(null)
+  const list = listRef ?? localList
+  const [page, setPage] = useState(0)
+  const [previousEdit, setPreviousEdit] = useState<string>()
+  const [seen, setSeen] = useState<number>()
+  // A new field can first appear on another page when Save closes its editor.
+  const target = editingId ?? previousEdit ?? (reveal?.seq !== seen ? reveal?.id : undefined)
+  const { shown, completed, count, pages, targetPage } = fieldPage(nodes, expanded, page, target)
+  if (previousEdit !== editingId) setPreviousEdit(editingId)
+  if (seen !== reveal?.seq) setSeen(reveal?.seq)
+  const next = targetPage ?? Math.max(0, Math.min(page, pages - 1))
+  if (page !== next) setPage(next)
+
+  function navigate(to: number) {
+    setPage(to)
+    list.current?.scrollIntoView?.({ block: 'start', inline: 'nearest' })
+  }
+
+  function group(fields: readonly SchemaNode[], parentId: string | null, ancestorRemoved: boolean): React.ReactNode {
+    return <>
+      {fields.map((node, index) => shown.has(node) && <div key={node.id} data-schema-node-id={node.id}>
+        {renderSlot?.(parentId, index)}
+        {renderRow(node, parentId, index, ancestorRemoved)}
+        {node.children && expanded(node) && (node.children.length ? node.children.some(child => shown.has(child)) : renderSlot) && (
+          <div role="list" aria-label={`Fields of ${node.name}`} className="-mr-2 ml-4 mt-0.5 border-l border-line pl-3 pr-2">
+            {group(node.children, node.id, ancestorRemoved || !!removed?.(node))}
+          </div>
+        )}
+      </div>)}
+      {completed.has(fields) && renderSlot?.(parentId, fields.length)}
+    </>
+  }
+
   return <>
-    {nodes.map((node, index) => <div key={node.id} data-schema-node-id={node.id}>
-      {renderSlot?.(parentId, index)}
-      {renderRow(node, parentId, index, ancestorRemoved)}
-      {node.children !== undefined && expanded(node) && (node.children.length > 0 || renderSlot) && (
-        <div role="list" aria-label={`Fields of ${node.name}`} className="-mr-2 ml-4 mt-0.5 border-l border-line pl-3 pr-2">
-          <SchemaTree nodes={node.children} expanded={expanded} renderRow={renderRow} renderSlot={renderSlot} removed={removed}
-            parentId={node.id} ancestorRemoved={ancestorRemoved || !!removed?.(node)} />
-        </div>
-      )}
-    </div>)}
-    {renderSlot?.(parentId, nodes.length)}
+    {pages > 1 && <div className="sticky top-0 z-10 flex items-center justify-center gap-1 border-b border-line bg-surface py-1 text-compact">
+      <button className="tool-button size-8" type="button" aria-label="Previous fields" disabled={!!editingId || page === 0} onClick={() => navigate(page - 1)}><PreviousGlyph /></button>
+      <select aria-label="Visible fields" className="h-8 min-w-0 rounded-control border border-line bg-surface px-1 tabular-nums text-ink focus-visible:border-accent"
+        value={page} disabled={!!editingId} onChange={event => navigate(Number(event.target.value))}>
+        {Array.from({ length: pages }, (_, index) => (
+          <option key={index} value={index}>{index * FIELDS_PER_PAGE + 1}–{Math.min((index + 1) * FIELDS_PER_PAGE, count)} of {count}</option>
+        ))}
+      </select>
+      <button className="tool-button size-8" type="button" aria-label="Next fields" disabled={!!editingId || page === pages - 1} onClick={() => navigate(page + 1)}><NextGlyph /></button>
+    </div>}
+    {/* Rows extend 8px into the gutter on each side. Include it in the list, even in a 264px rail. */}
+    <div role="list" aria-label={listLabel} ref={list} className={`-mx-2 flex scroll-mt-11 flex-col px-2 ${listClassName ?? ''}`}>
+      {group(nodes, null, false)}
+    </div>
   </>
 }

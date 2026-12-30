@@ -104,6 +104,7 @@ async function reopenResponse(
     latestAttempt: ExtractionAttemptSnapshot | null
     latestReviewed: ExtractionAttemptSnapshot | null
     newestAttempt: ExtractionAttemptSnapshot | null
+    newestTemplateExtractionId?: string
   },
   schemaFor: (
     extraction: ExtractionAttemptSnapshot | null,
@@ -163,6 +164,9 @@ async function reopenResponse(
       resourceVersion,
       reviewedSchema,
     ),
+    ...(documentExtractions.newestTemplateExtractionId && {
+      newestTemplateExtractionId: documentExtractions.newestTemplateExtractionId,
+    }),
     newestAttempt: extractionDto(
       documentExtractions.newestAttempt,
       snapshot.projectContext.projectContextId,
@@ -184,9 +188,11 @@ export function createGetDocumentReopen(
         throw new ApiError(404, 'not_found', 'API route not found.')
       const [, projectContextId, sourceDocumentId] = match
       const extractionId = url.searchParams.get('extractionId')
+      const preferred = url.searchParams.get('extractionSchemaId')
       if (
         !canonicalUuidSchema.safeParse(projectContextId).success ||
         !canonicalUuidSchema.safeParse(sourceDocumentId).success ||
+        (preferred !== null && !canonicalUuidSchema.safeParse(preferred).success) ||
         (extractionId !== null &&
           !canonicalUuidSchema.safeParse(extractionId).success)
       )
@@ -196,29 +202,31 @@ export function createGetDocumentReopen(
           'Identities must be canonical lowercase UUIDs.',
         )
 
-      const readExtractions = () =>
+      const readExtractions = (extractionSchemaId?: string) =>
         module
           .readDocumentExtractions({
             sourceDocumentId,
-            ...(extractionId ? { extractionId } : {}),
+            ...(extractionId ? { extractionId } : extractionSchemaId ? { extractionSchemaId } : {}),
           })
           .catch((cause) => {
             throw persistenceUnavailable(cause)
           })
-      const readUnrouted = () =>
-        module.readDocumentExtractions({ sourceDocumentId }).catch((cause) => {
+      const readUnrouted = (extractionSchemaId: string) =>
+        module.readDocumentExtractions({ sourceDocumentId, extractionSchemaId }).catch((cause) => {
           throw persistenceUnavailable(cause)
         })
       const readSnapshot = (
         pins?: Parameters<
           ResearcherProjectStore['getDocumentReopenSnapshot']
         >[2],
+        template = preferred,
       ) =>
         store
           .getDocumentReopenSnapshot(
             projectContextId,
             sourceDocumentId,
             pins,
+            ...(template && !pins ? [template] : []),
           )
           .catch((cause) => {
             throw persistenceUnavailable(cause)
@@ -231,7 +239,8 @@ export function createGetDocumentReopen(
           'not_found',
           'That Source Document has no durable snapshot in this Project Context.',
         )
-      const selected = await readExtractions()
+      const templateId = currentSnapshot.extractionSchema?.extractionSchemaId
+      const selected = await readExtractions(templateId)
       if (extractionId && !selected?.latestAttempt)
         throw new ApiError(
           404,
@@ -254,7 +263,7 @@ export function createGetDocumentReopen(
         )
       const documentExtractions =
         selected ??
-        (await readExtractions()) ?? {
+        (await readExtractions(templateId)) ?? {
           sourceRepresentationRevisionId:
             snapshot.sourceRepresentation.sourceRepresentationId,
           latestAttempt: null,
@@ -295,17 +304,25 @@ export function createGetDocumentReopen(
         return pending
       }
 
-      // A routed Extraction may not be the one the document opens on; the unrouted read names that one.
-      const newestAttempt = extractionId
-        ? ((await readUnrouted())?.latestAttempt ?? null)
-        : documentExtractions.latestAttempt
+      // Opening History explicitly selects the run's template. The editor uses its current
+      // revision, the result stays on its pinned reading, and the single-run guard spans templates.
+      const routedTemplate = extractionId && selectedAttempt ? selectedAttempt.extractionSchemaId : null
+      const current = routedTemplate && templateId !== routedTemplate
+        ? await readSnapshot(undefined, routedTemplate)
+        : currentSnapshot
+      if (!current || (routedTemplate && current.extractionSchema?.extractionSchemaId !== routedTemplate))
+        throw new ApiError(404, 'not_found', 'The template of this Extraction is no longer available.')
+      const normal = routedTemplate ? await readUnrouted(routedTemplate) : documentExtractions
+      const newestAttempt = normal?.newestAttempt ?? normal?.latestAttempt ?? null
       return json(
         await reopenResponse(
-          { ...snapshot, extractionSchema: currentSnapshot.extractionSchema },
-          { ...documentExtractions, newestAttempt },
+          { ...snapshot, extractionSchema: current.extractionSchema },
+          { ...documentExtractions, latestReviewed: normal?.latestReviewed ?? null, newestAttempt,
+            newestTemplateExtractionId: routedTemplate && normal?.latestAttempt?.extractionSchemaId === routedTemplate
+              && normal.latestAttempt.extractionId !== selectedAttempt?.extractionId ? normal.latestAttempt.extractionId : undefined },
           schemaFor,
           // The unpinned read names the document's current revision.
-          currentSnapshot.sourceRepresentation.sourceRepresentationId,
+          current.sourceRepresentation.sourceRepresentationId,
         ),
         { headers: noStore },
       )

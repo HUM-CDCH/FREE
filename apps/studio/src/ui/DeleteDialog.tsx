@@ -19,6 +19,20 @@ export type DeleteDialogProps = {
   confirmLabel?: string
 }
 
+export function DeleteSourceDialog({ name, ...props }: Pick<DeleteDialogProps, 'onConfirm' | 'onCancel' | 'returnFocusRef'> & { name: string }) {
+  return (
+    <DeleteDialog
+      {...props}
+      title="Delete Source Document"
+      description={<span className="[overflow-wrap:anywhere]">
+        Deleting “{name}” stops unfinished extractions and template suggestions using this PDF.
+        It permanently removes its project copy, annotations, extractions and saved reviews. Requests already sent may still be billed.
+        This cannot be undone.
+      </span>}
+    />
+  )
+}
+
 /** Permanent deletion is confirmed in a labelled modal, never on one click. */
 export default function DeleteDialog({
   title,

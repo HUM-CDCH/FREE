@@ -5,6 +5,7 @@
  */
 
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import type { Database, DatabaseOrm } from 'db'
 import { batchExecutionStatus } from './batch.js'
 import { DURABLE_EXTRACTION_PROTOCOL, durableStatus } from './durable-contract.js'
@@ -144,14 +145,16 @@ export async function readBatchForResearcher(
   return loadBatch(database.orm, projectContextId, batchExtractionId)
 }
 
-/** Deterministic Batch Extraction ID matching `admitBatchExtraction`'s idempotent selection identity. */
-export function batchSelectionId(input: {
+type BatchSelection = {
   projectContextId: string
   schemaRevisionId: string
   strategy: ExtractionStrategy
   sourceDocumentIds: readonly string[]
   method: ExtractionMethodIntent
-}): string {
+}
+
+/** The deterministic ID still serializes two concurrent first admissions. */
+export function batchSelectionId(input: BatchSelection): string {
   const selected = [...new Set(input.sourceDocumentIds)].sort((left, right) => left.localeCompare(right))
   const hash = createHash('sha256')
     .update(JSON.stringify([
@@ -167,15 +170,54 @@ export function batchSelectionId(input: {
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-${variant}${hash.slice(17, 20)}-${hash.slice(20, 32)}`
 }
 
+/** Run again uses a fresh ID. Prefer the newest matching admission, including
+ * such runs, so a later normal click also sees the newest PDF readings.
+ * Check the complete recorded set and live heads before considering a batch.
+ * Do not read historical value payloads or select by document count alone. */
+export async function newestEqualBatch(orm: DatabaseOrm, input: BatchSelection): Promise<string | null> {
+  const { projectContextId, schemaRevisionId, strategy, method } = input
+  const selected = new Set(input.sourceDocumentIds)
+  if (!selected.size) return null
+  const candidates = (await orm.public.BatchExtraction.where({ projectContextId, schemaRevisionId, strategy })
+    .select('id', 'requestedModels', 'requestedSettings').orderBy(row => row.createdAt.desc()).all())
+    .filter(row => isDeepStrictEqual(modelChoice(row.requestedModels), method.models)
+      && isDeepStrictEqual(row.requestedSettings, method.settings))
+  for (let start = 0; start < candidates.length; start += 50) {
+    const page = candidates.slice(start, start + 50)
+    const members = await orm.public.Extraction.where(row => row.batchExtractionId.in(page.map(batch => batch.id)))
+      .select('id', 'sourceDocumentId', 'batchExtractionId').all()
+    const byBatch = new Map<string, typeof members>()
+    for (const member of members) {
+      if (!member.batchExtractionId) continue
+      const group = byBatch.get(member.batchExtractionId) ?? []
+      group.push(member)
+      byBatch.set(member.batchExtractionId, group)
+    }
+    const matches = page.filter(({ id }) => {
+      const group = byBatch.get(id)
+      return group?.length === selected.size && group.every(m => selected.has(m.sourceDocumentId))
+        && new Set(group.map(m => m.sourceDocumentId)).size === selected.size
+    })
+    if (!matches.length) continue
+    const ids = matches.flatMap(batch => byBatch.get(batch.id)!.map(member => member.id))
+    const heads = await orm.extraction_runtime.Head.where(row => row.id.in(ids)).where({ deleted: false }).select('id').all()
+    const live = new Set(heads.map(head => head.id))
+    const match = matches.find(batch => byBatch.get(batch.id)!.every(member => live.has(member.id)))
+    if (match) return match.id
+  }
+  return null
+}
+
 /** Whether an identical selection has already been admitted for this Project Context (`!force` replay check). */
 export async function batchSelectionExists(
   database: Database,
   projectContextId: string,
   selectionId: string,
+  selection?: BatchSelection,
 ): Promise<boolean> {
   const existing = await database.orm.public.BatchExtraction.select('id').first({
     id: selectionId,
     projectContextId,
   })
-  return Boolean(existing)
+  return Boolean(existing || (selection && selection.projectContextId === projectContextId && await newestEqualBatch(database.orm, selection)))
 }

@@ -170,6 +170,7 @@ test('review opens only the cited pages and verifies them against the pinned sou
 test('documentMarkdown verifies every page and computes exact UTF-8 byte-offset pageSpans', async (t) => {
   const pageTexts = [
     'Page 1 · café naïve',
+    '',
     'Page 2 — Ωmega €100',
     'Page 3 😀 surrogate pair',
   ]
@@ -187,8 +188,11 @@ test('documentMarkdown verifies every page and computes exact UTF-8 byte-offset 
         generation,
         page,
         complete: true,
-        markdown: pageTexts[page - 1],
-        segments: [],
+        markdown: page === 1 ? '' : pageTexts[page - 1],
+        segments: pageTexts[page - 1] ? [{
+          text: pageTexts[page - 1], html: null, label: page === 1 ? 'PageHeader' : 'Text',
+          status: 'ok', crop: null, bbox_pt: [1, 2, 200, 30], extent: 'block',
+        }] : [],
         size_pt: [300, 500],
         units: [],
       })
@@ -228,18 +232,15 @@ test('documentMarkdown verifies every page and computes exact UTF-8 byte-offset 
   const source = await customLib.importPDF(project.id, file)
   const doc = customLib.documentMarkdown(source.id)
 
-  assert.equal(doc.pageCount, 3)
-  assert.equal(doc.markdown, pageTexts.join('\n\n'))
-  assert.equal(doc.pageSpans.length, 3)
-  assert.equal(doc.pageSpans[0].pageNumber, 1)
+  assert.equal(doc.pageCount, 4)
+  assert.equal(doc.markdown, pageTexts.filter(Boolean).join('\n\n') + '\n')
+  assert.equal(doc.markdown, customLib.parsedDocument(source.id).markdown)
+  assert.deepEqual(doc.pageSpans.map(span => span.pageNumber), [1, 3, 4])
   assert.equal(doc.pageSpans[0].start, 0)
-
-  // Verify every pageSpan byte offset slices back to the exact page markdown in UTF-8.
   const utf8 = Buffer.from(doc.markdown, 'utf8')
-  for (let i = 0; i < doc.pageSpans.length; i++) {
-    const start = doc.pageSpans[i].start
-    const end = i + 1 < doc.pageSpans.length ? doc.pageSpans[i + 1].start - 2 : utf8.length
-    assert.equal(utf8.subarray(start, end).toString('utf8'), pageTexts[i])
+  for (const { pageNumber, start } of doc.pageSpans) {
+    const expected = pageTexts[pageNumber - 1]
+    assert.equal(utf8.subarray(start, start + Buffer.byteLength(expected)).toString('utf8'), expected)
   }
 
   // Tampering with any page or manifest fails closed.

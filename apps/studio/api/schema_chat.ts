@@ -7,8 +7,8 @@ import {
   parseFormRequest,
 } from './_http.js'
 import { json, parseTemperature } from './_http.js'
-import { awaitOperation, startOrJoinOperation, type ModelOperationClient } from './_model_operation.js'
-import { formChatHistory, formChatOffer, formContextIdentity, ownedSourceScope } from './_schema_edit.js'
+import { awaitOperation, expectedModelRoutes, startOrJoinOperation, type ModelOperationClient } from './_model_operation.js'
+import { formChatHistory, formChatMessage, formChatOffer, formContextIdentity, ownedSourceScope } from './_schema_edit.js'
 import { ANSWER_SCHEMA_CHAT, type SchemaChatAnswered, type SchemaChatInput } from './_schema_chat_workflow.js'
 
 const FIELDS = [
@@ -19,6 +19,7 @@ const FIELDS = [
   'history',
   'offer',
   'temperature',
+  'expected_models',
 ] as const
 
 type SchemaChatStore = Pick<ResearcherProjectStore, 'researcherAccountId' | 'getSourceRepresentation'>
@@ -37,9 +38,7 @@ export function createPostSchemaChat(
     try {
       const form = await parseFormRequest(request)
       assertFormFields(form, FIELDS)
-      const message = form.get('message')
-      if (typeof message !== 'string' || !message.trim())
-        throw new ApiError(400, 'invalid_request', 'message is required')
+      const message = formChatMessage(form, 'message')
       const projectContextId = formContextIdentity(form, 'project_context_id')
       const sourceRepresentationRevisionId = formContextIdentity(form, 'source_representation_revision_id')
       const operationId = formContextIdentity(form, 'operation_id')
@@ -47,10 +46,11 @@ export function createPostSchemaChat(
       const { sourceDocumentId } = await ownedSourceScope(store, projectContextId, sourceRepresentationRevisionId)
       const input: SchemaChatInput = {
         operationId,
+        ...expectedModelRoutes(form),
         owner: store.researcherAccountId,
         projectContextId,
         sourceRepresentationRevisionId,
-        message: message.trim(),
+        message,
         history: formChatHistory(form),
         offer: formChatOffer(form),
         temperature,

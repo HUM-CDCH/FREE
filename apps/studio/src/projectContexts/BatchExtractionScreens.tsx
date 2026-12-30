@@ -5,7 +5,6 @@ import ExtractionResultExportControl from '../ExtractionResultExportControl'
 import {
   batchExtractionProgress,
   byMostMissing,
-  currentBatch,
   reviewableMember,
   supersededMember,
   type BatchExtraction,
@@ -171,10 +170,9 @@ function selectionLine(batch: BatchExtraction): string {
 
 /** Where a settled batch stands for the researcher: what is left before it is done, or that it is. Null while it runs
  *  and for a pilot round, whose end is the schema's approval (the chat's review step leads there). */
-function batchOutcome(batch: BatchExtraction, newest: ReadonlySet<string> | null): { done: boolean; title: string; detail: string } | null {
+function batchOutcome(batch: BatchExtraction): { done: boolean; title: string; detail: string } | null {
   if (batch.trial || batchStatus(batch).running) return null
-  // A document run again since is that run's to review: its member here no longer holds the outcome back.
-  const progress = batchExtractionProgress(currentBatch(batch, newest))
+  const progress = batchExtractionProgress(batch)
   const notExtracted = progress.total - progress.extracted
   const empty = progress.unreviewable > 0
     ? ` ${progress.unreviewable} ${progress.unreviewable === 1 ? 'document has' : 'documents have'} no values to review.` : ''
@@ -330,7 +328,7 @@ export function BatchExtractionMembers({
   resuming?: boolean
 }) {
   const status = batchStatus(batch)
-  const outcome = batchOutcome(batch, newest)
+  const outcome = batchOutcome(batch)
   const runAgainRefusalId = useId()
   return (
     <>
@@ -420,7 +418,7 @@ export function BatchExtractionMembers({
           const memberState = memberStatus(member)
           // A document run again since: said here, and opened on that newer run, the one to review.
           const superseded = supersededMember(member, newest)
-          const message = superseded ? 'This document has a newer run. Open it to review that one.' : memberState.message
+          const message = superseded ? 'A newer run exists. Open this batch’s extraction to review it.' : memberState.message
           return (
             <li key={member.sourceDocumentId}>
               {/* `-mx-2 px-2`: hover fill wider than the text, text still flush
@@ -428,7 +426,7 @@ export function BatchExtractionMembers({
               <button
                 className="-mx-2 grid w-[calc(100%+1rem)] grid-cols-[1fr_auto] items-center gap-6 rounded-xs px-2 py-3.5 text-left outline-none hover:bg-line/20 disabled:cursor-default disabled:hover:bg-transparent sm:grid-cols-[1fr_13rem_auto]"
                 type="button"
-                onClick={() => onOpenMember(member.sourceDocumentId, superseded ? undefined : member.extractionId)}
+                onClick={() => onOpenMember(member.sourceDocumentId, member.extractionId)}
               >
                 <span className="min-w-0">
                   <span className="flex min-w-0 items-center gap-2 text-ink-faint">

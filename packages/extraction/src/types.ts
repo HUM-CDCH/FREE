@@ -183,12 +183,15 @@ export type ReadBatchInput = Readonly<{
 
 export type ReadDocumentExtractionsInput = Readonly<{
   sourceDocumentId: string
+  extractionSchemaId?: string
   extractionId?: string
 }>
 
 export type DocumentExtractionsSnapshot = Readonly<{
   sourceRepresentationRevisionId: string
   latestAttempt: ExtractionAttemptSnapshot | null
+  /** For a template-scoped read, the single-run guard still follows the newest attempt across all templates. */
+  newestAttempt?: ExtractionAttemptSnapshot | null
   latestReviewed: ExtractionAttemptSnapshot | null
 }>
 

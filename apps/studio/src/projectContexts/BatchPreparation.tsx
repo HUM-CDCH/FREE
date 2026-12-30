@@ -1,5 +1,5 @@
 import { CHOOSE_RECORD_SCOPE, RECORD_SCOPE_WORDS } from '../../shared/recordScopeWords'
-import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { recordScopeOf, strategyOf } from 'extraction/schema'
 import {
   BATCH_EXTRACTION_SELECTION_LIMIT,
@@ -106,11 +106,14 @@ function useMounted() {
 
 /** Source Documents already reviewed under this Schema Revision in a prior Batch Extraction: a Run of the exact same
  *  selection and method reuses them (batch-extraction-pilot-reuse). */
-function alreadyReviewed(batches: readonly BatchExtraction[], schemaRevisionId: string | null): ReadonlySet<string> {
+function alreadyReviewed(batches: readonly BatchExtraction[], schemaRevisionId: string | null, currentSources: ReadonlyMap<string, string | undefined>): ReadonlySet<string> {
   const ids = new Set<string>()
   for (const batch of batches)
     if (batch.schemaRevisionId === schemaRevisionId)
-      for (const member of batch.members) if (member.currentReview) ids.add(member.sourceDocumentId)
+      for (const member of batch.members) {
+        const current = currentSources.get(member.sourceDocumentId)
+        if (member.currentReview && (!current || current === member.sourceRepresentationRevisionId)) ids.add(member.sourceDocumentId)
+      }
   return ids
 }
 
@@ -133,6 +136,8 @@ export function BatchPreparation({
   batches,
   kind,
   initialSchemaRevisionId,
+  activeTemplateId,
+  onSelectTemplate,
   initialSelection,
   saved,
   onCancel,
@@ -143,12 +148,14 @@ export function BatchPreparation({
   sourceDocuments: readonly SourceDocument[]
   batches: readonly BatchExtraction[]
   kind: PreparationKind
-  /** The Schema Revision a guided entry opens on; its schema is chosen when it is still that schema's current one. */
+  /** The active revision on entry. A replaced revision must never default to a different template. */
   initialSchemaRevisionId: string | null
+  activeTemplateId?: string | null
+  onSelectTemplate?: (id: string) => void
   initialSelection: readonly string[]
   saved: SavedMethod
   onCancel(): void
-  onOpened(opened: OpenedBatch): void
+  onOpened(opened: OpenedBatch, selectionChanged: boolean): void
   onConfirmBatchAction?: (action: BatchActionConfirmation) => Promise<boolean>
 }) {
   const batchApi = useBatchApi()
@@ -178,10 +185,11 @@ export function BatchPreparation({
     setRevision(null)
     setTemplateId(id)
     if (id !== SUGGEST) {
+      onSelectTemplate?.(id)
       setSchemas({ value: null, failure: null })
       setSchemasReload(value => value + 1)
     }
-  }, [])
+  }, [onSelectTemplate])
 
   useEffect(() => {
     if (!durableApi.subscribeSchemaSync) return
@@ -275,12 +283,15 @@ export function BatchPreparation({
     chooseTemplate(savedSchemaId)
   }, [savedSchemaId, chooseTemplate])
   // The template's own provenance: the suggestion it was saved from, if any.
-  const savedFrom = (suggestions.value ?? []).find((candidate) => candidate.savedSchema?.extractionSchemaId === templateId) ?? null
+  const savedFrom = (suggestions.value ?? []).find((candidate) => candidate.sourceKind === 'DOCUMENTS' && candidate.savedSchema?.extractionSchemaId === templateId) ?? null
 
   const documentName = (sourceDocumentId: string) =>
     sourceDocuments.find((document) => document.sourceDocumentId === sourceDocumentId)?.name
   const overSelectionLimit = selected.size > BATCH_EXTRACTION_SELECTION_LIMIT
-  const reviewed = alreadyReviewed(batches, openRevision?.schemaRevisionId ?? null)
+  const reviewed = alreadyReviewed(batches, openRevision?.schemaRevisionId ?? null, currentSources)
+  const unselected = kind === 'batch' && selected.size === BATCH_EXTRACTION_SELECTION_LIMIT
+    ? sourceDocuments.filter(document => !selected.has(document.sourceDocumentId))
+    : []
   const filtered = sourceDocuments.filter((document) =>
     document.name.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase()))
   const allSelected = sourceDocuments.length > 0 && sourceDocuments.every((document) => selected.has(document.sourceDocumentId))
@@ -334,6 +345,12 @@ export function BatchPreparation({
         <div>
           <h3 className="text-xs font-bold text-ink">Source Documents</h3>
           <p className="text-[11px] text-ink-faint">{selected.size} selected</p>
+          {unselected.length > 0 && (
+            <p role="status" className="text-[11px] text-ink-muted [overflow-wrap:anywhere]">
+              This batch is full. Left out: {unselected.slice(0, 3).map(doc => doc.name).join(', ')}
+              {unselected.length > 3 && ` and ${unselected.length - 3} more`}.
+            </p>
+          )}
         </div>
         <div className="flex w-full flex-wrap items-center justify-end gap-2 sm:w-auto sm:flex-nowrap">
           <Button
@@ -412,6 +429,7 @@ export function BatchPreparation({
           key={openRevision.extractionSchemaId}
           projectContextId={projectContextId}
           revision={openRevision}
+          templateChanged={activeTemplateId !== undefined && activeTemplateId !== openRevision.extractionSchemaId}
           name={chosenSchema.name}
           selected={selected}
           saved={saved}
@@ -491,7 +509,9 @@ function useSuggestions(projectContextId: string, batchApi: BatchApi, enabled: b
     const controller = new AbortController()
     const requested = ++generation.current
     pending.current = true
-    void batchApi.listSchemaSuggestions(projectContextId, controller.signal).then(
+    // The PDF picker never uses spreadsheet suggestions. Their column maps
+    // can dwarf the request even for small compressed workbooks.
+    void batchApi.listSchemaSuggestions(projectContextId, controller.signal, true).then(
       (value) => {
         if (!controller.signal.aborted && requested === generation.current) setRead({ value, failure: null })
       },
@@ -728,6 +748,7 @@ function RunBar({ selectedCount, blocker, estimate = null, opening = false, onRu
 function PreparedTemplate({
   projectContextId,
   revision,
+  templateChanged,
   name,
   selected,
   saved,
@@ -739,13 +760,14 @@ function PreparedTemplate({
 }: {
   projectContextId: string
   revision: SchemaRevision
+  templateChanged: boolean
   name: string
   selected: ReadonlySet<string>
   saved: SavedMethod
   templateSelect: ReactNode
   provenance: ReactNode
   onRefreshSchemas(): void
-  onOpened(opened: OpenedBatch): void
+  onOpened(opened: OpenedBatch, selectionChanged: boolean): void
   onConfirmBatchAction?: (action: BatchActionConfirmation) => Promise<boolean>
 }) {
   const batchApi = useBatchApi()
@@ -784,6 +806,12 @@ function PreparedTemplate({
   const snap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const [opening, setOpening] = useState(false)
   const openingRef = useRef(false)
+  // A confirmation applies only to the selection and template shown at the
+  // click. A switch, even away and back, ends that confirmation.
+  const admissionScope = useRef(0)
+  useLayoutEffect(() => {
+    return () => { admissionScope.current += 1 }
+  }, [templateChanged, selected])
   const [reloadingTemplate, setReloadingTemplate] = useState(false)
   const [reloadError, setReloadError] = useState<{
     message: string
@@ -845,7 +873,9 @@ function PreparedTemplate({
       : null
   const estimateText = preStartEstimateLabel(currentEstimate)
   const runBlocker = templateRunBlocker(snap)
-  const blocker = snap.useBlockedReason ?? (selected.size === 0
+  const blocker = templateChanged
+    ? `The active template changed. Select “${name}” again in the project or cancel this preparation and start another.`
+    : snap.useBlockedReason ?? (selected.size === 0
     ? 'Select at least one Source Document.'
     : overSelectionLimit
       ? null // Already said beside the selection.
@@ -883,7 +913,9 @@ function PreparedTemplate({
   }
 
   const run = async () => {
-    if (openingRef.current || saved.state.status !== 'ready') return
+    if (openingRef.current || templateChanged || saved.state.status !== 'ready') return
+    const scope = admissionScope.current
+    const stillHere = () => mounted.current && admissionScope.current === scope
     const savedState = saved.state
     openingRef.current = true
     setOpening(true)
@@ -891,6 +923,7 @@ function PreparedTemplate({
     setReloadError(null)
     try {
       const admitted = await schema.prepareUse()
+      if (!stillHere()) return
       // The saved revision's own scope decides what runs; admission refuses any other.
       if (admitted.recordScope === null) throw new Error(`${CHOOSE_RECORD_SCOPE} before running.`)
       const runStrategy = strategyOf(admitted.recordScope)
@@ -906,6 +939,8 @@ function PreparedTemplate({
         })
         if (!confirmed) return
       }
+      // The project selector stays usable while saving or confirming.
+      if (!stillHere()) return
       const opened = await batchApi.openBatchExtraction({
         projectContextId,
         schemaRevisionId: admitted.schemaRevisionId,
@@ -913,8 +948,9 @@ function PreparedTemplate({
         sourceDocumentIds,
         method: savedMethodFor(savedState, runStrategy),
       })
-      onOpened(opened)
+      onOpened(opened, !stillHere())
     } catch (error) {
+      if (!stillHere()) return
       const code = extractBatchErrorCode(error)
       if (code === 'invalid_batch_selection') {
         let outcome: Awaited<ReturnType<typeof schema.sync>>
@@ -925,7 +961,7 @@ function PreparedTemplate({
         }
         onRefreshSchemas()
         refreshProjects?.()
-        if (!mounted.current) return
+        if (!stillHere()) return
         if (outcome === 'adopted') {
           setRefusal({
             message: 'The template updated to the latest revision. Review it and run again.',

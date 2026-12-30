@@ -143,7 +143,7 @@ export default function Shell({
 }: Props) {
   useShiftWheelHorizontalScroll()
   const { rows, branches, search } = useMemo(() => buildShellDirectory(data), [data])
-  const list = { ...useProjectPins(rows), branches, listState: { status: 'ready' as const }, createProject }
+  const list = { ...useProjectPins(rows), branches, recentActivity: data.recentActivity, listState: { status: 'ready' as const }, createProject }
   const route: NavigableRoute = explicitRoute ?? (
     documentId
       ? { kind: 'document', projectContextId: projectId, sourceDocumentId: documentId }

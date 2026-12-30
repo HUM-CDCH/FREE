@@ -119,6 +119,9 @@ for (const article of continuedArticles) {
 
       await page.goto(`/projects/${project}/documents/${sourceId}?extractionId=${id}`)
       await openRailView(page, 'Results')
+      // Cold-start PDF.js independently of the interaction timeout. A slow
+      // document load must not mask whether selecting the field shows all spans.
+      await expect(page.getByRole('button', { name: 'Page thumbnails' })).toBeEnabled({ timeout: 30_000 })
       await page.getByRole('button', { name: /^To check section / }).click()
       for (const { segment } of spans)
         await expect(page.locator(`.parsed-evidence-highlight.selected[data-evidence-anchor-id="a_${segment}"]`).first()).toBeAttached()

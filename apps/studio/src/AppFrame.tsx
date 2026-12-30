@@ -199,6 +199,7 @@ export default function AppFrame({
         routeExtractionId: route.kind==='document'?route.extractionId:undefined,
         latestReviewedExtraction: openDocument.latestReviewed,
         newestExtraction: openDocument.newestAttempt ?? null,
+        newestTemplateExtractionId: openDocument.newestTemplateExtractionId,
         sourceDocumentId: openDocument.sourceDocument.sourceDocumentId,
         persistedReviewCut: route.kind === 'document' && route.extractionId === openDocument.latestAttempt?.extractionId
           ? route.reviewCut ?? null

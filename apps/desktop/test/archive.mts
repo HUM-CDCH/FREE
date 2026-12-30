@@ -13,6 +13,7 @@ import { Reviews } from '../src/reviews.ts'
 import { tables as projectChatV4 } from '../src/project-chat.ts'
 import {
   legacyAdviceV2,
+  legacyJobSourceIndex,
   legacyConnectionsV6,
   legacyLibraryV1,
   legacyLibraryV5,
@@ -30,7 +31,7 @@ export const definition = {
   schemaNodes: [{ id: 'one', type: 'string', name: 'title' }],
 }
 
-export function makeParse(db, action) {
+export function makeParse(db, action, incompletePages: number[] = []) {
   return async (input, run, ocr) => {
     assert.equal(db.isTransaction, false)
     const bytes = readFileSync(input)
@@ -40,18 +41,20 @@ export function makeParse(db, action) {
       hashes = {}
     mkdirSync(join(result, 'pages'), { recursive: true })
     for (let page = 1; page <= 12; page++) {
+      const complete = !incompletePages.includes(page)
       const body = JSON.stringify({
         generation,
         page,
-        complete: true,
+        complete,
         markdown: `${ocr ? 'OCR' : 'Text'} · ${page}`,
-        segments: [],
+        segments: [{ text: (ocr ? 'OCR' : 'Text') + ' · ' + page, html: null, label: 'Text',
+          status: 'ok', crop: null, bbox_pt: [1, 2, 200, 30], extent: 'block' }],
         size_pt: [300, 500],
         units: [],
       })
       writeFileSync(join(result, 'pages', page + '.json'), body)
       hashes[page] = hash(body)
-      pages[page] = { sha256: hashes[page], complete: true }
+      pages[page] = { sha256: hashes[page], complete }
     }
     const digest = hash(
       '{"pages":{' +
@@ -66,8 +69,8 @@ export function makeParse(db, action) {
       generation,
       digest,
       source_name: 'test.pdf',
-      status: 'success',
-      incomplete: null,
+      status: incompletePages.length ? 'incomplete' : 'success',
+      incomplete: incompletePages.length ? 'Unread pages' : null,
       page_count: 12,
       pages,
       recipe: { source_sha256: hash(bytes), transcriber: 'native' },
@@ -77,7 +80,7 @@ export function makeParse(db, action) {
     return {
       generation,
       digest,
-      incompletePages: [],
+      incompletePages,
       layout: { model: 'layout', device: 'cpu' },
       ocr: ocr ? { model: 'granite', device: 'cpu' } : null,
     }
@@ -277,6 +280,10 @@ class LegacyV4Reviews {
   }
 }
 
+export function restorePreV11Index(db) {
+  db.exec('DROP INDEX job_source;' + legacyJobSourceIndex)
+}
+
 export function legacyFixture(t, version = 0, action) {
   const dir = mkdtempSync(join(tmpdir(), 'free-legacy-')),
     root = join(dir, 'private')
@@ -284,6 +291,7 @@ export function legacyFixture(t, version = 0, action) {
   const db = new DatabaseSync(join(root, 'archive.sqlite'))
   const q = version >= 5 ? new Queue(db) : new LegacyV4Queue(db)
   q.write(() => {
+    if (version >= 5) restorePreV11Index(db)
     if (version === 6) {
       db.exec(libraryV6 + projectChatV4 + preferencesDdl + batchTables)
     } else if (version === 4 || version === 5) {

@@ -163,7 +163,9 @@ async function postModelForm<T>(
   form: FormData,
   decode: (data: unknown) => T,
   signal?: AbortSignal,
+  expectedModels?: string,
 ): Promise<T> {
+  if (expectedModels !== undefined) form.append('expected_models', expectedModels)
   const response = await repeatableModelPost(endpoint, () => form, { headers: { accept: 'application/json' }, signal })
   if (!response.ok) {
     const detail = await readErrorDetail(response)
@@ -180,7 +182,7 @@ export type SchemaBase = { extractionSchemaId: string; schemaRevisionId: string 
 export async function requestSchema(
   context: SourceModelContext,
   signal: AbortSignal | undefined,
-  options: TemplateOptions & { operationId: string; base: SchemaBase | null; recordScope?: RecordScope | null },
+  options: TemplateOptions & { operationId: string; base: SchemaBase | null; recordScope?: RecordScope | null; expectedModels?: string },
 ): Promise<Pick<SchemaDone, 'template' | 'fieldDescriptions' | 'sourceCoverage'>> {
   const form = new FormData()
   form.append('project_context_id', context.projectContextId)
@@ -199,7 +201,7 @@ export async function requestSchema(
     form.append('base_schema_revision_id', options.base.schemaRevisionId)
   }
 
-  const done = await postModelForm('/generate_schema', form, decodeSchemaDone, signal)
+  const done = await postModelForm('/generate_schema', form, decodeSchemaDone, signal, options.expectedModels)
   return { template: done.template, fieldDescriptions: done.fieldDescriptions, sourceCoverage: done.sourceCoverage }
 }
 
@@ -211,6 +213,7 @@ export async function requestSchemaChat(
   operationId: string,
   history: ChatHistory = [],
   offer: string | null = null,
+  expectedModels?: string,
 ): Promise<SchemaChatReply> {
   const form = new FormData()
   form.append('project_context_id', context.projectContextId)
@@ -222,7 +225,7 @@ export async function requestSchemaChat(
   if (offer) form.append('offer', offer)
   // The operation ID makes the POST repeatable.
   form.append('operation_id', operationId)
-  return postModelForm('/schema_chat', form, (data) => schemaChatReplySchema.parse(data), signal)
+  return postModelForm('/schema_chat', form, (data) => schemaChatReplySchema.parse(data), signal, expectedModels)
 }
 
 /** A chat message that corrects particular values of a result (ADR 0035): the changes proposed for one snapshot, the
@@ -235,6 +238,7 @@ export async function requestResultCorrections(
   history: ChatHistory = [],
   /** Where the message was said (ADR 0043). */
   view: ChatView | null = null,
+  expectedModels?: string,
 ): Promise<ResultCorrectionProposal> {
   const form = new FormData()
   form.append('extraction_id', target.extractionId)
@@ -244,7 +248,7 @@ export async function requestResultCorrections(
   if (history.length) form.append('history', JSON.stringify(history))
   // The operation ID makes the POST repeatable.
   form.append('operation_id', operationId)
-  return postModelForm('/result_chat', form, (data) => resultCorrectionProposalSchema.parse(data), signal)
+  return postModelForm('/result_chat', form, (data) => resultCorrectionProposalSchema.parse(data), signal, expectedModels)
 }
 
 /** Thrown when a JSON endpoint (an Extraction, or a model listing) answers with an HTTP error status. */
@@ -341,6 +345,7 @@ export async function requestSchemaEdit(
   direct = false,
   /** Where the message was said (ADR 0040), which settles a message that could change the template or the results. */
   where: ChatWhere | null = null,
+  expectedModels?: string,
 ): Promise<SchemaEditResponse> {
   const form = new FormData()
   form.append('project_context_id', context.projectContextId)
@@ -361,5 +366,5 @@ export async function requestSchemaEdit(
   }
   // The operation ID makes the POST repeatable and names the proposal a reloaded page can reopen.
   form.append('operation_id', operationId)
-  return postModelForm('/edit_schema', form, decodeSchemaEdit, signal)
+  return postModelForm('/edit_schema', form, decodeSchemaEdit, signal, expectedModels)
 }

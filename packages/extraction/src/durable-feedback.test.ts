@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { savedRevision } from 'db/review-values'
+import { RETIRED_NATIVE_PLACEHOLDER } from './value-disagreement.js'
 import { adaptedCorrection, correctionSourceContext, correctionValueFits, fieldMeaning, modelDigest, resolvedValue } from './durable-feedback.js'
 import type { SchemaNode } from './schema.js'
 import sourceFixture from '../../../apps/studio/src/assets/parsed_document.v2.json' with {type:'json'}
@@ -162,6 +164,15 @@ test('the page, history and finalization agree about stale, private and legacy d
   assert.equal(reviewComplete([saved], () => ({ correction: legacy })), false)
   assert.equal(reviewComplete([saved], () => ({ correction: legacy, legacyMatch: true })), true)
   assert.throws(() => valueDecision(absent, { ...decision, action: 'EDITED', value: null }, invalid))
+})
+
+test('the project summary and browser reader exclude the same retired readings from pilot eligibility', () => {
+  const retired = { ...saved, schemaRevisionId: 'earlier', lineage: ['first', RETIRED_NATIVE_PLACEHOLDER] }
+  assert.equal(projectReviewPage([retired], () => ({ correction: null })).reviewCounts.required, 0)
+  assert.equal(savedRevision([retired]), null)
+  assert.equal(savedRevision([retired, saved]), saved.schemaRevisionId)
+  assert.equal(savedRevision([saved, { ...retired, lineage: [] }]), null)
+  assert.equal(savedRevision([{ ...saved, schemaRevisionId: '' }, saved]), null)
 })
 
 test('an approval resolves only named producer readings, never a caller-provided value', () => {

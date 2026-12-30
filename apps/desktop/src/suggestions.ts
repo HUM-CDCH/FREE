@@ -32,8 +32,9 @@ export class SuggestionStore {
     })
   }
 
-  list(projectId: string) {
-    return this.q.db.prepare(select + ' ORDER BY s.rowid DESC').all(projectId).map(parseStoredSuggestion)
+  list(projectId: string, documentsOnly = false) {
+    const filter = documentsOnly ? ' AND s.spreadsheetId IS NULL' : ''
+    return this.q.db.prepare(select + filter + ' ORDER BY s.rowid DESC').all(projectId).map(parseStoredSuggestion)
   }
 
   get(projectId: string, id: string) {
@@ -43,10 +44,14 @@ export class SuggestionStore {
   }
 
   busy(projectId: string, documentId?: string) {
-    return !!this.q.db.prepare(`SELECT 1 FROM batch_schema_suggestion s
+    return this.activeIds(projectId, documentId).length > 0
+  }
+
+  activeIds(projectId: string, documentId?: string) {
+    return this.q.db.prepare(`SELECT s.id FROM batch_schema_suggestion s
       WHERE projectId=? AND status='RUNNING' AND (? IS NULL OR EXISTS (
-        SELECT 1 FROM json_each(s.sources) WHERE json_extract(value,'$.sourceDocumentId')=?)) LIMIT 1`)
-      .get(projectId, documentId ?? null, documentId ?? null)
+        SELECT 1 FROM json_each(s.sources) WHERE json_extract(value,'$.sourceDocumentId')=?))`)
+      .all(projectId, documentId ?? null, documentId ?? null).map(row => String(row.id))
   }
 
   private find(projectId: string, key: string) {
@@ -63,6 +68,7 @@ export class SuggestionStore {
     if (rows.length !== revisionIds.length || new Set(rows.map(r => r.sourceDocumentId)).size !== rows.length) {
       throw Error('invalid_selection')
     }
+    for (const row of rows) this.q.assertDocumentAvailable(String(row.sourceDocumentId))
     return rows
   }
 

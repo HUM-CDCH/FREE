@@ -1,10 +1,12 @@
 import { createContext, useContext } from 'react'
 import type { ExtractionSettings } from 'extraction/extraction-method'
 import { PROVIDER_LABELS } from '../../studio/shared/providerCatalog.ts'
+import { SOURCE_DOCUMENT_FILENAME_TOO_LONG } from '../../studio/shared/sourceDocumentFilename.ts'
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract'
 import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
 import type { Role, Target } from '../src/connections.ts'
 import type { HardwareReport } from '../src/hardware.ts'
+import { OCR_MODEL_LABELS, ocrModelKind, type OcrModel } from '../src/models.ts'
 import { sameCompatBaseUrl } from '../src/provider-url.ts'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 
@@ -74,8 +76,9 @@ export type DesktopSchemaRecord = Omit<WorkspaceState['schemas'][number], 'defin
  */
 export type DesktopWorkspaceState = Omit<
   WorkspaceState,
-  'projects' | 'projectSources' | 'sources' | 'schemas' | 'jobs' | 'roles' | 'connectionRecords' | 'routes' | 'keyStates' | 'extractionSettings' | 'credentialGenerations'
+  'recentActivity' | 'projects' | 'projectSources' | 'sources' | 'schemas' | 'jobs' | 'roles' | 'connectionRecords' | 'routes' | 'keyStates' | 'extractionSettings' | 'credentialGenerations'
 > & {
+  recentActivity?: WorkspaceState['recentActivity']
   projects: DesktopProject[]
   projectSources: DesktopProjectSource[]
   sources: DesktopSource[]
@@ -97,6 +100,8 @@ const errors: Record<string, string> = {
   ocr_missing: 'Download the selected OCR model in PDF models or turn off local OCR.',
   conversion_failed: 'FREE could not read this PDF. Check that the file opens and try again.',
   invalid_pdf: 'Choose a valid PDF.',
+  invalid_ticket: 'A selected PDF is no longer available. Select it again.',
+  filename_too_long: SOURCE_DOCUMENT_FILENAME_TOO_LONG,
   invalid_pdf_size: 'Choose a PDF within the 100 MB size limit.',
   project_busy: 'Wait for the project to finish its current work.',
   unknown_project: 'This project is no longer available. Return to the project list and choose a project.',
@@ -106,6 +111,7 @@ const errors: Record<string, string> = {
   source_missing: 'The saved source is missing. Check the local archive.',
   source_incomplete: incompleteSourceHelp([]).summary,
   cancelled: 'Cancelled.',
+  reasoning_model_required: 'NuExtract can read fields. Choose a separate instruction model for Reasoning.',
   connection_missing: 'Choose a connection before sending.',
   invalid_connection: 'Check the base URL, model ID and API key.',
   credential_missing: 'The API key is missing. Configure this model again.',
@@ -129,6 +135,7 @@ const errors: Record<string, string> = {
   keyring_unavailable: 'Unlock the system keychain or use a key for this session.',
   model_not_found: 'This provider does not offer the selected model.',
   connection_changed: 'The connection changed. Check the model and destination.',
+  inference_timeout: 'No new response data for 30 minutes. The provider may have processed the request. Retrying may cost you again.',
   provider_unavailable: 'The provider did not respond. Check the connection and try again.',
   incompatible_schema: 'The model could not return the required response format.',
   invalid_request: 'Check the entries and try again.',
@@ -141,7 +148,7 @@ const errors: Record<string, string> = {
   review_changed: 'There are more recent decisions. Open the latest results.',
   invalid_schema: 'Check the field types, descriptions and names in the template.',
   unknown_schema: 'This template revision is no longer available. Reopen Templates and choose an available revision.',
-  schema_too_large: 'This template exceeds the 4 MB size limit. Shorten long field descriptions or reduce the number of fields.',
+  schema_too_large: 'This template exceeds the 4 MiB size limit. Shorten long field descriptions or reduce the number of fields.',
   request_too_large: 'This request exceeds the 16 MB size limit. Shorten the text and try again.',
   result_too_large: 'This result is too large to open. Try a smaller selection.',
   missing_scope: 'Choose whether this template extracts one record per document or many records per document.',
@@ -160,6 +167,9 @@ const errors: Record<string, string> = {
   operation_not_ready: 'Wait for the suggested fields before saving a template.',
   not_found: 'This suggestion is no longer available.',
   invalid_spreadsheet: 'Choose an ordinary .xlsx workbook with distinct column headers in the first row of the first sheet.',
+  spreadsheet_no_fields: 'Add at least one field column besides filename to create a template.',
+  spreadsheet_depth: 'A column exceeds 60 levels after splitting. Shorten the path or change the separator.',
+  spreadsheet_conflict_reserved: 'A column contains an empty or reserved field name. Rename it or change the separator.',
   spreadsheet_conflict: 'Some columns overlap or name both a field and a group. Change the separator or rename the columns.',
   spreadsheet_changed: 'The current spreadsheet changed. Reopen Templates to check the latest revision and try again.',
   unknown_operation: 'This operation is no longer running.',
@@ -168,6 +178,8 @@ const errors: Record<string, string> = {
   config_conflict: 'Model configuration changed elsewhere. Close and reopen Configure models to review the latest settings before applying.',
   selection_pending: 'Apply or discard staged input changes before resuming.',
   selection_stale: 'The extraction inputs changed while confirming. Reload and try again.',
+  method_changed: 'Extraction settings changed. Review the current settings and start again.',
+  invalid_extraction_method: 'Calculations require Article. Remove the calculation or switch to one record per document.',
   selection_invalid: 'Check the revised inputs and try again.',
   parsed_document_unavailable: 'Structured source text is not available for this PDF yet.',
   unreviewed_values: 'Check the remaining values before finalizing.',
@@ -185,7 +197,7 @@ const errors: Record<string, string> = {
   stale_source: 'The saved source has changed. Check the document revision before resuming.',
   reader_failed: 'Reading stopped. Check the PDF and resume from the last checkpoint.',
   invalid_batch_selection: 'One or more selected documents or template revisions are no longer valid. Review the selection and try again.',
-  document_busy: 'This PDF has an active extraction, import or reread. Wait for it to finish.',
+  document_busy: 'This PDF is in use or its work changed. Wait for any import, reread or template suggestion to finish and try again.',
   unknown_batch: 'That batch extraction is no longer available.',
   unknown_ingestion: 'That document import entry is no longer available.',
   claude_not_installed: 'Claude Code CLI is not installed. Install Claude Code and run "claude auth login", or choose another provider.',
@@ -209,6 +221,22 @@ export function sourceFailureHelp(
   if (job?.state !== 'failed' || job.error !== 'source_incomplete') return undefined
   const historical = currentRevisionId && currentRevisionId !== job.inputs.sourceRevisionId
   return incompleteSourceHelp(job.inputs.incompletePages, historical ? { incompletePages: currentIncompletePages } : undefined)
+}
+
+// The workspace already resolves a saved preference or the installed-engine default.
+// Do not silently substitute another model when the selected one is absent.
+export function pdfReadingSettings(
+  data: Pick<DesktopWorkspaceState, 'modelInventory' | 'preferences'>,
+  ocrModel: OcrModel = data.preferences.ocrModel,
+  override?: boolean,
+) {
+  const available = new Set(data.modelInventory.filter(model => model.installed).map(model => model.kind))
+  const installed = available.has(ocrModelKind(ocrModel))
+  const missing = []
+  if (!available.has('layout')) missing.push('Layout (required)')
+  if (!installed) missing.push(OCR_MODEL_LABELS[ocrModel])
+  if (!available.has('table')) missing.push('TableFormer')
+  return { ocr: override ?? installed, ocrModel, missing }
 }
 
 export function incompleteSourceHelp(pages: readonly number[], newer?: { incompletePages?: readonly number[] }) {
@@ -278,9 +306,11 @@ export function jobControls(job: Pick<JobSummary, 'state' | 'intent'>) {
   }
 }
 
-/** A PDF whose extraction has not ended (running, paused, failed or interrupted) admits no other one. */
-export const hasOpenJob = (jobs: readonly JobSummary[], sourceId: string) =>
-  jobs.some(j => j.inputs.sourceRevisionId === sourceId && !jobControls(j).terminal)
+/** Jobs are newest first. Only the latest attempt on this revision gates a single run. */
+export function hasOpenJob(jobs: readonly JobSummary[], sourceId: string): boolean {
+  const latest = jobs.find(j => j.inputs.sourceRevisionId === sourceId)
+  return !!latest && !jobControls(latest).terminal
+}
 
 export function isCodexRuntimeUsable(runtime: CodexRuntimeSnapshot | null | undefined): boolean {
   if (runtime == null) return true
@@ -292,25 +322,12 @@ export function isCodexTargetUnavailable(data: DesktopWorkspaceState, target: Ta
   return !!target && target.provider === 'codex-cli' && !isCodexRuntimeUsable(data.codexRuntime)
 }
 
-/**
- * Resolves the effective target for a role following P1/P4 fallback rules:
- * `schema → chat → fields/extract`, `chat → fields/extract`, `extract → fields/extract`.
- * Prefers explicit role-specific `Target` objects in `data.roles` first so multiple models
- * sharing the same connection ID never collide with `data.connections`'s single representative model;
- * falls back to `effectiveRoles` lookup against `data.connections` only for legacy snapshots lacking
- * route-specific target objects.
- */
+/** Only Template follows Assistant. Older extraction snapshots can still resolve their stored Fields ID. */
 export function effectiveRoleTarget(data: DesktopWorkspaceState, role: Role): Target | undefined {
+  if (role === 'chat') return data.roles.chat
+  if (role === 'schema') return data.roles.schema ?? data.roles.chat
   const extractTarget = data.roles.fields ?? data.roles.extract
-  if (role === 'extract') {
-    if (extractTarget) return extractTarget
-  } else if (role === 'chat') {
-    const explicit = data.roles.chat ?? extractTarget
-    if (explicit) return explicit
-  } else if (role === 'schema') {
-    const explicit = data.roles.schema ?? data.roles.chat ?? extractTarget
-    if (explicit) return explicit
-  }
+  if (extractTarget) return extractTarget
   const effectiveId = data.effectiveRoles?.[role]
   if (effectiveId) {
     const matched = data.connections.find(t => t.id === effectiveId)
@@ -323,34 +340,18 @@ export function effectiveRoleTarget(data: DesktopWorkspaceState, role: Role): Ta
 export function roleFallbackSource(
   data: DesktopWorkspaceState,
   role: Role,
-): { kind: 'chat' | 'extract' | 'none'; target?: Target } {
-  const extractTarget = data.roles.fields ?? data.roles.extract
-  if (role === 'schema') {
-    if (data.roles.chat) return { kind: 'chat', target: data.roles.chat }
-    if (extractTarget) return { kind: 'extract', target: extractTarget }
-    return { kind: 'none' }
-  }
-  if (role === 'chat') {
-    if (extractTarget) return { kind: 'extract', target: extractTarget }
-    return { kind: 'none' }
-  }
-  return { kind: 'none' }
+): { kind: 'chat' | 'none'; target?: Target } {
+  return role === 'schema' && data.roles.chat ? { kind: 'chat', target: data.roles.chat } : { kind: 'none' }
 }
 
-/** Describes whether a role is explicitly assigned or inheriting from Chat / Extraction. */
+/** Only Template may follow the Assistant when its own route is unset. */
 export function effectiveRoleSource(
   data: DesktopWorkspaceState,
   role: Role,
-): { kind: 'explicit' | 'chat' | 'extract' | 'none'; target?: Target } {
+): { kind: 'explicit' | 'chat' | 'none'; target?: Target } {
   const explicit = data.roles[role]
   if (explicit) return { kind: 'explicit', target: explicit }
-  const fallback = roleFallbackSource(data, role)
-  if (fallback.kind !== 'none') return fallback
-  if (role === 'schema' || role === 'chat') {
-    const effective = effectiveRoleTarget(data, role)
-    return effective ? { kind: 'extract', target: effective } : { kind: 'none' }
-  }
-  return { kind: 'none' }
+  return roleFallbackSource(data, role)
 }
 
 /**
@@ -455,6 +456,25 @@ export function distinctReasoningTarget(fields: Target | undefined, reasoning: T
   return reasoning && (!fields || !sameTarget(fields, reasoning)) ? reasoning : undefined
 }
 
+export function isTargetRecoverable(workspace: DesktopWorkspaceState, jobTarget: Target): boolean {
+  const { fields, reasoning } = extractDestinations(workspace)
+  if (sameTarget(fields, jobTarget) || sameTarget(reasoning, jobTarget)) return true
+  if (workspace.sessionMissing.includes(jobTarget.id)) return false
+  if (workspace.connectionRecords?.length) {
+    return workspace.connectionRecords.some(
+      c =>
+        c.state === 'active'
+        && c.id === jobTarget.id
+        && c.provider === jobTarget.provider
+        && sameCompatBaseUrl(jobTarget.provider, c.baseUrl, jobTarget.baseUrl)
+        && c.credential === jobTarget.credential,
+    )
+  }
+  return workspace.connections.some(
+    t => t.credential !== 'forgotten' && sameTarget(t, jobTarget),
+  )
+}
+
 export function jobTargetsMatchLive(
   inputs: { target: Target; reasoningTarget?: Target },
   currentFields: Target | undefined,
@@ -475,10 +495,11 @@ export function jobTargetsMatchLive(
  * intent is already `'PAUSE'`), scoped strictly to the leading active batch's `batchId`
  * (or the single leading job for legacy rows lacking `batchId`).
  */
-export function stoppableActiveBatchJobs(jobs: readonly DesktopJobSummary[]): DesktopJobSummary[] {
+export function stoppableActiveBatchJobs(jobs: readonly DesktopJobSummary[], batchId?: string): DesktopJobSummary[] {
   const active = jobs.filter(
     j =>
-      (j.inputs.mode === 'batch' || j.inputs.mode === 'sample' || Boolean(j.inputs.batchId))
+      (batchId === undefined || (j.inputs.batchId ?? j.id) === batchId)
+      && (j.inputs.mode === 'batch' || j.inputs.mode === 'sample' || Boolean(j.inputs.batchId))
       && jobControls(j).canStop
       && j.intent === 'RUN'
       && (j.state === 'running' || j.state === 'queued'),
@@ -499,8 +520,9 @@ export function stoppableActiveBatchJobs(jobs: readonly DesktopJobSummary[]): De
 export async function stopActiveBatchJobs(
   jobs: readonly DesktopJobSummary[],
   stopJob: (id: string) => Promise<unknown>,
+  batchId?: string,
 ): Promise<void> {
-  const runningBatchJobs = stoppableActiveBatchJobs(jobs)
+  const runningBatchJobs = stoppableActiveBatchJobs(jobs, batchId)
   let firstError: unknown = null
   let hasError = false
   for (const batchJob of runningBatchJobs) {

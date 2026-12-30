@@ -48,6 +48,8 @@ export const sourceIngestionSchema = z.discriminatedUnion('status', [
     ...common, status: z.literal('failed'), completedAt: timestamp, failure: ingestionFailureSchema,
     /** Studio still holds the PDF: Retry admits it again without a new upload. */
     retryable: z.literal(true).optional(),
+    /** The host can retry this staged upload with the current layout and OCR settings. */
+    retryWithSettings: z.literal(true).optional(),
   }).strict(),
 ])
 export type SourceIngestion = z.output<typeof sourceIngestionSchema>

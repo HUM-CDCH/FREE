@@ -25,6 +25,7 @@ export function RoutePicker({
   unset,
   routable,
   probes,
+  allowed,
   onChange,
 }: {
   ariaLabel: string
@@ -32,6 +33,7 @@ export function RoutePicker({
   /** What the route runs on while it is unset. */
   unset: string
   routable: readonly ModelConnection[]
+  allowed?: (connection: ModelConnection, modelId: string) => boolean
   probes: Readonly<Record<string, ProbeView>>
   onChange: (route: Route | null) => void
 }) {
@@ -44,7 +46,8 @@ export function RoutePicker({
       label: connection.name,
       status: <ProbeDot probe={probe} />,
       note: probeNote(probe),
-      options: models.map((modelId) => ({ value: encodeRoute(connection.id, modelId), label: modelId })),
+      options: models.filter(id => !allowed || allowed(connection, id))
+        .map((modelId) => ({ value: encodeRoute(connection.id, modelId), label: modelId })),
       freeText: (typed) => encodeRoute(connection.id, typed),
     }
   })

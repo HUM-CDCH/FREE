@@ -26,6 +26,17 @@ const props = { projectContextId: '50000000-0000-4000-8000-000000000001', source
   extractionId: ids[0]!, valueId: 'v-title', name: 'title', visible: true, refreshKey: 'a', shownExtractionId: ids[0]! }
 
 describe('value History', () => {
+  it('searches past a page without a matching reading and opens the older extraction', async () => {
+    vi.mocked(readValueHistory).mockResolvedValueOnce({ ...history, readings: [], truncated: true, nextBefore: ids[1]! })
+      .mockResolvedValueOnce({ ...history, readings: [reading(ids[2]!)] })
+    const onOpen = vi.fn()
+    render(<ValueHistory {...props} onOpen={onOpen} onBack={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Older extractions' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Open Extraction of / }))
+    expect(readValueHistory).toHaveBeenLastCalledWith(props.projectContextId, props.sourceDocumentId, props.extractionId, props.valueId, expect.any(AbortSignal), ids[1])
+    expect(onOpen).toHaveBeenCalledWith(ids[2])
+  })
+
   it('lists each Extraction\'s latest reading with its decision and historical name, opens one, counts the rest and goes back', async () => {
     vi.mocked(readValueHistory).mockResolvedValue(history)
     const onOpen = vi.fn(), onBack = vi.fn()

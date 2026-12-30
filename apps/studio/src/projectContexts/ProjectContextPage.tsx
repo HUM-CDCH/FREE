@@ -15,7 +15,7 @@ import { ProjectIngestions, ProjectCodebook } from './ProjectImports'
 import type { SchemaImportTarget } from '../SchemaImport'
 import { defaultSchemaName } from '../schemaNames'
 import ProjectTemplates from './ProjectTemplates'
-import { Button, DeleteDialog, EmptyState } from '../ui'
+import { Button, DeleteSourceDialog, EmptyState } from '../ui'
 import BatchExtractionsPanel from './BatchExtractionsPanel'
 import { useSourceDocumentDownload } from './useSourceDocumentDownload'
 import { pendingSources, useProjectContexts } from './useProjectContexts'
@@ -86,6 +86,7 @@ export default function ProjectContextPage({
     retryIngestion,
     addSources,
     retrySource,
+    selectTemplate,
     deleteSourceDocument,
     refreshProjects,
   } = useProjectContexts()
@@ -139,9 +140,10 @@ export default function ProjectContextPage({
   // (phase, schemaStabilised, …) — that only ever comes from the list read,
   // so it's looked up separately here regardless of which one supplied
   // `project` above.
-  const projectSummary = projects.find(
-    (candidate) => candidate.projectContextId === projectContextId,
-  )?.summary
+  const listedProject = projects.find(candidate => candidate.projectContextId === projectContextId)
+  const projectSummary = listedProject?.summary
+  const activeTemplate = listedProject?.templateSummaries?.find(item =>
+    item.summary.currentSchemaRevisionId === projectSummary?.currentSchemaRevisionId)
   const { queued, listed: serverIngestions } = pendingSources({ ingestingSources, ingestions }, projectContextId)
   // The ingest step's own unfinished work: a file still sending, or an
   // admitted Source Ingestion still queued or parsing. Terminal failures are
@@ -223,11 +225,12 @@ export default function ProjectContextPage({
       if (!projectApi.createExtractionSchema) {
         throw new Error('Creating a template from a codebook is not available here.')
       }
-      await projectApi.createExtractionSchema(
+      const revision = await projectApi.createExtractionSchema(
         projectContextId,
         definition,
         defaultSchemaName(workbookName),
       )
+      selectTemplate?.(projectContextId, revision.extractionSchemaId)
       setSchemaRetry((attempt) => attempt + 1)
       refreshProjects()
     },
@@ -281,6 +284,25 @@ export default function ProjectContextPage({
       onTab={(tab) => onNavigate({ kind: 'project', projectContextId, tab })}
       status={
         <>
+          {activeTemplate && (
+            <label className="flex min-w-0 flex-wrap items-center gap-2 text-compact text-ink-muted">
+              <span className="font-semibold text-ink">Active template</span>
+              {selectTemplate && (listedProject?.templateSummaries?.length ?? 0) > 1 ? (
+                <select
+                  aria-label="Active template"
+                  className="min-w-0 max-w-full rounded-control border border-line-strong bg-canvas px-2 py-1 text-compact text-ink focus-visible:border-accent"
+                  value={activeTemplate.extractionSchemaId}
+                  onChange={event => selectTemplate(projectContextId, event.target.value)}
+                >
+                  {listedProject?.templateSummaries?.map(item => (
+                    <option key={item.extractionSchemaId} value={item.extractionSchemaId}>
+                      {item.name}{item.summary.schemaStabilised ? ' (Approved)' : ' (Draft)'} · v{item.revisionNumber}
+                    </option>
+                  ))}
+                </select>
+              ) : <span>{activeTemplate.name} · v{activeTemplate.revisionNumber}</span>}
+            </label>
+          )}
           {projectSummary && (
             <ProjectStatus
               summary={projectSummary}
@@ -419,6 +441,8 @@ export default function ProjectContextPage({
                 </p>
               ) : (
                 <ProjectTemplates
+                  activeId={activeTemplate?.extractionSchemaId}
+                  onSelect={selectTemplate ? id => selectTemplate(projectContextId, id) : undefined}
                   schemas={schemaList.schemas.map(schema => ({
                     id: schema.extractionSchemaId,
                     name: schema.name,
@@ -433,6 +457,7 @@ export default function ProjectContextPage({
                   syncVersion={schemaSyncVersion}
                   allowForceDelete
                   onDeleted={id => {
+                    if (activeTemplate?.extractionSchemaId === id) selectTemplate?.(projectContextId, null)
                     setSettledSchemaList((current) =>
                       current?.status === 'ready' &&
                       current.requestKey === schemaRequestKey
@@ -447,6 +472,7 @@ export default function ProjectContextPage({
                     refreshProjects()
                   }}
                   onRenamed={(id, name) => {
+                    refreshProjects()
                     setSettledSchemaList(current =>
                       current?.status === 'ready' && current.requestKey === schemaRequestKey
                         ? {
@@ -525,6 +551,8 @@ export default function ProjectContextPage({
               : null
           }
           summary={projectSummary ?? null}
+          activeTemplateId={activeTemplate?.extractionSchemaId}
+          onSelectTemplate={selectTemplate ? id => selectTemplate(projectContextId, id) : undefined}
           guidedRequest={guidedRequest}
           onGuidedRequestHandled={() => setGuidedRequest(null)}
           onNavigate={onNavigate}
@@ -539,14 +567,8 @@ export default function ProjectContextPage({
         />
       )}
       {deletingSource && (
-        <DeleteDialog
-          title="Delete Source Document"
-          description={
-            <span className="[overflow-wrap:anywhere]">
-              Deleting “{deletingSource.name}” permanently removes its
-              annotations and extractions. This cannot be undone.
-            </span>
-          }
+        <DeleteSourceDialog
+          name={deletingSource.name}
           onConfirm={() =>
             deleteSourceDocument(
               projectContextId,

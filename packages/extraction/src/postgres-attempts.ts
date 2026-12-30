@@ -5,7 +5,10 @@
  * live durable head is not an Extraction this reader shows: it is neither listed, opened nor counted.
  */
 
+import { and, or } from '@prisma-next/sql-orm-client'
 import type { DatabaseOrm } from 'db'
+import { currentReviews, resultRevisions } from 'db/current-reviews'
+import { savedRevision } from 'db/review-values'
 import { z } from 'zod'
 import { durableHeadSchema, durableStatus, durableValueSchema, type DurableHead } from './durable-contract.js'
 import { modelChoice, storedSettings } from './extraction-method.js'
@@ -67,14 +70,13 @@ export async function readDurableSummaries(orm: DatabaseOrm, heads: ReadonlyMap<
   if (heads.size === 0) return summaries
   const finalizations = await orm.extraction_runtime.Finalization.where(row => row.extractionId.in([...heads.keys()]))
     .select('extractionId', 'snapshotVersion', 'feedbackVersion', 'createdAt').orderBy(row => row.createdAt.desc()).all()
-  const latest = new Map<string, FinalizedReview>(), current = new Map<string, FinalizedReview>()
+  const latest = new Map<string, FinalizedReview>()
+  const current = await currentReviews(orm, heads, finalizations)
   for (const { extractionId, ...finalization } of finalizations) {
     if (!latest.has(extractionId)) latest.set(extractionId, finalization)
-    if (finalization.snapshotVersion === heads.get(extractionId)?.snapshotVersion && !current.has(extractionId))
-      current.set(extractionId, finalization)
   }
-  // Each version group is one bulk read of exactly the heads' current cuts. Read groups sequentially so a batch
-  // poll never queues one pool checkout per member, and never reads historical snapshot payloads.
+  // Select all live cuts in one checkout, without reading any historical payload.
+  // Pair each version with its own IDs, otherwise an older cut of another member can leak in.
   const groups = new Map<number, string[]>()
   for (const head of heads.values()) {
     summaries.set(head.id, { reviewable: false, missing: 0, review: null, finalizedReview: latest.get(head.id) ?? null })
@@ -83,18 +85,19 @@ export async function readDurableSummaries(orm: DatabaseOrm, heads: ReadonlyMap<
     group.push(head.id)
     groups.set(head.snapshotVersion, group)
   }
-  for (const [version, ids] of groups) {
-    const snapshots = await orm.extraction_runtime.Snapshot.where(row => row.extractionId.in(ids))
-      .where({ version }).select('extractionId', 'values').all()
+  if (groups.size) {
+    const snapshots = await orm.extraction_runtime.Snapshot.where(row => or(
+      ...Array.from(groups, ([version, ids]) => and(row.version.eq(version), row.extractionId.in(ids))),
+    )).select('extractionId', 'values').all()
     for (const snapshot of snapshots) {
       const all = summaryValuesSchema.parse(snapshot.values).filter(value => !isRetiredNativePlaceholder(value))
       const values = all.filter(value => value.processing === 'saved')
       const summary = summaries.get(snapshot.extractionId)!
       summary.reviewable = values.length > 0
       summary.missing = all.filter(value => value.processing === 'absent').length
-      const schemaRevisionId = values[0]?.schemaRevisionId, finalized = current.get(snapshot.extractionId)
-      if (schemaRevisionId && finalized && values.every(value => value.schemaRevisionId === schemaRevisionId))
-        summary.review = { ...finalized, schemaRevisionId }
+      const schemaRevisionId = savedRevision(values), finalized = current.get(snapshot.extractionId)
+      if (schemaRevisionId && finalized)
+        summary.review = { snapshotVersion: finalized.snapshotVersion, feedbackVersion: finalized.feedbackVersion, createdAt: finalized.createdAt, schemaRevisionId }
     }
   }
   return summaries
@@ -157,27 +160,15 @@ export async function attemptSnapshot(orm: DatabaseOrm, attempt: DerivedAttempt)
   }
 }
 
-async function loadAttempts(
-  orm: DatabaseOrm,
-  extractionIds: readonly string[],
-): Promise<ReadonlyMap<string, ExtractionAttemptSnapshot>> {
-  const ids = [...new Set(extractionIds)]
-  if (ids.length === 0) return new Map()
-  const derived = await deriveAttempts(orm, await readAttemptRows(orm, ids))
-  const attempts = new Map<string, ExtractionAttemptSnapshot>()
-  for (const [id, attempt] of derived) attempts.set(id, await attemptSnapshot(orm, attempt))
-  return attempts
-}
-
 /** Every durable Extraction of the document, interactive or a batch member, in any lifecycle state, newest first, with
  *  the heads. The first on the current Source Representation is the one the document opens on, and admission refuses
  *  a single run while it is unfinished (ADR 0020). */
 export async function documentAttempts(orm: DatabaseOrm, sourceDocumentId: string): Promise<{
   heads: ReadonlyMap<string, DurableHead>
-  candidates: { id: string; sourceRepresentationRevisionId: string; createdAt: Date }[]
+  candidates: { id: string; schemaRevisionId: string; sourceRepresentationRevisionId: string; createdAt: Date }[]
 }> {
   const rows = await orm.public.Extraction.where({ sourceDocumentId })
-    .select('id', 'sourceRepresentationRevisionId', 'createdAt')
+    .select('id', 'schemaRevisionId', 'sourceRepresentationRevisionId', 'createdAt')
     .all()
   const heads = await readRuntimeHeads(orm, rows.map(row => row.id))
   const candidates = rows.filter(row => heads.has(row.id))
@@ -190,36 +181,63 @@ export async function loadDocumentExtractions(
   orm: DatabaseOrm,
   input: ReadDocumentExtractionsInput,
 ): Promise<DocumentExtractionsSnapshot | null> {
-  const { heads, candidates } = await documentAttempts(orm, input.sourceDocumentId)
+  const { heads, candidates: all } = await documentAttempts(orm, input.sourceDocumentId)
+  const revisionFor = await resultRevisions(orm, all, heads)
+  const family = input.extractionSchemaId && all.length
+    ? new Set((await orm.public.SchemaRevision.where({ extractionSchemaId: input.extractionSchemaId }).select('id').all()).map(row => row.id))
+    : null
+  const candidates = family ? all.filter(row => family.has(revisionFor(row))) : all
   const currentRepresentationId = (await orm.public.SourceRepresentationRevision.where({
     sourceDocumentId: input.sourceDocumentId,
   }).select('id').orderBy([
     (revision) => revision.revisionNumber.desc(),
     (revision) => revision.id.desc(),
   ]).first())?.id
+  const newest = all.find(row => row.sourceRepresentationRevisionId === currentRepresentationId)
   const selected = input.extractionId
     ? (candidates.find((candidate) => candidate.id === input.extractionId) ?? null)
     : (candidates.find((candidate) => candidate.sourceRepresentationRevisionId === currentRepresentationId) ?? null)
   if (input.extractionId && !selected) return null
   const representationId = selected?.sourceRepresentationRevisionId ?? currentRepresentationId
   if (!representationId) return null
-  // "Latest reviewed" is the Extraction with the most recent named finalization; its snapshot names that cut.
+  // A named review follows the template of its snapshot, including after a change of inputs.
   const finalizations = heads.size ? await orm.extraction_runtime.Finalization.where(row => row.extractionId.in([...heads.keys()]))
-    .select('extractionId', 'createdAt').orderBy(row => row.createdAt.desc()).all() : []
-  const reviewedTime = (id: string) => finalizations.find(item => item.extractionId === id)?.createdAt ?? null
-  const latestReviewed = candidates
-    .filter((row) => reviewedTime(row.id) !== null)
-    .sort((left, right) =>
-      reviewedTime(right.id)!.getTime() - reviewedTime(left.id)!.getTime() ||
-      right.createdAt.getTime() - left.createdAt.getTime() ||
-      right.id.localeCompare(left.id))[0] ?? null
-  const attempts = await loadAttempts(orm, [
-    ...(selected ? [selected.id] : []),
-    ...(latestReviewed ? [latestReviewed.id] : []),
+    .select('extractionId', 'snapshotVersion', 'feedbackVersion', 'createdAt').orderBy(row => row.createdAt.desc()).all() : []
+  const byId = new Map(all.map(row => [row.id, row]))
+  let reviewed: typeof finalizations[number] | undefined
+  for (const cut of finalizations) {
+    if (reviewed && cut.createdAt < reviewed.createdAt) break
+    const row = byId.get(cut.extractionId)!
+    if (family && !family.has(revisionFor(row, cut.snapshotVersion))) continue
+    const previous = reviewed && byId.get(reviewed.extractionId)
+    if (!previous || row.createdAt > previous.createdAt || (+row.createdAt === +previous.createdAt && row.id > previous.id))
+      reviewed = cut
+  }
+  const ids = new Set([selected?.id, input.extractionSchemaId ? newest?.id : null, reviewed?.extractionId]
+    .filter((id): id is string => !!id))
+  const attempts = ids.size ? await deriveAttempts(orm, await readAttemptRows(orm, [...ids])) : new Map<string, DerivedAttempt>()
+  const snapshots = new Map<string, Promise<ExtractionAttemptSnapshot>>()
+  const resolve = (id?: string, cut?: FinalizedReview) => {
+    const attempt = id && attempts.get(id)
+    if (!attempt) return null
+    const schemaRevisionId = revisionFor(attempt.row, cut?.snapshotVersion)
+    const key = `${attempt.row.id}:${schemaRevisionId}`
+    let pending = snapshots.get(key)
+    if (!pending) {
+      pending = attemptSnapshot(orm, { ...attempt, row: { ...attempt.row, schemaRevisionId } })
+      snapshots.set(key, pending)
+    }
+    return cut ? pending.then(snapshot => ({ ...snapshot, finalizedReview: cut })) : pending
+  }
+  const [latestAttempt, newestAttempt, latestReviewed] = await Promise.all([
+    resolve(selected?.id), input.extractionSchemaId ? resolve(newest?.id) : null,
+    reviewed ? resolve(reviewed.extractionId, {
+      snapshotVersion: reviewed.snapshotVersion, feedbackVersion: reviewed.feedbackVersion, createdAt: reviewed.createdAt,
+    }) : null,
   ])
   return {
     sourceRepresentationRevisionId: representationId,
-    latestAttempt: selected ? attempts.get(selected.id) ?? null : null,
-    latestReviewed: latestReviewed ? attempts.get(latestReviewed.id) ?? null : null,
+    ...(input.extractionSchemaId ? { newestAttempt } : {}),
+    latestAttempt, latestReviewed,
   }
 }

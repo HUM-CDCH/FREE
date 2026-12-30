@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { ClearGlyph, OpenGlyph, PauseGlyph, PlayGlyph, RerunExtractionGlyph, StopGlyph } from './ui/icons'
 import type { RecordScope } from 'extraction/schema'
 import { countSchemaNodes } from '../shared/template'
+import type { ChatRecipients } from '../shared/modelConfig.contract'
 import { PROJECT_CHAT_TEXT_LIMIT } from '../shared/projectChat.contract'
 import type { ChatWhere } from '../shared/schemaChat.contract'
 import ChatDrawer, { MessageComposer } from './ChatDrawer'
@@ -27,6 +28,7 @@ const PRE_SCHEMA_EMPTY = "Ask about the document, or say what to extract. I'll s
 
 export type RailChatProps = {
   actionsSlot?: HTMLElement | null
+  recipients?: ChatRecipients | null
   chat: SchemaChat
   schema: SchemaEditorController
   sourceDocumentName: string
@@ -43,7 +45,7 @@ export type RailChatProps = {
     start: (kind: 'pilot' | 'batch', sourceDocumentIds: readonly string[], extractToken?: string) => void
     approve: () => void
     /** Stops the project's running Batch Extraction: every member still at work. */
-    stopBatch: () => void
+    stopBatch: (batchExtractionId: string) => void
     open: (target: NonNullable<StepOption['target']>) => void
     /** Opens the project page, where an approved template's batch is extracted, reviewed and exported (ADR 0041). */
     openProject: () => void
@@ -56,16 +58,20 @@ export type RailChatProps = {
   } | null
   /** The chat's corrections of the result Results shows (ADR 0035), where the workspace has one to correct. */
   corrections?: ResultCorrections | null
-  /** Pause, Resume, Retry and Stop for the latest Extraction, where the workspace offers them.
+  /** Pause, Resume, Retry and Stop for the displayed Extraction, where the workspace offers them.
    *  May return `false` (or a Promise resolving to `false`) when a confirmation dialog was canceled. */
   control?: (Exclude<GuideInput['control'], null> & {
     command: (action: 'pause' | 'resume' | 'retry' | 'stop') => boolean | void | Promise<boolean | void>
     /** Notifies the host while a halted Extraction is being stopped for a restart so cross-template restarts stay observable until STOPPED. */
     onRestartTarget?: (extractionId: string | null) => void
   }) | null
+  /** The live extraction behind the displayed results, even when opened from History. */
   latest: GuideInput['latest']
+  /** A newer run may finish in the background. Announce it only on its own results. */
+  monitored?: Pick<NonNullable<GuideInput['latest']>, 'extractionId' | 'status'> | null
   /** A read-only inspection: the chat offers no step. */
   readOnly?: boolean
+  readOnlyReason?: string
   /** Optional host capability flags controlling workflow copy (default to Studio Web capabilities). */
   capabilities?: GuideInput['capabilities']
   /** Optional host-specific reason the current template draft is not yet executable (e.g. empty groups, duplicate names). */
@@ -82,7 +88,7 @@ export type RailChatProps = {
   mode?: 'full' | 'step'
   /** While this document's review waits, the next document waiting after it, and opening it; null when none. */
   onReviewFollowing?: (following: NextReview | null) => void
-  /** Maximum characters accepted by the main chat composer (defaults to PROJECT_CHAT_TEXT_LIMIT = 20,000; Desktop passes 12,000). */
+  /** Maximum characters accepted by the main chat composer (defaults to PROJECT_CHAT_TEXT_LIMIT = 20,000). */
   maxMessageLength?: number
 }
 
@@ -97,7 +103,7 @@ export type NextReview = { name: string; open: () => void }
  * schema, edit requests and proposals after) and the next step with its numbered options. Under another rail view the
  * next step and the composer stay in view, so the way on is always the chat's.
  */
-export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName, onGenerate, onRegenerate, recordScope, run = null, corrections = null, control = null, project = null, latest, readOnly = false, capabilities, executableBlocker = null, resultsShown = false, templateShown = false, onShowView, onCompareWithPrevious, mode = 'full', onReviewFollowing, maxMessageLength = PROJECT_CHAT_TEXT_LIMIT }: RailChatProps) {
+export default function RailChat({ actionsSlot, recipients, chat, schema, sourceDocumentName, onGenerate, onRegenerate, recordScope, run = null, corrections = null, control = null, project = null, latest, monitored, readOnly = false, readOnlyReason, capabilities, executableBlocker = null, resultsShown = false, templateShown = false, onShowView, onCompareWithPrevious, mode = 'full', onReviewFollowing, maxMessageLength = PROJECT_CHAT_TEXT_LIMIT }: RailChatProps) {
   const snap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const { instructions, proposalReview, recovery } = chat
   const pending = proposalReview.pending
@@ -123,12 +129,13 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   } else if (templateReady && (snap.generating || snap.view !== 'editing')) setTemplateReady(false)
   // Likewise each run of this document seen at work and then completed holds the chat at Results ready; a run already
   // completed when the chat first sees it (an opened document) does not.
-  const [seenRun, setSeenRun] = useState(latest && { id: latest.extractionId, status: latest.status })
+  const watched = monitored ?? latest
+  const [seenRun, setSeenRun] = useState(watched && { id: watched.extractionId, status: watched.status })
   const [resultsReady, setResultsReady] = useState<string | null>(null)
-  if ((latest?.extractionId ?? null) !== (seenRun?.id ?? null) || (latest && latest.status !== seenRun?.status)) {
-    setSeenRun(latest && { id: latest.extractionId, status: latest.status })
-    setResultsReady(latest?.status === 'COMPLETED' && seenRun?.id === latest.extractionId ? latest.extractionId
-      : latest?.extractionId === resultsReady ? resultsReady : null)
+  if ((watched?.extractionId ?? null) !== (seenRun?.id ?? null) || (watched && watched.status !== seenRun?.status)) {
+    setSeenRun(watched && { id: watched.extractionId, status: watched.status })
+    setResultsReady(watched?.status === 'COMPLETED' && seenRun?.id === watched.extractionId ? watched.extractionId
+      : watched?.extractionId === resultsReady ? resultsReady : null)
   }
   // Whether the researcher chose to try the template on more documents, kept with the project in this browser so
   // another document goes on with it.
@@ -379,7 +386,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
         control?.onRestartTarget?.(null)
         void control?.command('stop')
       },
-      'stop-batch': () => project?.stopBatch(),
+      'stop-batch': () => { if (option.batchExtractionId) project?.stopBatch(option.batchExtractionId) },
       pilot: () => {
         // The trial on more documents starts: after its review the chat asks for the approval again.
         if (card.key.startsWith('more-trial:')) setMore('ask')
@@ -470,8 +477,9 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       Messages can be at most {maxMessageLength.toLocaleString('en-US')} characters. Shorten your message or split it into smaller messages.
     </p>
   ) : undefined
+  const recipientMissing = recipients !== undefined && !recipients?.assistant
   const ask = () => {
-    if (readOnly) return
+    if (readOnly || recipientMissing) return
     const trimmed = instructions.draft.trim()
     if (!trimmed || trimmed.length > maxMessageLength) return
     const offered = offer(step)
@@ -481,7 +489,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     void chat.ask(undefined, offered)
   }
   const send = () => {
-    if (readOnly) return
+    if (readOnly || recipientMissing) return
     const trimmed = chat.input.trim()
     if (!trimmed || trimmed.length > maxMessageLength) return
     const offered = offer(step)
@@ -493,7 +501,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
 
   const blocked = !!pending || chat.loading || !!corrections?.busy
   // What is typed in place of a step goes where the composer's message would.
-  const canSay = !readOnly && (preSchema ? chat.asking === null : editable && !blocked)
+  const canSay = !recipientMissing && !readOnly && (preSchema ? chat.asking === null : editable && !blocked)
 
   // A message that asked to make the template, or agreed to the step it was sent beside, is carried out as the workspace
   // stands now (ADR 0034): before the first template, Generate template comes back here; after it, the Regenerate
@@ -608,7 +616,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   // In a card the composer is its way past the step, and says so; else what the conversation takes now.
   const blockedComposerHint =
     readOnly
-      ? 'Return to the latest results to edit in chat.'
+      ? readOnlyReason ?? 'Return to the latest results to edit in chat.'
       : snap.historicalPreview !== null || snap.previewingRevisionId !== null
         ? 'Close the historical preview in Template to continue editing in chat.'
         : snap.save?.status === 'conflict'
@@ -627,7 +635,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     <MessageComposer ref={composerRef} maxLines={maxLines} density={sayInCard ? 'compact' : 'default'}
       className={sayInCard ? 'scroll-my-2' : ''} aria-label={composerHint} placeholder={composerHint}
       value={composerValue} disabled={readOnly || (!preSchema && (!editable || blocked))}
-      sendDisabled={composerTooLong}
+      sendDisabled={composerTooLong || recipientMissing}
       onChange={preSchema ? instructions.setDraft : chat.setInput}
       onSend={preSchema ? ask : send} sendLabel={preSchema ? 'Send message' : 'Send'}
       onStop={preSchema ? (chat.asking !== null ? chat.stopAsking : undefined) : (chat.loading ? chat.cancel : undefined)}
@@ -660,6 +668,14 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
         bar={shownCard || generate || undefined} composer={sayInCard ? null : composer} composerError={sayInCard ? undefined : composerError}>
         <ChatTranscript chat={chat} empty={preSchema ? PRE_SCHEMA_EMPTY : CONVERSATION_EMPTY} after={pendingAsk} readOnly={readOnly} />
       </ChatDrawer>
+      {!readOnly && recipients !== undefined && (
+        <div className="shrink-0 border-t border-line bg-surface px-3 py-1 text-compact text-ink-muted [overflow-wrap:anywhere]" role="group" aria-label="Model destinations">
+          {recipients ? <>
+            <p>Chat, PDF questions and corrections · {recipients.assistant ?? 'Choose an Assistant model to send messages'}</p>
+            <p>Template generation and edits · {recipients.template ?? 'Choose a Template model'}</p>
+          </> : <p>Model destinations unavailable. Check your saved models before sending.</p>}
+        </div>
+      )}
       {project?.addDocuments && !project.pickDocuments && (
         <input ref={setFileInput} className="sr-only" type="file" tabIndex={-1} aria-hidden="true" accept=".pdf,application/pdf" multiple
           data-testid="chat-upload"

@@ -64,6 +64,16 @@ const server = createServer(async (req, res) => {
     const secret = JSON.stringify(req.headers.authorization.slice('Bearer '.length)).replace('opaque', '\\u006fpaque')
     answer.choices[0].message.content = '{"title":[' + secret + '],"title":"Atlante"}'
   }
+  if (action === 'progress' || action === 'stall') {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.write(' ')
+    if (action === 'stall') return
+    for (let i = 0; i < 10; i++) {
+      await new Promise(resolve => setTimeout(resolve, 45))
+      res.write(' ')
+    }
+    return res.end(JSON.stringify(answer))
+  }
   if (action === 'static') answer.choices[0].message.content = text
   if (action === 'duplicate')
     answer.choices[0].message.content = '{"title":"Wrong",' + answer.choices[0].message.content.slice(1)
@@ -89,6 +99,22 @@ const config = {
   maxTokens: 8192,
   apiKey: key,
 }
+test('HTTP extraction inactivity clocks follow chunks, then stop once if no new data arrives', async () => {
+  let chunks = 0
+  const working = { ...request, timeoutMs: 300, onProviderData: () => chunks++ }
+  try {
+    action = 'progress'
+    assert.deepEqual(await complete(config, working), reply)
+    assert.ok(chunks >= 2)
+    action = 'stall'
+    await assert.rejects(complete(config, working), /inference_timeout/)
+    assert.equal(seen.length, 2)
+  } finally {
+    seen.length = 0
+    action = undefined
+  }
+})
+
 test('single request, mandatory format, no discovery, hidden annotations', async () => {
   assert.deepEqual(await complete(config, request), reply)
   assert.equal(seen.length, 1)
@@ -1945,6 +1971,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   else if (msg.method === 'thread/start') send({ id: msg.id, result: { model: 'gpt-5', modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false }, thread: { id: 'th-1', ephemeral: true, modelProvider: 'openai' } } })
   else if (msg.method === 'turn/start') {
     send({ id: msg.id, result: { turn: { id: 'tu-1' } } })
+    for (const delta of ['{"title":', '', '"Atlante"}'])
+      send({ method: 'item/agentMessage/delta', params: { threadId: 'th-1', turnId: 'tu-1', delta } })
     send({ method: 'item/completed', params: { threadId: 'th-1', turnId: 'tu-1', item: { type: 'agentMessage', text: '{"title":"Atlante"}' } } })
     send({ method: 'thread/tokenUsage/updated', params: { threadId: 'th-1', turnId: 'tu-1', tokenUsage: { total: { inputTokens: 100, outputTokens: 20 } } } })
     send({ method: 'turn/completed', params: { threadId: 'th-1', turnId: 'tu-1', turn: { id: 'tu-1', status: 'completed' } } })
@@ -1983,6 +2011,12 @@ for await (const line of createInterface({ input: process.stdin })) {
   const methodsBeforeTurn = readFileSync(logFile, 'utf8').trim().split(/\r?\n/).filter(Boolean)
   assert.ok(methodsBeforeTurn.includes('thread/start'))
   assert.equal(methodsBeforeTurn.includes('turn/start'), false, 'revoked Codex MUST NOT receive turn/start with document content')
+
+  let progress = 0
+  const reply = await complete(codexCfg, { ...request, onProviderData: () => { progress++ } },
+    AbortSignal.timeout(9000), [process.execPath, scriptFile, logFile])
+  assert.equal(reply.text, '{"title":"Atlante"}')
+  assert.equal(progress, 3, 'two nonempty answer deltas and the completed message, excluding metadata')
 })
 
 test('classifyHttp4xxError rejects sub-parameter/strict complaints even with unsupported_parameter code and accepts response_format field refusals', async (t) => {

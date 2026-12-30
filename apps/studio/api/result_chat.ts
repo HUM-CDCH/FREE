@@ -2,12 +2,12 @@ import { createDurableRepository, DurableNotFound } from 'extraction/durable'
 import type { ResearcherProjectStore } from '../../../packages/db/src/project-store.js'
 import { studioDbos } from '../server/dbos.js'
 import { ApiError, apiErrorResponse, assertFormFields, json, parseFormRequest, parseTemperature } from './_http.js'
-import { awaitOperation, startOrJoinOperation, type ModelOperationClient } from './_model_operation.js'
+import { awaitOperation, expectedModelRoutes, startOrJoinOperation, type ModelOperationClient } from './_model_operation.js'
 import { PROPOSE_RESULT_CORRECTIONS, type ResultCorrectionInput, type ResultCorrectionProposed } from './_result_correction_workflow.js'
-import { formChatHistory, formContextIdentity } from './_schema_edit.js'
+import { formChatHistory, formChatMessage, formContextIdentity } from './_schema_edit.js'
 import { chatViewSchema, type ChatView } from '../shared/schemaChat.contract.js'
 
-const FIELDS = ['extraction_id', 'snapshot_version', 'operation_id', 'message', 'history', 'temperature', 'view'] as const
+const FIELDS = ['extraction_id', 'snapshot_version', 'operation_id', 'message', 'history', 'temperature', 'view', 'expected_models'] as const
 
 type ResultHead = Readonly<{ projectId: string; snapshotVersion: number; feedbackVersion: number }>
 
@@ -47,9 +47,7 @@ export function createPostResultChat(
     try {
       const form = await parseFormRequest(request)
       assertFormFields(form, FIELDS)
-      const message = form.get('message')
-      if (typeof message !== 'string' || !message.trim())
-        throw new ApiError(400, 'invalid_request', 'message is required')
+      const message = formChatMessage(form, 'message')
       const extractionId = formContextIdentity(form, 'extraction_id')
       const operationId = formContextIdentity(form, 'operation_id')
       const head = await readHead(extractionId).catch((error: unknown) => {
@@ -58,11 +56,12 @@ export function createPostResultChat(
       })
       const input: ResultCorrectionInput = {
         operationId,
+        ...expectedModelRoutes(form),
         owner,
         extractionId,
         snapshotVersion: snapshotOf(form, head),
         feedbackVersion: head.feedbackVersion,
-        message: message.trim(),
+        message,
         history: formChatHistory(form),
         temperature: parseTemperature(form.get('temperature')) ?? null,
         view: formView(form),

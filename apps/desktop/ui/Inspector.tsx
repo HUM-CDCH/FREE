@@ -13,7 +13,7 @@ import { batchExecutionStatus } from 'extraction/batch'
 import { projectLatest } from '../../studio/src/projectContexts/batchExtractions'
 import type { EvidenceLink } from 'extraction/durable-types'
 import type { ParsedDocument, ParsedEvidenceAnchor } from 'extraction/parsed-document'
-import { duplicateFieldKeys, enumerateFieldPaths, schemaDefinitionToTemplate, type SavedSchemaDefinition } from 'extraction/schema'
+import { duplicateFieldKeys, enumerateFieldPaths, schemaDefinitionToTemplate, strategyOf, type SavedSchemaDefinition } from 'extraction/schema'
 import type { BatchExtraction, BatchExtractionMember, LatestExtraction } from '../../studio/shared/batchExtraction.contract'
 import type { ExtractionExecutionStatus } from '../../studio/shared/extraction.contract'
 import { BatchApiContext, type ProjectExtractionsResponse } from '../../studio/src/batchApi'
@@ -85,6 +85,8 @@ import {
   jobControls,
   jobStatus,
   jobTargetsMatchLive,
+  isTargetRecoverable,
+  formatConnectionIdentity,
   sourceFailureHelp,
   stopActiveBatchJobs,
   useSession,
@@ -113,31 +115,24 @@ export function shouldSelectMutatedSchema(options: {
 }): boolean {
   const { mounted, currentSelectedSchemaId, mutatedSchemaId } = options
   if (!mounted || !mutatedSchemaId) return false
-  return currentSelectedSchemaId === null || currentSelectedSchemaId === mutatedSchemaId
-}
-
-export function computeResultsReadOnly(
-  shown: Pick<DesktopJobSummary, 'id'> | undefined,
-  latestJob: Pick<DesktopJobSummary, 'id'> | undefined,
-  historicalResultsReadOnly: boolean,
-): boolean {
-  return Boolean((shown && latestJob && shown.id !== latestJob.id) || historicalResultsReadOnly)
+  // Only initialization needs to choose a template. An autosave of an
+  // automatically opened template must not turn it into a saved preference.
+  return currentSelectedSchemaId === null
 }
 
 export function resolveCorrectionTarget(
   shown: Pick<DesktopJobSummary, 'id' | 'version'> | undefined,
-  latestJob: Pick<DesktopJobSummary, 'id'> | undefined,
   historicalResultsReadOnly: boolean,
   displayedSnapshot?: DisplayedSnapshot | null,
 ): { extractionId: string; snapshotVersion: number } | null {
-  if (!shown || shown.version <= 0) return null
-  if (computeResultsReadOnly(shown, latestJob, historicalResultsReadOnly)) return null
+  if (!shown || shown.version <= 0 || historicalResultsReadOnly) return null
   if (displayedSnapshot !== undefined) {
     if (
       displayedSnapshot === null
       || displayedSnapshot.failed
       || displayedSnapshot.jobId !== shown.id
-      || displayedSnapshot.version !== shown.version
+      || displayedSnapshot.version < 1 || displayedSnapshot.version > shown.version
+      || (displayedSnapshot.version !== shown.version && !displayedSnapshot.pinnedCut)
     ) {
       return null
     }
@@ -260,9 +255,6 @@ export async function flushDirtySchemaBeforeQuit(
     throw new Error(`Could not save your template edits before quitting: ${detail}`)
   }
 }
-
-/** Maximum message length accepted by Desktop's schemaChat / editSchema / proposeCorrections IPC contracts. */
-export const DESKTOP_CHAT_MESSAGE_LIMIT = 12_000
 
 export type InspectorNavLocation = {
   projectId: string
@@ -404,6 +396,7 @@ export function computeRunAvailability(options: {
   hasExtractTarget: boolean
   codexUnavailable: boolean
   openSourceJob: boolean
+  blockedByOtherJob?: boolean
   savingForRun: boolean
   readOnly: boolean
   latestActive: boolean
@@ -451,24 +444,18 @@ export function computeRunAvailability(options: {
 
   const extractUnavailableReason = baseReason(schemaBlocker, true, true)
   const railRunUnavailableReason = baseReason(proposalOnlyBlocker ? null : schemaBlocker, true, !proposalOnlyBlocker)
-  // Restart stops the halted extraction first, so an open job on this document does not block it —
-  // but a missing/unavailable provider, read-only state, or non-executable/blocked template MUST disable restart.
-  const restartUnavailableReason = readOnly ? 'Read-only view.' : baseReason(schemaBlocker, false, true)
+  // Restart stops only the visible extraction. A different run may still block admission.
+  const restartUnavailableReason = readOnly ? 'Read-only view.'
+    : baseReason(schemaBlocker, Boolean(options.blockedByOtherJob), true)
   const canRunFromChat = !readOnly && !latestActive && railRunUnavailableReason === null
   return { extractUnavailableReason, railRunUnavailableReason, restartUnavailableReason, canRunFromChat }
 }
 
-/**
- * Excludes documents that currently have an unfinished extraction so pilot/trial selection
- * never collides with the queue's unique unfinished-source constraint and rolls back eligible documents.
- */
+/** A pilot is a batch. It can include a PDF already being processed in another run. */
 export function eligiblePilotDocuments(
   sources: readonly DesktopWorkspaceState['sources'][number][],
-  jobs: readonly DesktopJobSummary[],
 ): Array<{ id: string; name: string }> {
-  return sources
-    .filter(s => !hasOpenJob(jobs, s.id))
-    .map(s => ({ id: s.documentId, name: s.name }))
+  return sources.map(s => ({ id: s.documentId, name: s.name }))
 }
 
 /**
@@ -748,8 +735,9 @@ export type InspectorProps = {
     extractToken?: string,
     expectedTarget?: Target,
     expectedReasoningTarget?: Target | null,
+    batchStrategy?: 'ARTICLE' | 'CATALOG',
   ) => Promise<string | undefined>
-  onControl: (job: JobSummary, action: 'pause' | 'resume' | 'retry' | 'restart' | 'stop') => Promise<boolean | void>
+  onControl: (job: JobSummary, action: 'pause' | 'resume' | 'resume-saved' | 'retry' | 'restart' | 'stop') => Promise<boolean | void>
   onPinRestartJob?: (jobId: string | null) => void
   onOpenDocument: NonNullable<RailChatProps['project']>['open']
   roundId?: string | null
@@ -813,13 +801,6 @@ export default function Inspector({
     ?? schemaRow?.extractionSchemaId
     ?? selectedSchemaId
 
-  // Pin implicitly opened template immediately so autosave never silently jumps to another template.
-  useEffect(() => {
-    if (selectedSchemaId === null && activeExtractionSchemaId) {
-      onSelectSchema(activeExtractionSchemaId)
-    }
-  }, [selectedSchemaId, activeExtractionSchemaId, onSelectSchema])
-
   const inspectorMountedRef = useRef(true)
   const viewRef = useRef(view)
   viewRef.current = view
@@ -865,7 +846,9 @@ export default function Inspector({
   })
   const schemaSnap = useSyncExternalStore(schema.subscribe, schema.snapshot, schema.snapshot)
   const schemaHydration = useSyncExternalStore(schema.subscribe, schema.hydration, schema.hydration)
-  const schemaHydrationIdle = schemaHydration.status === 'idle'
+  const switchingTemplate = !!activeExtractionSchemaId && schemaSnap.extractionSchemaId !== null
+    && activeExtractionSchemaId !== schemaSnap.extractionSchemaId
+  const schemaHydrationIdle = schemaHydration.status === 'idle' && !switchingTemplate
   const schemaReady = schemaHydrationIdle && schemaSnap.view === 'editing'
 
   const shown = job ?? latestJob
@@ -878,7 +861,6 @@ export default function Inspector({
   const shownReading = useDurableReading(shownReader)
   const shownPage = shownJobId && shownReading?.latestPage?.extractionId === shownJobId ? shownReading.latestPage : null
   const shownHasPendingSelection = isResumeBlockedByPendingSelection(shownReading?.state)
-  const latestHasPendingSelection = Boolean(shownJobId && latestJob?.id === shownJobId && shownHasPendingSelection)
 
   const [cutNonce, setCutNonce] = useState(0)
   const [valueHistoryTarget, setValueHistoryTarget] = useState<{ extractionId: string; valueId: string; name: string } | null>(null)
@@ -888,9 +870,9 @@ export default function Inspector({
   const latestForHistory = shown && shown.inputs.sourceRevisionId !== source.id && latestJob?.inputs.sourceRevisionId !== source.id
     ? data.jobs.find(j => j.documentId === source.documentId && j.inputs.sourceRevisionId === source.id) ?? latestJob
     : latestJob
-  const baseReadOnly = Boolean(shown && latestForHistory && shown.id !== latestForHistory.id)
-  const { activeDisplayedCut, handleDisplayedCut, localHistoricalCutReadOnly, shownReadOnly: readOnly, routeCutKey, shownCut } = useDisplayedReview({
-    extractionId: shownJobId ?? null, initialCut: activeInitialCut, readOnly: baseReadOnly, nonce: cutNonce,
+  const hasNewerExtraction = Boolean(shown && latestForHistory && shown.id !== latestForHistory.id)
+  const { activeDisplayedCut, handleDisplayedCut, localHistoricalCutReadOnly, shownReadOnly: readOnly, resultsKey, shownCut } = useDisplayedReview({
+    extractionId: shownJobId ?? null, initialCut: activeInitialCut, readOnly: false, nonce: cutNonce,
     onLive: next => {
       // "Show the latest results" drops the named cut from the current navigation target.
       if (next.snapshotVersion === shown?.version) onSelectHistoricalJob?.(next.extractionId)
@@ -900,8 +882,8 @@ export default function Inspector({
   const dataRef = useRef(data)
   useLayoutEffect(() => { dataRef.current = data })
 
-  const latestJobRef = useRef(latestJob)
-  useEffect(() => { latestJobRef.current = latestJob })
+  const shownJobRef = useRef(shown)
+  useLayoutEffect(() => { shownJobRef.current = shown })
 
   const chatScope = useMemo(
     () => ({ projectContextId: projectId, sourceDocumentId: source.documentId, name: source.name }),
@@ -922,7 +904,7 @@ export default function Inspector({
           recordScope: snap.recordScope,
         }
       },
-      hasExtraction: () => !!latestJobRef.current,
+      hasExtraction: () => !!shownJobRef.current,
       getChatTarget: () => assignedTarget(dataRef.current, 'chat'),
       getSchemaTarget: () => assignedTarget(dataRef.current, 'schema'),
       getExtractTarget: () => assignedTarget(dataRef.current, 'extract'),
@@ -937,7 +919,6 @@ export default function Inspector({
     sourceRepresentationId: effectiveSourceRevisionId,
     scope: chatScope,
     transport: chatTransport,
-    maxMessageLength: DESKTOP_CHAT_MESSAGE_LIMIT,
   })
 
   const [reviewRefreshKey, setReviewRefreshKey] = useState(0)
@@ -952,20 +933,18 @@ export default function Inspector({
     }
   }, [shownPage])
   const displayedSnapshot: DisplayedSnapshot | null = activeDisplayedCut
-    ? { jobId: activeDisplayedCut.extractionId, version: activeDisplayedCut.snapshotVersion, failed: false }
+    ? { jobId: activeDisplayedCut.extractionId, version: activeDisplayedCut.snapshotVersion, failed: false, pinnedCut: activeDisplayedCut.pinnedCut }
     : activeInitialCut === null && shownPage && shownJobId
       ? { jobId: shownJobId, version: shownPage.snapshotVersion, failed: Boolean(shownReading?.pageError) }
       : null
   const shownVersion = shown?.version
-  const latestJobId = latestForHistory?.id
   const correctionTarget = useMemo(
     () => resolveCorrectionTarget(
       shownJobId !== undefined && shownVersion !== undefined ? { id: shownJobId, version: shownVersion } : undefined,
-      latestJobId !== undefined ? { id: latestJobId } : undefined,
-      localHistoricalCutReadOnly,
+      readOnly,
       displayedSnapshot,
     ),
-    [shownJobId, shownVersion, latestJobId, localHistoricalCutReadOnly, displayedSnapshot],
+    [shownJobId, shownVersion, readOnly, displayedSnapshot],
   )
   const correctionsTransport = useMemo(
     () => desktopResultCorrectionsTransport({
@@ -1123,6 +1102,7 @@ export default function Inspector({
   const latestActive = latestControls ? ACTIVE_STATUSES.has(latestControls.status) : false
 
   const openSourceJob = hasOpenJob(data.jobs, source.id)
+  const blockingJob = openSourceJob ? data.jobs.find(j => j.inputs.sourceRevisionId === source.id) : null
   const templateExecBlocker = schemaReady ? executableTemplateBlocker(schemaSnap, 'running') : null
   const { extractUnavailableReason, railRunUnavailableReason, restartUnavailableReason, canRunFromChat } = computeRunAvailability({
     schemaSnap,
@@ -1130,13 +1110,14 @@ export default function Inspector({
     hasExtractTarget: Boolean(extractTarget),
     codexUnavailable: isCodexTargetUnavailable(data, data.roles.extract),
     openSourceJob,
+    blockedByOtherJob: Boolean(blockingJob && blockingJob.id !== shownJobId),
     savingForRun,
     readOnly,
     latestActive,
   })
 
   async function handleGenerate(instruction: string, generateToken?: string) {
-    if (schema.hydration().status !== 'idle') return
+    if (switchingTemplate || schema.hydration().status !== 'idle') return
     const initiatingSchemaTarget = destination(dataRef.current, 'schema')
     if (!initiatingSchemaTarget) {
       chat.appendMessage('Configure a model connection first to generate a template.')
@@ -1171,7 +1152,7 @@ export default function Inspector({
 
   async function runSingleExtraction(extractToken?: string) {
     onPinRestartJob?.(null)
-    if (readOnly || latestActive || savingForRunRef.current || schema.hydration().status !== 'idle') return
+    if (readOnly || switchingTemplate || latestActive || savingForRunRef.current || schema.hydration().status !== 'idle') return
     const { fields: initiatingExtractTarget, reasoning: initiatingReasoningTarget } = extractDestinations(dataRef.current)
     if (!initiatingExtractTarget) {
       setActionError(
@@ -1205,6 +1186,7 @@ export default function Inspector({
       // Flush any in-flight or failed manual Review save before admitting a new run that replaces this Review.
       await reviewFlushRef.current?.flush()
       const prepared = await schema.prepareUse()
+      if (!inspectorMountedRef.current || selectedSchemaIdRef.current !== selectedSchemaId) return
       if (prepared.recordScope === null) {
         throw new Error('Choose one record or many in the template header before running.')
       }
@@ -1234,7 +1216,7 @@ export default function Inspector({
   }
 
   async function startProjectExtractions(kind: 'pilot' | 'batch', documentIds: readonly string[], extractToken?: string) {
-    if (readOnly || projectBusy || schema.hydration().status !== 'idle') return
+    if (readOnly || switchingTemplate || projectBusy || schema.hydration().status !== 'idle') return
     const { fields: initiatingExtractTarget, reasoning: initiatingReasoningTarget } = extractDestinations(dataRef.current)
     if (!initiatingExtractTarget) {
       setProjectError('Configure an extraction model first.')
@@ -1264,14 +1246,17 @@ export default function Inspector({
         await reviewFlushRef.current?.flush()
       }
       const prepared = await schema.prepareUse()
+      if (!inspectorMountedRef.current || selectedSchemaIdRef.current !== selectedSchemaId) return
       if (prepared.recordScope === null) {
         throw new Error('Choose one record or many before starting extraction.')
       }
       const execErr = executableTemplateBlocker(schema.snapshot(), 'running')
       if (execErr) throw new Error(execErr)
-      const sourceRevisionIds = documentIds
-        .map(docId => data.sources.find(s => s.documentId === docId)?.id)
-        .filter((id): id is string => Boolean(id))
+      const sourceRevisionIds = documentIds.map(docId => {
+        const revision = data.sources.find(s => s.documentId === docId)
+        if (!revision) throw Error('stale_source')
+        return revision.id
+      })
       if (!sourceRevisionIds.length) throw new Error('Select at least one document.')
       const admittedJobId = await onAdmit(
         kind === 'pilot' ? 'sample' : 'batch',
@@ -1281,6 +1266,7 @@ export default function Inspector({
         extractToken,
         initiatingExtractTarget,
         initiatingReasoningTarget ?? null,
+        strategyOf(prepared.recordScope),
       )
       if (includesActiveDoc && admittedJobId && !data.jobs.some(j => j.id === admittedJobId)) {
         keepReviewLocked = true
@@ -1298,12 +1284,12 @@ export default function Inspector({
     }
   }
 
-  async function stopProjectBatch() {
+  async function stopProjectBatch(batchId: string) {
     if (projectBusy) return
     setProjectBusy(true)
     setProjectError(null)
     try {
-      await stopActiveBatchJobs(data.jobs, id => call('control', { id, intent: 'STOP' }))
+      await stopActiveBatchJobs(data.jobs, id => call('control', { id, intent: 'STOP' }), batchId)
     } catch (reason) {
       setProjectError(explainDesktopError(reason))
     } finally {
@@ -1312,9 +1298,9 @@ export default function Inspector({
     }
   }
 
-  async function handleControl(targetJob: JobSummary, action: 'pause' | 'resume' | 'retry' | 'restart' | 'stop'): Promise<boolean | void> {
+  async function handleControl(targetJob: JobSummary, action: 'pause' | 'resume' | 'resume-saved' | 'retry' | 'restart' | 'stop'): Promise<boolean | void> {
     if (controlling) return false
-    if ((action === 'resume' || action === 'retry' || action === 'restart') && shown?.id === targetJob.id && shownHasPendingSelection) {
+    if ((action === 'resume' || action === 'resume-saved' || action === 'retry' || action === 'restart') && shown?.id === targetJob.id && shownHasPendingSelection) {
       setActionError(PENDING_SELECTION_RESUME_HINT)
       return false
     }
@@ -1384,11 +1370,12 @@ export default function Inspector({
     return {
       guide: {
         summary: { ...effectiveProjectSummary, lastActivityAt: projectRecord.createdAt ?? '' },
-        documents: eligiblePilotDocuments(data.sources, data.jobs),
+        documents: eligiblePilotDocuments(data.sources),
         currentDocumentId: source.documentId,
         batches,
         latest,
-        roundId, uploading,
+        roundId, uploading, extractionSchemaId: activeExtractionSchemaId,
+        runningBatchId: effectiveProjectSummary.runningBatch?.batchId,
         busy: projectBusy || approvingTarget !== null,
         error: projectError,
       },
@@ -1409,7 +1396,7 @@ export default function Inspector({
         if (!pinned) return
         setApprovingTarget(pinned)
       },
-      stopBatch: () => void stopProjectBatch(),
+      stopBatch: batchId => void stopProjectBatch(batchId),
       open: onOpenDocument,
       pickDocuments,
       openProject: onOpenProject,
@@ -1436,20 +1423,14 @@ export default function Inspector({
       definition: schemaSnap.save?.status === 'saved' ? schemaSnap.draft : null,
     }
   }, [schemaSnap.save, schemaSnap.draft, schemaSnap.recordScope, schemaRow, schemaSummary, activeExtractionSchemaId])
-  const latestModel = useMemo(
-    () => (shownPage && shown?.id === latestJob?.id ? durableRailModel(shownPage, null) : null),
-    [shownPage, shown?.id, latestJob?.id],
-  )
-  const latestStatusLine = useMemo(
-    () => (shownReading?.state && latestModel && shownAttempt && shown?.id === latestJob?.id
-      ? statusLine(shownReading.state, latestModel, shownAttempt.strategy === 'ARTICLE', reviewState(shownPage!) === 'reviewed')
-      : null),
-    [shownReading?.state, latestModel, shownAttempt, shown?.id, latestJob?.id, shownPage],
-  )
-  const latestProgress = latestStatusLine
-    ? `${latestStatusLine.word} ${latestStatusLine.rest}`.trim()
-    : latestJob
-      ? `${latestJob.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} · v${latestJob.version}`
+  const shownModel = useMemo(() => shownPage ? durableRailModel(shownPage, null) : null, [shownPage])
+  const shownStatusLine = shownReading?.state && shownModel && shownAttempt && shownPage
+    ? statusLine(shownReading.state, shownModel, shownAttempt.strategy === 'ARTICLE', reviewState(shownPage) === 'reviewed')
+    : null
+  const shownProgress = shownStatusLine
+    ? `${shownStatusLine.word} ${shownStatusLine.rest}`.trim()
+    : shown
+      ? `${shown.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} · v${shown.version}`
       : null
   const previousExtractionId = useMemo(() => {
     if (!latestJob) return null
@@ -1477,9 +1458,14 @@ export default function Inspector({
     readOnly,
   })
   const routes = extractDestinations(data)
-  const restart = shown && routes.fields && !jobTargetsMatchLive(shown.inputs, routes.fields, routes.reasoning)
-  const latestSourceHelp = sourceFailureHelp(latestJob, source.id, source.info?.incompletePages)
-  const resultsControls = shown && shownControls && (
+  const restart = shown && !jobTargetsMatchLive(shown.inputs, routes.fields, routes.reasoning)
+  const savedModels = shown && restart
+    ? [shown.inputs.target, ...(shown.inputs.reasoningTarget ? [shown.inputs.reasoningTarget] : [])]
+    : []
+  const canResumeSaved = shown?.inputs.selectionId && typeof shown.controlVersion === 'number'
+    && savedModels.every(target => isTargetRecoverable(data, target) && !isCodexTargetUnavailable(data, target))
+  const shownSourceHelp = sourceFailureHelp(shown, source.id, source.info?.incompletePages)
+  const resultsControls = !readOnly && shown && shownControls && (
     shownControls.canPause || shownControls.canResume || shownControls.canStop || resultsApproval.canShow
   ) ? (
     <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line bg-surface-muted/50 px-3 py-1.5">
@@ -1488,10 +1474,30 @@ export default function Inspector({
           Pause
         </Button>
       )}
+      {shownControls.canResume && restart && (
+        <>
+          <p className="w-full break-words text-secondary">
+            Saved models for this extraction only. {savedModels.map((target, index) => (
+              <span className="block" key={index}>
+                {index ? 'Reasoning' : 'Fields'} · {target.model} · {formatConnectionIdentity(target.id, data.connectionRecords)} · {target.provider} {target.baseUrl}
+              </span>
+            ))}
+            {canResumeSaved ? 'Resume keeps completed work.' : 'Restore the saved connections to resume.'}
+            {' '}Restarting discards progress and may incur new charges.
+          </p>
+          {canResumeSaved && (
+            <Button size="sm" disabled={controlling || shownHasPendingSelection}
+              title={shownHasPendingSelection ? PENDING_SELECTION_RESUME_HINT : undefined}
+              onClick={() => void handleControl(shown, 'resume-saved')}>
+              Resume with saved models
+            </Button>
+          )}
+        </>
+      )}
       {shownControls.canResume && (
         <Button
           size="sm"
-          disabled={controlling || shownHasPendingSelection}
+          disabled={controlling || shownHasPendingSelection || !routes.fields}
           title={shownHasPendingSelection ? PENDING_SELECTION_RESUME_HINT : undefined}
           onClick={() => void handleControl(shown, restart ? 'restart' : 'resume')}
         >
@@ -1503,7 +1509,7 @@ export default function Inspector({
           Stop
         </Button>
       )}
-      {resultsApproval.canShow && (
+      {schemaHydrationIdle && resultsApproval.canShow && (
         <Button
           size="sm"
           variant="positive"
@@ -1562,7 +1568,14 @@ export default function Inspector({
           },
         }}
         guidance={{
-          chat, corrections, readOnly,
+          chat, corrections, readOnly: readOnly || switchingTemplate,
+          readOnlyReason: switchingTemplate ? 'Finish the previous template edit to continue in chat.' : undefined,
+          recipients: {
+            assistant: chatTarget
+              ? `${formatConnectionIdentity(chatTarget.id, data.connectionRecords)} · ${chatTarget.model} (${chatTarget.provider})` : null,
+            template: schemaTarget
+              ? `${formatConnectionIdentity(schemaTarget.id, data.connectionRecords)} · ${schemaTarget.model} (${schemaTarget.provider})` : null,
+          },
           onGenerate: schemaHydrationIdle && !readOnly && schemaTarget
             ? (instruction, generateToken) => void handleGenerate(instruction, generateToken) : undefined,
           run: schemaHydrationIdle && !readOnly ? {
@@ -1571,28 +1584,42 @@ export default function Inspector({
             unavailableReason: railRunUnavailableReason,
             restartUnavailableReason,
           } : null,
-          control: latestJob && !readOnly ? {
+          control: shown && !readOnly ? {
             busy: controlling,
-            continueBlocked: latestHasPendingSelection ? PENDING_SELECTION_RESUME_HINT : null,
-            continueDescription: latestSourceHelp?.detail ?? 'Continue this extraction from its last checkpoint.',
+            continueBlocked: shownHasPendingSelection ? PENDING_SELECTION_RESUME_HINT
+              : !jobTargetsMatchLive(shown.inputs, routes.fields, routes.reasoning)
+                ? 'Open Results to choose saved models or restart with current models.'
+                : null,
+            continueDescription: shownSourceHelp?.detail ?? 'Continue this extraction from its last checkpoint.',
             pauseDescription: 'Pause after the current request finishes.',
-            command: action => handleControl(latestJob, action),
+            command: action => handleControl(shown, action),
             onRestartTarget: onPinRestartJob,
           } : null,
-          latest: latestJob ? {
-            extractionId: latestJob.id,
-            previousExtractionId,
-            schemaRevisionId: latestJob.inputs.schemaRevisionId,
-            status: toExecutionStatus(latestJob),
-            progress: latestSourceHelp?.summary ?? latestProgress,
-            toCheck: activePageSummary && shown?.id === latestJob.id ? activePageSummary.remaining : null,
+          monitored: latestJob && { extractionId: latestJob.id, status: toExecutionStatus(latestJob) },
+          latest: shown ? {
+            extractionId: shown.id,
+            previousExtractionId: shown.id === latestJob?.id ? previousExtractionId : null,
+            schemaRevisionId: shown.inputs.schemaRevisionId,
+            status: toExecutionStatus(shown),
+            progress: shownSourceHelp?.summary ?? shownProgress,
+            toCheck: activePageSummary?.remaining ?? null,
           } : null,
           project: schemaHydrationIdle && !readOnly ? projectGuide : null,
           capabilities: { correctionsGuideFutureRuns: true, projectWideExport: true },
           executableBlocker: templateExecBlocker,
-          maxMessageLength: DESKTOP_CHAT_MESSAGE_LIMIT,
         }}
         alerts={<>
+          {switchingTemplate && <p role="status" className="border-b border-line px-3 py-2 text-compact">
+            Finish or cancel the open edit or proposal on {schemaSnap.schemaName ?? 'the previous template'} to switch to {targetSchemaName ?? 'the selected template'}.
+          </p>}
+          {open && blockingJob && blockingJob.id !== shownJobId && (
+            <p className="m-0 border-b border-line px-3 py-2 text-compact text-ink" role="status">
+              Another extraction is open for this PDF.{' '}
+              <button type="button" className="text-accent underline" onClick={() => handleOpenExtraction(blockingJob.id)}>
+                Open other extraction
+              </button>
+            </p>
+          )}
           {open && [shown, latestJob].some(job => job && job.unknown > 0 && jobControls(job).canResume) && (
             <p className="m-0 border-b border-line px-3 py-2 text-compact text-danger" role="status">
               An earlier request may have been billed. Retrying may incur another charge.
@@ -1639,7 +1666,7 @@ export default function Inspector({
         resultsMenuItems={reviewMenu}
         results={shown ? ({ headerSlot, historySlot, nextReview }) => (
           <Review
-            key={`${shown.id}:${routeCutKey}`}
+            key={resultsKey}
             job={shown}
             projectId={projectId}
             reader={shownReader}
@@ -1652,7 +1679,7 @@ export default function Inspector({
             currentSchema={currentResultSchema}
             onSchema={() => handleViewChange('schema')}
             controlled={shown.id === latestJob?.id}
-            readOnly={baseReadOnly}
+            readOnly={false}
             selection={selection}
             headerSlot={headerSlot}
             historySlot={historySlot}
@@ -1669,7 +1696,7 @@ export default function Inspector({
             onShowResults={() => handleViewChange('results', shown.id)}
             onShowHistory={() => handleViewChange('history', shown?.id)}
             menuItems={reviewMenu}
-            onOpenLatest={baseReadOnly && latestForHistory ? () => handleOpenExtraction(latestForHistory.id) : null}
+            onOpenLatest={hasNewerExtraction && latestForHistory ? () => handleOpenExtraction(latestForHistory.id) : null}
             onValueHistory={(extractionId, valueId, name) => {
               setValueHistoryTarget({ extractionId, valueId, name })
               handleViewChange('history', shown?.id)

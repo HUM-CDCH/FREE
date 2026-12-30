@@ -1382,7 +1382,7 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     view.unmount()
   })
 
-  it('enforces maxMessageLength on the main chat composer (both pre-schema and post-schema, including Desktop 12,000 limit) without clearing or truncating the draft (Round 8 LOW #14)', async () => {
+  it('enforces maxMessageLength on the main chat composer (custom pre-schema and default post-schema limits) without clearing or truncating the draft (Round 8 LOW #14)', async () => {
     const emptySchema = createSchemaEditorController(testSchemaPersistence(), { initialDraft: null })
     const sentToChat: string[] = []
     const chatTransport: import('./useSchemaChat').SchemaChatTransport = {
@@ -1420,14 +1420,14 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     const preView = render(<PreSchemaLimitHarness />)
     const preInput = screen.getByRole('textbox') as HTMLTextAreaElement
     expect(preInput.getAttribute('maxlength')).toBeNull()
-    const oversizedDesktop = 'x'.repeat(12_500)
-    fireEvent.change(preInput, { target: { value: oversizedDesktop } })
+    const oversizedCustom = 'x'.repeat(12_500)
+    fireEvent.change(preInput, { target: { value: oversizedCustom } })
     expect(screen.getByRole('alert')).toHaveTextContent(/12,000 characters/)
     const preSendBtn = screen.getByRole('button', { name: 'Send message' })
     expect(preSendBtn).toBeDisabled()
     fireEvent.keyDown(preInput, { key: 'Enter' })
     expect(sentToChat).toEqual([])
-    expect(preInput.value).toBe(oversizedDesktop)
+    expect(preInput.value).toBe(oversizedCustom)
     preView.unmount()
 
     // Post-schema default limit (PROJECT_CHAT_TEXT_LIMIT = 20,000) also blocks oversized input cleanly.

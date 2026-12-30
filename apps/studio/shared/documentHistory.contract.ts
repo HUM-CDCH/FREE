@@ -6,10 +6,11 @@ import { canonicalUuidSchema } from './projectContext.contract.js'
 const schemaRevisionSchema = z.object({
   schemaRevisionId: canonicalUuidSchema,
   revisionNumber: z.number().int().positive(),
+  templateName: z.string().optional(),
 }).strict()
 
 /** A Source Document's live Extractions, newest first, as the History tab lists them. `truncated` says older ones exist
- *  beyond the newest the list holds. */
+ *  beyond this page. The last Extraction ID is the exclusive cursor for the next page. */
 export const documentHistoryResponseSchema = z.object({
   truncated: z.boolean(),
   extractions: z.array(z.object({
@@ -42,6 +43,8 @@ const extractionStatusSchema = documentHistoryResponseSchema.shape.extractions.e
  *  Source Representation by revision, those without the value by Extraction. */
 export const valueHistoryResponseSchema = z.object({
   truncated: z.boolean(),
+  /** Last Extraction searched, even if none on this page read the value. */
+  nextBefore: canonicalUuidSchema.optional(),
   untraceableRevisions: z.number().int().nonnegative(),
   unmatched: z.number().int().nonnegative(),
   readings: z.array(z.object({

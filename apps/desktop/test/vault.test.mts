@@ -263,7 +263,7 @@ for (const kind of ['future', 'corrupt', 'orphan', 'foreign', 'missing-selected'
     x.boot()
     await x.call('add', 'Saved')
     await x.call('backup', { destination: x.copy })
-    if (kind === 'future') x.db().exec('PRAGMA user_version=11')
+    if (kind === 'future') x.db().exec(`PRAGMA user_version=${CURRENT_VERSION + 1}`)
     if (kind === 'foreign') x.db().exec('PRAGMA application_id=888')
     if (kind === 'missing-selected' || kind === 'unreadable-selector') await x.call('restore', { source: x.copy })
     x.stop()

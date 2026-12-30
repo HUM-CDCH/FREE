@@ -21,16 +21,15 @@ import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
 import type { Target } from '../src/connections.ts'
 import { parseHardwareReport, type HardwareReport } from '../src/hardware.ts'
 import type { OcrModel } from '../src/models.ts'
-import { sameCompatBaseUrl } from '../src/provider-url.ts'
 import type { JobSummary } from '../src/workspace.ts'
 import Archive, { type Status } from './Archive.tsx'
 import Connections, { CodexProviderRuntimePanel } from './Connections.tsx'
-import { createDesktopBatchApi } from './desktopBatchApi.ts'
+import { createDesktopBatchApi, openChatBatch } from './desktopBatchApi.ts'
 import { createDesktopDurableApi, readDesktopParsedDocument } from './desktopDurableApi.ts'
 import { createDesktopProjectApi } from './desktopProjectApi.ts'
 import { createDesktopProviderConfigApi } from './desktopProviderConfigApi.ts'
 import Inspector, { type InspectorView } from './Inspector.tsx'
-import Models, { ocrEngineOptions } from './Models.tsx'
+import Models, { PdfReadingControls } from './Models.tsx'
 import {
   ackQuitFlush,
   call,
@@ -38,6 +37,7 @@ import {
   onFlushBeforeQuit,
   pickPdfs,
   queueSourceIngestions,
+  type PdfSelection,
   type SourceLayoutOption,
   type Ticket,
 } from './native.ts'
@@ -71,8 +71,10 @@ import {
   extractDestinations,
   distinctReasoningTarget,
   jobTargetsMatchLive,
+  isTargetRecoverable,
   hasOpenJob,
   jobControls,
+  pdfReadingSettings,
   sameTarget,
   useSession,
   type DesktopExtractionSchemaSummary,
@@ -124,26 +126,7 @@ export function Dialog({ title, close, children, locked = false, confirm }: Dial
   </ModalDialog>
 }
 
-export { jobTargetsMatchLive } from './session.ts'
-
-export function isTargetRecoverable(workspace: DesktopWorkspaceState, jobTarget: Target): boolean {
-  const { fields, reasoning } = extractDestinations(workspace)
-  if (sameTarget(fields, jobTarget) || sameTarget(reasoning, jobTarget)) return true
-  if (workspace.sessionMissing.includes(jobTarget.id)) return false
-  if (workspace.connectionRecords?.length) {
-    return workspace.connectionRecords.some(
-      c =>
-        c.state === 'active'
-        && c.id === jobTarget.id
-        && c.provider === jobTarget.provider
-        && sameCompatBaseUrl(jobTarget.provider, c.baseUrl, jobTarget.baseUrl)
-        && c.credential === jobTarget.credential,
-    )
-  }
-  return workspace.connections.some(
-    t => t.credential !== 'forgotten' && sameTarget(t, jobTarget),
-  )
-}
+export { jobTargetsMatchLive, isTargetRecoverable } from './session.ts'
 
 /**
  * Resolves the `(target, reasoningTarget)` pair forwarded to `admit` IPC.
@@ -229,8 +212,8 @@ export function resolveViewSelection(
 }
 
 /**
- * Pins the active template ID once a project opens with templates so autosaving an edit
- * on an implicitly opened approved template never silently switches to another template.
+ * An explicit choice wins while it is available. The automatic default is
+ * resolved on every directory refresh and never saved as a user selection.
  * Holds a newly created/imported `pendingCreatedSchemaId` until async workspace refresh includes it,
  * ignores recently deleted schema IDs while stale refresh data settles, and clears obsolete IDs
  * when refreshed summaries are empty (`[]`).
@@ -599,18 +582,22 @@ export async function resumeExtractionFlow(options: {
   currentTarget: Target | undefined
   currentReasoningTarget?: Target
   restart?: boolean
+  resumeSaved?: boolean
   callResume: (params: ReturnType<typeof buildResumeConsentParams>) => Promise<unknown>
   refresh?: () => void
 }): Promise<boolean> {
-  const { job, currentTarget, currentReasoningTarget, restart, callResume, refresh } = options
+  const { job, currentTarget, currentReasoningTarget, restart, resumeSaved, callResume, refresh } = options
   try {
-    if (!currentTarget) throw Error('connection_missing')
-    if (!restart && !jobTargetsMatchLive(job.inputs, currentTarget, currentReasoningTarget)) {
+    if (resumeSaved && (restart || !job.inputs.selectionId || typeof job.controlVersion !== 'number')) {
+      throw Error('connection_changed')
+    }
+    if (!resumeSaved && !currentTarget) throw Error('connection_missing')
+    if (!resumeSaved && !restart && !jobTargetsMatchLive(job.inputs, currentTarget, currentReasoningTarget)) {
       throw Error('connection_changed')
     }
     await callResume(buildResumeConsentParams(
       job.id, job.unknown, restart ? currentTarget : undefined, restart ? currentReasoningTarget : undefined,
-      { selectionId: job.inputs.selectionId, controlVersion: job.controlVersion, assignedOnly: true },
+      { selectionId: job.inputs.selectionId, controlVersion: job.controlVersion, assignedOnly: !resumeSaved },
     ))
   } catch (reason) {
     if (isConnectionChangedError(reason)) refresh?.()
@@ -736,13 +723,16 @@ export function syncOcrPreference(
 }
 
 export function bindDrop(
-  subscribe: (receive: (files: Ticket[]) => void) => Promise<void>,
-  onFiles: (files: Ticket[]) => void,
+  subscribe: (receive: (selection: PdfSelection) => void) => Promise<void>,
+  onFiles: (selection: PdfSelection) => void,
   hasOpenDialog: () => boolean,
+  onBlocked?: (selection: PdfSelection) => void,
 ) {
   let active = true
-  void subscribe(files => {
-    if (active && !hasOpenDialog()) onFiles(files)
+  void subscribe(selection => {
+    if (!active) return
+    if (hasOpenDialog()) onBlocked?.(selection)
+    else onFiles(selection)
   }).catch(() => {})
   return () => { active = false }
 }
@@ -862,6 +852,51 @@ export async function queueTicketsInChunks(options: {
     onChunkQueued?.(queued)
   }
   return { ingestions: allIngestions, workflowIds: allWorkflowIds }
+}
+
+/** A report for both the file picker and a drop. Only native-approved files can be queued. */
+export async function queuePdfSelection(options: Omit<Parameters<typeof queueTicketsInChunks>[0], 'files'> & {
+  selection: PdfSelection
+  prepare: () => Promise<unknown>
+}): Promise<string | undefined> {
+  const { selection, prepare, onChunkQueued, ...request } = options
+  const { selected, limit, files, rejected } = selection
+  if (!selected) return
+  if (limit) return `${selected} selected. No files queued. Split the selection into groups of ${limit} files or fewer.`
+
+  const notices: string[] = []
+  const reasons = {
+    not_pdf: 'Choose a PDF file.',
+    unavailable: 'Choose an accessible file outside the local archive.',
+    filename_too_long: 'Shorten the filename to 180 Unicode characters including .pdf.',
+  }
+  for (const [reason, advice] of Object.entries(reasons)) {
+    const positions = rejected.filter(item => item.reason === reason).map(item => item.position)
+    if (positions.length) notices.push(`${positions.length === 1 ? 'Item' : 'Items'} ${positions.join(', ')}. ${advice}`)
+  }
+  let admitted = 0, failed = 0
+  if (files.length) {
+    try {
+      await prepare()
+      await queueTicketsInChunks({
+        ...request, files,
+        onChunkQueued: queued => {
+          admitted += queued.ingestions.length
+          failed += queued.ingestions.filter(item => item.status === 'failed').length
+          onChunkQueued?.(queued)
+        },
+      })
+    } catch (reason) {
+      // A transport failure may happen after a write. Keep confirmed groups visible
+      // and tell the researcher to check the project before resubmitting the rest.
+      notices.push(explain(reason))
+    }
+  }
+  const counts = [`${selected} selected.`, `${admitted - failed} queued.`]
+  if (rejected.length) counts.push(`${rejected.length} skipped.`)
+  if (failed) counts.push(`${failed} failed. See Sources for details.`)
+  if (admitted < files.length) counts.push(`${files.length - admitted} unconfirmed. Check Sources before selecting the missing files again.`)
+  return [...counts, ...notices].join(' ')
 }
 
 /**
@@ -1207,14 +1242,7 @@ export async function confirmStopExtraction(options: {
 /**
  * Resolves the active document's latest extraction scoped to the currently selected template
  * so multi-template projects keep trial-review and pilot guidance aligned with the selected template.
- * Priority:
- * 1. Cross-template `pinnedJobId` once it reaches `STOPPED` (so `RailChat` triggers replacement).
- * 2. Any open (non-terminal) extraction on the current PDF source revision (`currentSourceRevisionId`).
- * 3. Template-scoped extraction on the current PDF source revision (so a completed R2 run is never
- *    treated as historical just because an older R1 extraction remains paused!).
- * 4. Any open (non-terminal) extraction on an older source revision (so controls stay reachable when
- *    no current-revision extraction exists yet for the selected template).
- * 5. Newest template-scoped extraction across older source revisions.
+ * Jobs are newest first. Only the explicit restart handoff may pin a job outside that scope.
  */
 export function resolveLatestDocumentJob(options: {
   jobs: readonly DesktopJobSummary[]
@@ -1235,25 +1263,14 @@ export function resolveLatestDocumentJob(options: {
     currentSourceRevisionId = null,
   } = options
   const docJobs = jobs.filter(j => j.documentId === documentId)
-  if (docJobs.length === 0) return undefined
-  if (selectedSchemaId === null) {
-    if (currentSourceRevisionId) {
-      return (
-        docJobs.find(j => j.inputs.sourceRevisionId === currentSourceRevisionId && !jobControls(j).terminal)
-        ?? docJobs.find(j => j.inputs.sourceRevisionId === currentSourceRevisionId)
-        ?? docJobs[0]
-      )
-    }
-    return docJobs[0]
-  }
   if (pinnedJobId) {
     const pinned = docJobs.find(j => j.id === pinnedJobId)
-    if (pinned && jobControls(pinned).status === 'STOPPED') return pinned
+    if (pinned) return pinned
   }
-  const openOnCurrentSource = currentSourceRevisionId
-    ? docJobs.find(j => j.inputs.sourceRevisionId === currentSourceRevisionId && !jobControls(j).terminal)
-    : docJobs.find(j => !jobControls(j).terminal)
-  if (openOnCurrentSource) return openOnCurrentSource
+  const currentJobs = currentSourceRevisionId
+    ? docJobs.filter(j => j.inputs.sourceRevisionId === currentSourceRevisionId)
+    : docJobs
+  if (selectedSchemaId === null) return currentJobs[0]
   const selectedRevisionIds = new Set([
     ...schemas
       .filter(s => (s.extractionSchemaId ?? s.id) === selectedSchemaId)
@@ -1267,15 +1284,7 @@ export function resolveLatestDocumentJob(options: {
     j.extractionSchemaId != null
       ? j.extractionSchemaId === selectedSchemaId
       : selectedRevisionIds.has(j.inputs.schemaRevisionId)
-  if (currentSourceRevisionId) {
-    const currentSourceTemplateJob = docJobs.find(
-      j => j.inputs.sourceRevisionId === currentSourceRevisionId && matchesSelectedTemplate(j),
-    )
-    if (currentSourceTemplateJob) return currentSourceTemplateJob
-  }
-  const openOlderSource = docJobs.find(j => !jobControls(j).terminal)
-  if (openOlderSource) return openOlderSource
-  return docJobs.find(matchesSelectedTemplate)
+  return currentJobs.find(matchesSelectedTemplate)
 }
 
 export function isReviewLockedForAdmission(options: {
@@ -1437,13 +1446,23 @@ function Board({
     () => defaultTemplateHintsForProject(data, projectId),
     [data, projectId],
   )
-  const [selectedSchemaId, setSelectedSchemaId] = useState<string | null>(
-    () => pinSelectedTemplateId(null, data.extractionSchemas, null, null, defaultTemplateHints),
-  )
+  const [explicitSchemaId, setExplicitSchemaId] = useState<string | null>(null)
   const [pendingCreatedSchemaId, setPendingCreatedSchemaId] = useState<string | null>(null)
   const [deletedSchemaIds, setDeletedSchemaIds] = useState<ReadonlySet<string>>(() => new Set())
+  const selectedSchemaId = pinSelectedTemplateId(
+    explicitSchemaId, data.extractionSchemas, pendingCreatedSchemaId, deletedSchemaIds, defaultTemplateHints,
+  )
+  const selectionQueue = useRef(Promise.resolve())
+  const [templateSaveError, setTemplateSaveError] = useState(false)
   const selectSchema = useCallback((nextId: string | null) => {
-    setSelectedSchemaId(nextId)
+    setExplicitSchemaId(nextId)
+    if (nextId) {
+      selectionQueue.current = selectionQueue.current.then(async () => {
+        await call('selectProjectTemplate', { projectId, extractionSchemaId: nextId })
+        setTemplateSaveError(false)
+        refresh?.()
+      }).catch(() => setTemplateSaveError(true))
+    }
     if (nextId !== null) {
       setDeletedSchemaIds(current => {
         if (!current.has(nextId)) return current
@@ -1457,7 +1476,7 @@ function Board({
     } else {
       setPendingCreatedSchemaId(null)
     }
-  }, [data.extractionSchemas])
+  }, [data.extractionSchemas, projectId, refresh])
   const routeExtractionForSync = route.kind === 'document'
     ? (route.extractionId ?? (route.compare?.mode === 'runs' ? (route.compare.targetExtractionId ?? route.compare.baselineExtractionId) : null))
     : null
@@ -1480,18 +1499,8 @@ function Board({
       return next
     })
     setPendingCreatedSchemaId(current => (current === deletedId ? null : current))
-    setSelectedSchemaId(current => {
-      const nextDeleted = new Set(deletedSchemaIds)
-      nextDeleted.add(deletedId)
-      return pinSelectedTemplateId(
-        current === deletedId ? null : current,
-        data.extractionSchemas,
-        null,
-        nextDeleted,
-        defaultTemplateHints,
-      )
-    })
-  }, [data.extractionSchemas, deletedSchemaIds, defaultTemplateHints])
+    setExplicitSchemaId(current => current === deletedId ? null : current)
+  }, [])
   useEffect(() => {
     if (deletedSchemaIds.size === 0) return
     const liveIds = new Set((data.extractionSchemas ?? []).map(item => item.id))
@@ -1505,15 +1514,8 @@ function Board({
       setPendingCreatedSchemaId(null)
       return
     }
-    const pinned = pinSelectedTemplateId(
-      selectedSchemaId,
-      data.extractionSchemas,
-      pendingCreatedSchemaId,
-      deletedSchemaIds,
-      defaultTemplateHints,
-    )
-    if (pinned !== selectedSchemaId) setSelectedSchemaId(pinned)
-  }, [selectedSchemaId, pendingCreatedSchemaId, data.extractionSchemas, deletedSchemaIds, defaultTemplateHints])
+    if (explicitSchemaId && selectedSchemaId !== explicitSchemaId) setExplicitSchemaId(null)
+  }, [selectedSchemaId, explicitSchemaId, pendingCreatedSchemaId, data.extractionSchemas])
   const [pendingAdmittedJob, setPendingAdmittedJobState] = useState<{ documentId: string; jobId: string } | null>(null)
   const pendingAdmittedJobRef = useRef<{ documentId: string; jobId: string } | null>(null)
   const setPendingAdmittedJob = useCallback((next: { documentId: string; jobId: string } | null) => {
@@ -1532,8 +1534,10 @@ function Board({
       return next
     })
   }
-  const [ocr, setOcr] = useState(false)
+  const [ocrOverride, setOcrOverride] = useState<boolean>()
   const [ocrModel, setOcrModel] = useState<OcrModel>(data.preferences.ocrModel)
+  const reading = pdfReadingSettings(data, ocrModel, ocrOverride)
+  const { ocr } = reading
   const [layout, setLayout] = useState<SourceLayoutOption>('single')
   const [reprocessLayout, setReprocessLayout] = useState<SourceLayoutOption>('single')
   const prevPrefOcr = useRef<OcrModel>(data.preferences.ocrModel)
@@ -1542,7 +1546,7 @@ function Board({
     prevPrefOcr.current = synced.prefOcr
     if (synced.ocrModel !== ocrModel) setOcrModel(synced.ocrModel)
   }, [data.preferences.ocrModel, ocrModel])
-  useEffect(() => {
+  useLayoutEffect(() => {
     onReprocessDefaultsChange?.({ ocr, ocrModel })
   }, [ocr, ocrModel, onReprocessDefaultsChange])
 
@@ -1808,18 +1812,20 @@ function Board({
     })
   }
 
-  function importFiles(files?: Ticket[]) {
-    work('Queueing PDFs…', async () => {
-      const picked = files ?? await pickPdfs()
-      if (!picked.length) return
-      await call('weights', { ocr, ocrModel })
+  const [blockedDrop, setBlockedDrop] = useState('')
+  async function importFiles(incoming?: PdfSelection) {
+    let started = false
+    await work('Queueing PDFs…', async () => {
+      started = true
+      const picked = incoming ?? await pickPdfs()
       try {
-        await queueTicketsInChunks({
+        return await queuePdfSelection({
           projectId,
           ocr,
           ocrModel,
           layout,
-          files: picked,
+          selection: picked,
+          prepare: () => call('weights', { ocr, ocrModel }),
           onChunkQueued: queued => {
             for (const workflowId of queued.workflowIds) {
               trackedWorkflowIdsRef.current.add(workflowId)
@@ -1834,14 +1840,14 @@ function Board({
       } finally {
         setIngestionPollTick(tick => tick + 1)
       }
-      return picked.length === 1 ? 'PDF queued for import.' : `${picked.length} PDFs queued for import.`
     })
+    if (!started && incoming) setBlockedDrop(`${incoming.selected} dropped. No files queued. Wait for the current action to finish and drop them again.`)
   }
 
-  async function handleRetryIngestion(workflowId: string) {
+  async function handleRetryIngestion(workflowId: string, useCurrentSettings = false) {
     const admitted = await call<{ kind: 'admitted'; workflowId: string } | { kind: 'replayed'; document: unknown }>(
       'retrySourceIngestion',
-      { projectId, id: workflowId },
+      { projectId, id: workflowId, ...(useCurrentSettings ? { settings: { layout, ocr, ocrModel } } : {}) },
     )
     if (admitted.kind === 'admitted') {
       trackedWorkflowIdsRef.current.add(admitted.workflowId)
@@ -1857,8 +1863,10 @@ function Board({
     setIngestionPollTick(tick => tick + 1)
   }
 
-  const receive = useEffectEvent((files: Ticket[]) => importFiles(files))
-  useEffect(() => bindDrop(onDrop, receive, () => !!document.querySelector('dialog[open]')), [])
+  const receive = useEffectEvent((selection: PdfSelection) => importFiles(selection))
+  useEffect(() => bindDrop(onDrop, receive, () => !!document.querySelector('dialog[open]'), selection => {
+    setBlockedDrop(`${selection.selected} dropped. No files queued. Close the dialog and drop them again.`)
+  }), [])
 
   // Direct extraction admission with zero per-send modal friction (P1 Web parity).
   async function admitExtraction(
@@ -1869,6 +1877,7 @@ function Board({
     extractToken?: string,
     expectedTargetOverride?: Target,
     expectedReasoningTargetOverride?: Target | null,
+    batchStrategy?: 'ARTICLE' | 'CATALOG',
   ): Promise<string | undefined> {
     const { target, reasoningTarget } = resolveAdmitTargets(
       data,
@@ -1885,17 +1894,32 @@ function Board({
         ensureBeforeExit,
       })
       const origin = originOverride ?? readBoardLocation()
-      const request = crypto.randomUUID()
-      const ids = await call<string[]>('admit', {
-        request,
-        mode,
-        projectId,
-        schemaId: schemaRevisionId,
-        sourceIds: [...sourceRevisionIds],
-        target,
+      const destination = {
+        projectId, target,
         ...(reasoningTarget ? { reasoningTarget } : {}),
         ...(extractToken ? { extractToken } : {}),
-      })
+      }
+      let ids: string[]
+      if (mode === 'single') {
+        ids = await call<string[]>('admit', {
+          ...destination, request: crypto.randomUUID(), mode, schemaId: schemaRevisionId, sourceIds: [...sourceRevisionIds],
+        })
+      } else {
+        if (!batchStrategy) throw Error('invalid_batch_selection')
+        const opened = await openChatBatch({
+          ...destination, sources, sourceRevisionIds, schemaRevisionId, strategy: batchStrategy, trial: mode === 'sample',
+        })
+        if (opened.disposition === 'replayed') {
+          // The batch view identifies earlier PDF readings and offers an explicit fresh run.
+          const { batchExtractionId } = opened.batchExtraction
+          if (shouldSelectAdmittedExtraction(origin, readBoardLocation(), batchExtractionId)) {
+            onNavigate({ kind: 'project', projectContextId: projectId, tab: 'extractions', batchExtractionId })
+          }
+          refresh?.()
+          return undefined
+        }
+        ids = opened.jobIds
+      }
       const matched = source ? batchJobForSource(sourceRevisionIds, ids, source.id) : undefined
       const selectedJobId = await commitAdmittedJobSelection({
         activeSourceRevisionId: source?.id,
@@ -1922,7 +1946,7 @@ function Board({
     }
   }
 
-  async function controlExtraction(targetJob: JobSummary, action: 'pause' | 'resume' | 'retry' | 'restart' | 'stop'): Promise<boolean | void> {
+  async function controlExtraction(targetJob: JobSummary, action: 'pause' | 'resume' | 'resume-saved' | 'retry' | 'restart' | 'stop'): Promise<boolean | void> {
     if (action === 'pause') {
       await call('control', { id: targetJob.id, intent: 'PAUSE' })
       refresh?.()
@@ -1954,6 +1978,7 @@ function Board({
       currentReasoningTarget,
       callResume: params => call('resume', params),
       restart: action === 'restart',
+      resumeSaved: action === 'resume-saved',
       refresh,
     })
   }
@@ -1978,25 +2003,9 @@ function Board({
     })
   }
 
-  const ocrOptions = ocrEngineOptions(data.modelInventory)
   const localOcr = (
-    <div className="flex flex-wrap items-center gap-2">
-      <label className="flex cursor-pointer items-center gap-1.5">
-        <input type="checkbox" className="accent-accent" checked={ocr} onChange={e => setOcr(e.target.checked)} />Local OCR
-      </label>
-      {ocr && (
-        <select
-          aria-label="OCR model"
-          className="h-8 rounded-control border border-line-strong bg-surface px-2 text-compact text-ink"
-          value={ocrModel}
-          onChange={event => setOcrModel(event.target.value as OcrModel)}
-        >
-          {ocrOptions.map(opt => (
-            <option key={opt.id} value={opt.id}>{opt.label}</option>
-          ))}
-        </select>
-      )}
-    </div>
+    <PdfReadingControls inventory={data.modelInventory} reading={reading}
+      onOcrChange={setOcrOverride} onModelChange={setOcrModel} />
   )
 
   const layoutPicker = (
@@ -2030,6 +2039,16 @@ function Board({
   const projectName = data.projects.find(p => p.id === projectId)!.name
 
   return <>
+    {templateSaveError && (
+      <div className="fixed top-4 left-1/2 z-40 max-w-lg -translate-x-1/2">
+        <Toast message="Could not remember the selected template." action={{ label: 'Dismiss', onAction: () => setTemplateSaveError(false) }} />
+      </div>
+    )}
+    {blockedDrop && (
+      <div className="fixed top-4 left-1/2 z-40 max-w-lg -translate-x-1/2">
+        <Toast message={blockedDrop} action={{ label: 'Dismiss', onAction: () => setBlockedDrop('') }} />
+      </div>
+    )}
     {!source ? <Project
       data={data}
       projectId={projectId}
@@ -2076,9 +2095,6 @@ function Board({
             'schema',
           )
         }
-      }}
-      onRunBatch={async (schemaRevisionId, sourceRevisionIds) => {
-        await admitExtraction('batch', schemaRevisionId, sourceRevisionIds)
       }}
       onHome={onHome}
       onImport={() => importFiles()}
@@ -2231,7 +2247,7 @@ export default function App() {
   const [dialog, open] = useState<'connections' | 'archive'>()
   const [connectionsApplying, setConnectionsApplying] = useState(false)
   const lastBatchResumeDecisionRef = useRef<BatchResumeDecision | null>(null)
-  const reprocessDefaultsRef = useRef<{ ocr: boolean; ocrModel?: OcrModel }>({ ocr: false })
+  const reprocessDefaultsRef = useRef<{ ocr: boolean; ocrModel: OcrModel } | undefined>(undefined)
   const [wizardOpen, setWizardOpen] = useState(false)
   const [wizardDismissed, setWizardDismissed] = useState(false)
   const [column, setColumn] = useState<HTMLDivElement | null>(null)

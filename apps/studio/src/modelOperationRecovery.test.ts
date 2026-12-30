@@ -98,7 +98,7 @@ describe('recoveryView', () => {
     editingBlockedReason: null,
     view: 'editing', generating: false, generationError: null, cancellationError: null, draft: { recordDescription: 'One entry.', schemaNodes: [] },
     draftVersion: 0, replacementVersion: 0, save: { status: 'saved', acknowledged, draft: { recordDescription: 'One entry.', schemaNodes: [] }, recordScope: null },
-    history: [], extractionSchemaId: 'schema-1', currentRevisionNumber: 1, extractableSchemaRevisionId: R1,
+    history: [], noteRewrites: [], extractionSchemaId: 'schema-1', currentRevisionNumber: 1, extractableSchemaRevisionId: R1,
     creatingFromRevisionId: null, previewingRevisionId: null, historicalPreview: null, sourceCoverage: null, recordScope: null, ...over,
   })
 

@@ -94,7 +94,20 @@ describe('document history',()=> {
     expect(response.status).toBe(200)
     expect(response.headers.get('Cache-Control')).toContain('no-store')
     expect(await response.json()).toEqual(listed)
-    expect(documentHistory).toHaveBeenCalledWith(project,document)
+    expect(documentHistory).toHaveBeenCalledWith(project,document,undefined)
+  })
+  it('validates history cursors before reading and keeps the value anchor separate', async () => {
+    const documentHistory = vi.fn().mockResolvedValue(listed)
+    const valueHistory = vi.fn().mockResolvedValue({ truncated: false, readings: [], untraceableRevisions: 0, unmatched: 0 })
+    vi.mocked(createDurableRepository).mockReturnValue({ documentHistory, valueHistory } as never)
+    const handlers = createResearcherApiHandlers(store)
+    const root = historyRequest().url
+    expect((await handlers.GET(new Request(root + '?before=bad'))).status).toBe(422)
+    expect(documentHistory).not.toHaveBeenCalled()
+    expect((await handlers.GET(new Request(root + '?before=' + id))).status).toBe(200)
+    expect(documentHistory).toHaveBeenCalledWith(project, document, id)
+    expect((await handlers.GET(valueRequest(`extractionId=${id}&valueId=title&before=${project}`))).status).toBe(200)
+    expect(valueHistory).toHaveBeenCalledWith(project, document, id, 'title', project)
   })
   it('refuses malformed identities before reading, and conceals a document outside the owned Project',async()=> {
     const documentHistory=vi.fn().mockRejectedValue(new DurableNotFound('That Source Document was not found in this Project.'))
@@ -117,7 +130,7 @@ describe('document history',()=> {
     expect(response.status).toBe(200)
     expect(response.headers.get('Cache-Control')).toContain('no-store')
     expect(await response.json()).toEqual(traced)
-    expect(valueHistory).toHaveBeenCalledWith(project,document,id,'v:title')
+    expect(valueHistory).toHaveBeenCalledWith(project,document,id,'v:title',undefined)
   })
   it('refuses a missing or malformed Extraction or value before reading, and conceals one outside the document',async()=> {
     const valueHistory=vi.fn().mockRejectedValue(new DurableNotFound('That Extraction was not found for this Source Document.'))

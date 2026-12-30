@@ -38,12 +38,13 @@ export function ProjectCodebook({
 type IngestionAction = (workflowId: string) => Promise<{ message: string } | null | void>
 
 export function ProjectIngestions({
-  ingestions, nowMs, onUpload, onRetry, onDismiss, explainError,
+  ingestions, nowMs, onUpload, onRetry, onRetryWithSettings, onDismiss, explainError,
 }: {
   ingestions: readonly Exclude<SourceIngestion, { status: 'succeeded' }>[]
   nowMs: number
   onUpload: () => void
   onRetry: IngestionAction
+  onRetryWithSettings?: IngestionAction
   onDismiss: IngestionAction
   explainError?: (error: unknown) => string
 }) {
@@ -71,11 +72,11 @@ export function ProjectIngestions({
     <>
       {ingestions.map((ingestion) => (
         <li
-          className="flex items-center gap-3 px-1 py-3"
+          className="flex flex-wrap items-center gap-3 px-1 py-3"
           key={ingestion.workflowId}
         >
           <PdfIcon />
-          <span className="min-w-0 flex-1">
+          <span className="min-w-0 flex-1 basis-36">
             <span className="block truncate text-xs font-semibold text-ink" title={ingestion.name}>
               {ingestion.name}
             </span>
@@ -93,16 +94,27 @@ export function ProjectIngestions({
             )}
           </span>
           {ingestion.status === 'failed' && (
-            <span className="flex shrink-0 gap-2">
+            <span className="flex flex-wrap gap-2">
               {/* The project kept the PDF: Retry needs no new upload. */}
               {ingestion.retryable ? (
-                <Button
-                  onClick={() => void run(ingestion.workflowId, onRetry)}
-                  disabled={busy.has(ingestion.workflowId)}
-                  aria-label={`Retry ${ingestion.name}`}
-                >
-                  Retry
-                </Button>
+                <>
+                  <Button
+                    onClick={() => void run(ingestion.workflowId, onRetry)}
+                    disabled={busy.has(ingestion.workflowId)}
+                    aria-label={`Retry ${ingestion.name}${ingestion.retryWithSettings && onRetryWithSettings ? ' with the same settings' : ''}`}
+                  >
+                    {ingestion.retryWithSettings && onRetryWithSettings ? 'Retry with same settings' : 'Retry'}
+                  </Button>
+                  {ingestion.retryWithSettings && onRetryWithSettings && (
+                    <Button
+                      onClick={() => void run(ingestion.workflowId, onRetryWithSettings)}
+                      disabled={busy.has(ingestion.workflowId)}
+                      aria-label={`Retry ${ingestion.name} with current settings`}
+                    >
+                      Use current settings
+                    </Button>
+                  )}
+                </>
               ) : (
                 <Button
                   onClick={onUpload}

@@ -1,5 +1,6 @@
 import { type ReactNode, useId, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
+import { supportsReasoning } from '../../shared/providerCatalog'
 import type { ExtractionModelListing, ExtractionModelRole } from '../../shared/extraction.contract'
 import {
   selectedRoute,
@@ -89,6 +90,9 @@ export function ModelsTab({
   const fieldsRoute = extractionRoutes?.fields ?? null
   const reasoningRoute = extractionRoutes?.reasoning ?? null
   const effectiveReasoningRoute = reasoningRoute ?? fieldsRoute
+  const reasoningConnection = routable.find(conn => conn.id === effectiveReasoningRoute?.connectionId)
+  const incompatibleReasoning = reasoningConnection && effectiveReasoningRoute
+    && !supportsReasoning(reasoningConnection.provider, effectiveReasoningRoute.modelId)
   const routeLabel = (route: Route | null) => {
     if (!route) return 'No model configured'
     const conn = routable.find(({ id }) => id === route.connectionId)
@@ -151,48 +155,15 @@ export function ModelsTab({
             assign('schemaSuggestion', null)
           }}
           summary={
-            routeMode ? (
-              interaction || schemaSuggestion ? (
-                <>
-                  Assistant:{' '}
-                  <Model>
-                    {interaction
-                      ? routeLabel(interaction)
-                      : fieldsRoute
-                        ? `Follows Field values (${routeLabel(fieldsRoute)})`
-                        : (deployment.defaultRoute?.modelId ?? 'No model configured')}
-                  </Model>.
-                  {' '}Template Suggestion:{' '}
-                  <Model>
-                    {schemaSuggestion
-                      ? routeLabel(schemaSuggestion)
-                      : interaction
-                        ? `Follows Assistant (${routeLabel(interaction)})`
-                        : fieldsRoute
-                          ? `Follows Field values (${routeLabel(fieldsRoute)})`
-                          : (deployment.defaultRoute?.modelId ?? 'No model configured')}
-                  </Model>.
-                </>
-              ) : fieldsRoute ? (
-                <>
-                  Chat, template editing and Template Suggestion follow Field values (<Model>{routeLabel(fieldsRoute)}</Model>).
-                </>
-              ) : (
-                'No model is configured yet.'
-              )
-            ) : interaction || schemaSuggestion ? (
+            interaction || schemaSuggestion ? (
               <>
-                Assistant: <Model>{interaction?.modelId ?? deployment.defaultRoute?.modelId ?? 'No model configured'}</Model>.
-                {' '}Template Suggestion: <Model>{suggestion?.modelId ?? 'No model configured'}</Model>.
+                Assistant: <Model>{routeLabel(interaction ?? deployment.defaultRoute)}</Model>.
+                {' '}Template Suggestion: <Model>{schemaSuggestion ? routeLabel(schemaSuggestion)
+                  : suggestion ? `Follows Assistant (${routeLabel(suggestion)})` : 'No model configured'}</Model>.
               </>
             ) : deployment.defaultRoute ? (
-              <>
-                Chat, template editing and Template Suggestion use <Model>{deployment.defaultRoute.modelId}</Model>, the deployment's
-                model.
-              </>
-            ) : (
-              'No model is configured yet.'
-            )
+              <>Chat, template editing and Template Suggestion use <Model>{deployment.defaultRoute.modelId}</Model>, the deployment's model.</>
+            ) : 'No model is configured yet.'
           }
           note={nuextract ? 'Template Suggestion uses the NuExtract protocol for this model.' : undefined}
         >
@@ -202,8 +173,6 @@ export function ModelsTab({
             routable={routable}
             probes={probes}
             assign={assign}
-            fallbackRoute={routeMode ? fieldsRoute : null}
-            formatRoute={routeLabel}
           />
         </Step>
 
@@ -228,7 +197,8 @@ export function ModelsTab({
               fieldsRoute ? (
                 <>
                   <Model>{routeLabel(fieldsRoute)}</Model> reads field values,{' '}
-                  <Model>{routeLabel(effectiveReasoningRoute)}</Model> reasons over the source.
+                  {incompatibleReasoning ? 'choose a separate instruction model for Reasoning.'
+                    : <><Model>{routeLabel(effectiveReasoningRoute)}</Model> reasons over the source.</>}
                 </>
               ) : (
                 extractionModelCopy?.empty ?? 'No extraction model is configured yet.'
@@ -259,11 +229,15 @@ export function ModelsTab({
                 <RoutePicker
                   ariaLabel="Reasoning"
                   route={reasoningRoute}
+                  allowed={(connection, modelId) => supportsReasoning(connection.provider, modelId)}
                   unset={fieldsRoute ? `Follow field values · ${fieldsRoute.modelId}` : 'Follow field values model'}
                   routable={routable}
                   probes={probes}
                   onChange={(route) => setExtractionRoute?.('reasoning', route)}
                 />
+                {incompatibleReasoning && <p role="alert" className="text-secondary text-danger">
+                  NuExtract can read fields. Choose a separate instruction model for Reasoning.
+                </p>}
               </Labeled>
             </div>
           ) : (
@@ -377,12 +351,8 @@ function AssistantChoice({
   routable,
   probes,
   assign,
-  fallbackRoute,
-  formatRoute,
 }: Pick<Props, 'draft' | 'deployment' | 'probes' | 'assign'> & {
   routable: readonly ModelConnection[]
-  fallbackRoute?: Route | null
-  formatRoute: (route: Route | null) => string
 }) {
   const { interaction, schemaSuggestion } = draft.routes
   const [different, setDifferent] = useState(false)
@@ -402,12 +372,10 @@ function AssistantChoice({
   }
   const deploymentDefault = deployment.defaultRoute
     ? `Deployment default · ${deployment.defaultRoute.modelId}`
-    : fallbackRoute
-      ? `Follow field values · ${formatRoute(fallbackRoute)}`
-      : 'No model configured'
+    : 'No model configured'
   return (
     <div className="model-assistant-choices grid gap-3 sm:grid-cols-2">
-      <Labeled label="Assistant model" hint="Template Suggestion and template edits, unless they use a different model">
+      <Labeled label="Assistant model" hint="Reads messages, answers PDF questions and proposes corrections to results">
         <RoutePicker
           ariaLabel="Assistant model"
           route={interaction}

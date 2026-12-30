@@ -418,7 +418,7 @@ test('main.tsx seals all 4 Studio default HTTP guards and ProviderConfigApi fail
   }
 })
 
-test('desktopProviderConfigApi helpers enforce official hosts, source_spans Article gate, loopback probing, and destination diff', () => {
+test('desktopProviderConfigApi helpers enforce official hosts, Article reader compatibility, loopback probing, and destination diff', () => {
   // Base URL validation matches Desktop security policy.
   assert.equal(desktopBaseUrlIssue('openai', 'https://api.openai.com/v1'), null)
   assert.match(desktopBaseUrlIssue('openai', 'https://evil-proxy.example/v1') ?? '', /official API endpoint/i)
@@ -440,7 +440,9 @@ test('desktopProviderConfigApi helpers enforce official hosts, source_spans Arti
   assert.equal(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, grounding_overflow: 'windows' } }), null)
   assert.equal(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, grounding_overflow: 'skip' } }), null)
   assert.match(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, reading: 'source_batch' } }) ?? '', /source-spans/i)
-  assert.match(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, context: 'bounded' } }) ?? '', /source-spans/i)
+  assert.equal(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, context: 'bounded' } }), null)
+  assert.equal(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, grounding: 'quoted', evidence_policy: 'schema' } }), null)
+  assert.ok(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, grounding: 'off' } }))
 
   // Loopback & auto-probe gating: CLI + loopback + saved unchanged endpoints auto-probe; new/changed remote hosts do not.
   assert.equal(isLoopbackHttpUrl('http://127.0.0.1:11434'), true)
@@ -664,7 +666,7 @@ test('Desktop <Connections /> mounts Studio ProviderConfigPage over IPC with zer
     assert.equal(appliedRoutes?.fields?.connectionId, CONN_OPENAI)
     assert.equal(appliedRoutes?.reasoning?.connectionId, CONN_ANTHROPIC)
 
-    // Advanced tab & How this works guide reflect Desktop's source_spans Article capability gate.
+    // The guide offers the same bounded and structured examples in both apps.
     const advancedTab = [...dom.container.querySelectorAll('button[role="tab"]')].find(b => b.textContent?.includes('Advanced')) as HTMLButtonElement
     assert.ok(advancedTab)
     await act(async () => { advancedTab.click() })
@@ -674,9 +676,12 @@ test('Desktop <Connections /> mounts Studio ProviderConfigPage over IPC with zer
     await act(async () => { helpBtn.click() })
     await flushTicks(4)
     const guideText = dom.container.textContent ?? ''
-    assert.match(guideText, /Desktop supports the source-spans reader only/i)
+    assert.doesNotMatch(guideText, /source-spans reader only/i)
     const useSettingsBtns = [...dom.container.querySelectorAll('button')].filter(b => b.textContent?.includes('Use these settings')) as HTMLButtonElement[]
-    assert.ok(useSettingsBtns.some(btn => btn.disabled), 'Unsupported Article starting points must be disabled in AdvancedGuide')
+    assert.ok(useSettingsBtns.length >= 2)
+    const preview = useSettingsBtns.at(-1)!.closest('section')!.querySelector('button[aria-expanded]') as HTMLButtonElement
+    await act(async () => { preview.click() })
+    assert.equal(useSettingsBtns.at(-1)?.disabled, false, 'Bounded source spans must be selectable after preview')
   } finally {
     await act(async () => { root.unmount() })
     setDefaultProviderConfigApiForbidden(false)
@@ -1068,8 +1073,9 @@ test('P4-15 & P4-20: normalizeDesktopBaseUrl preserves stored keys on trailing-s
     })
     await flushTicks(8)
 
-    // P4-20: Step 2 reports following Field values instead of "No model configured".
-    assert.match(dom.container.textContent ?? '', /follow Field values/i)
+    // A Fields assignment alone does not authorize chat.
+    assert.doesNotMatch(dom.container.textContent ?? '', /Assistant model.*Follow field values.*Template Suggestion/i)
+    assert.match(dom.container.textContent ?? '', /No model is configured yet/i)
     assert.match(dom.container.textContent ?? '', /OpenAI Primary · gpt-5-mini/)
 
     // P4-15: Trailing slash edit on saved OpenAI connection keeps saved key and sends removedKeys: [].

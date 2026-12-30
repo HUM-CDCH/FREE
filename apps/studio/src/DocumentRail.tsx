@@ -56,8 +56,8 @@ export function ReviewHistory({ value, onBack, onCompare, ...history }:
 }
 
 type Guidance = Pick<RailChatProps,
-  'chat' | 'onGenerate' | 'run' | 'corrections' | 'control' | 'latest' | 'readOnly' | 'project' |
-  'capabilities' | 'executableBlocker' | 'maxMessageLength'>
+  'chat' | 'onGenerate' | 'run' | 'corrections' | 'control' | 'latest' | 'monitored' | 'readOnly' | 'readOnlyReason' | 'project' |
+  'capabilities' | 'executableBlocker' | 'maxMessageLength' | 'recipients'>
 type Template = Pick<SchemaPanelProps,
   'schema' | 'recordScope' | 'sourceDocumentName' | 'sourceRepresentationId' | 'schemaName' |
   'onClearDraft' | 'onRenameSchema' | 'previewWorkbook'>
@@ -111,7 +111,7 @@ function workflowActions(
       reason: schemaSnap.committingGeneration ? 'Saving generated template…' : null,
       run: () => schema.cancelGeneration(),
     })
-  } else if (onGenerate || workflow.requiresRecordScope) {
+  } else if (onGenerate || workflow.requiresRecordScope || guidance.recipients !== undefined) {
     const availability = computeGenerateAvailability({
       schemaSnap, hasSchemaTarget: Boolean(onGenerate), chatBusy: chat.asking !== null || chat.loading,
       requiresRecordScope: Boolean(workflow.requiresRecordScope),
@@ -306,6 +306,12 @@ export default function DocumentRail({
         />
       )}
       {alerts}
+      {open && schemaReady && view !== 'schema' && schemaSnap.noteRewrites?.length > 0 && (
+        <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-2 text-compact">
+          <span role="status">Your notes are unchanged.</span>
+          <Button onClick={() => onView('schema')}>Review suggestions ({schemaSnap.noteRewrites.length})</Button>
+        </div>
+      )}
       <TemplateNotice open={open} view={view} template={template} onView={onView} onReload={onReload} explainError={explainError} />
       {extraPanels}
       <RailPanel view="schema" active={view}>

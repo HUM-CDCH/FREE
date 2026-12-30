@@ -38,6 +38,45 @@ import {
   type DesktopWorkspaceState,
 } from './session.ts'
 
+/**
+ * The chat confirms the selection and pins both model roles before flushing the editor.
+ * Use the same admission and replay checks as Runs & exports. Session and CLI pins
+ * accompany this one request, including when a repeated selection reopens a batch.
+ */
+export async function openChatBatch(
+  input: {
+    projectId: string
+    schemaRevisionId: string
+    strategy: 'ARTICLE' | 'CATALOG'
+    trial: boolean
+    sourceRevisionIds: readonly string[]
+    sources: ReadonlyArray<{ id: string; documentId: string }>
+    target: Target
+    reasoningTarget?: Target
+    extractToken?: string
+  },
+  invoke: DesktopInvoke = call,
+) {
+  const { sources, sourceRevisionIds, ...request } = input
+  const byRevision = new Map(sources.map(source => [source.id, source.documentId]))
+  const sourceDocumentIds = sourceRevisionIds.map(id => {
+    const documentId = byRevision.get(id)
+    if (!documentId) throw Error('stale_source')
+    return documentId
+  })
+  const opened = await invoke<OpenBatchExtractionResponse>('openBatchExtraction', {
+    ...request, sourceDocumentIds, expectedSourceRevisionIds: [...sourceRevisionIds],
+  })
+  // The stored member order can differ from the order selected in chat.
+  const byDocument = new Map(opened.batchExtraction.members.map(member => [member.sourceDocumentId, member.extractionId]))
+  const jobIds = sourceDocumentIds.map(id => {
+    const jobId = byDocument.get(id)
+    if (!jobId) throw Error('invalid_batch_selection')
+    return jobId
+  })
+  return { ...opened, jobIds }
+}
+
 export type BatchActionConfirmResult =
   | boolean
   | {
@@ -230,8 +269,8 @@ export function createDesktopBatchApi(
     }
   }
 
-  const listSchemaSuggestions = (projectId: string, signal?: AbortSignal) =>
-    suggestionRpc<BatchSchemaSuggestion[]>('listSchemaSuggestions', { projectId }, signal)
+  const listSchemaSuggestions = (projectId: string, signal?: AbortSignal, documentsOnly = false) =>
+    suggestionRpc<BatchSchemaSuggestion[]>('listSchemaSuggestions', { projectId, ...(documentsOnly && { documentsOnly }) }, signal)
 
   async function requestSuggestion(
     projectId: string,
@@ -252,7 +291,7 @@ export function createDesktopBatchApi(
     const retry = 'expectedAttempt' in request
     let pins: BatchSchemaSuggestion['sources']
     if (retry) {
-      const previous = (await listSchemaSuggestions(projectId, signal))
+      const previous = (await listSchemaSuggestions(projectId, signal, true))
         .find(item => item.batchSchemaSuggestionId === request.batchSchemaSuggestionId)
       if (!previous || previous.projectContextId !== projectId || previous.sourceKind !== 'DOCUMENTS' ||
           previous.attempt !== request.expectedAttempt) throw toDesktopBatchError('control_conflict')

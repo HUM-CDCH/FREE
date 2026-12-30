@@ -717,7 +717,7 @@ describe('generation lifecycle', () => {
     expect(setup.controller.snapshot().sourceCoverage).toEqual(EXCERPTED)
   })
 
-  it.each(['generate', 'restoreGeneration'] as const)('%s preserves researcher notes only at the same path with the same text', async (method) => {
+  it.each(['generate', 'restoreGeneration'] as const)('%s keeps researcher notes by exact path and offers a rewrite separately', async (method) => {
     const initial = revision(1, 'entry')
     initial.schemaNodes = [
       { id: 'group', name: 'items', type: 'array', description: ' One item. ', children: [
@@ -744,12 +744,41 @@ describe('generation lifecycle', () => {
     }
     const [group, dotted] = setup.appends[0].definition.schemaNodes
     expect([group, ...group.children!, dotted].map(({ description, descriptionSource }) => [description, descriptionSource])).toEqual([
-      ['One item.', undefined],
+      [' One item. ', undefined],
       ['Printed name.', undefined],
       ['Place as printed.', 'suggested'],
-      ['Year of publication.', 'suggested'],
+      ['Printed year.', undefined],
       ['Printed name.', 'suggested'],
     ])
+    const { noteRewrites } = setup.controller.snapshot()
+    expect(noteRewrites).toEqual([{ id: 'id-year', path: ['items', 'year'], original: 'Printed year.', proposed: 'Year of publication.' }])
+    setup.controller.resolveNoteRewrite(noteRewrites[0]!, 'accept')
+    await setup.controller.flush()
+    const saved = setup.controller.snapshot().draft!.schemaNodes[0]!.children![2]!
+    expect(saved.description).toBe('Year of publication.')
+    expect(saved.descriptionSource).toBeUndefined()
+    expect(setup.controller.snapshot().noteRewrites).toEqual([])
+    expect(group.children![2]!.description).toBe('Printed year.')
+  })
+
+  it('does not replace an omitted note or apply a stale rewrite after manual editing', async () => {
+    const initial = revision(1, 'title')
+    initial.schemaNodes = [
+      { ...node('title'), description: 'Original' },
+      { ...node('year'), description: 'Keep my date rule' },
+    ]
+    const { controller } = setupDurable({ initial, debounceMs: 0 })
+    await controller.generate(async (_signal, _coverage, declareNotes) => {
+      declareNotes([{ path: ['title'], description: 'Rewrite' }])
+      return { _description: 'An entry.', title: 'string', year: 'integer' }
+    })
+    const [rewrite] = controller.snapshot().noteRewrites
+    expect(rewrite?.proposed).toBe('Rewrite')
+    controller.commit(nodes => nodes.map(n => n.name === 'title' ? { ...n, description: 'Manual' } : n), '')
+    controller.resolveNoteRewrite(rewrite!, 'accept')
+    await controller.flush()
+    expect(controller.snapshot().noteRewrites).toEqual([])
+    expect(controller.snapshot().draft!.schemaNodes.map(n => n.description)).toEqual(['Manual', 'Keep my date rule'])
   })
 
   it('a generation and a restored generation save their declared field notes as the fields\' notes', async () => {

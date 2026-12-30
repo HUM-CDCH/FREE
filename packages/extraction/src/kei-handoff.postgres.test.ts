@@ -196,18 +196,28 @@ test('a cancelled child\'s lane stays occupied until its step returns', async ()
   assert.deepEqual(outcome, { ok: false, ...cleanup.failure })
 })
 
-test('submitting before kei has migrated its schema fails with a kei-not-ready error', async () => {
+test('submission stays retryable before and during the first kei migration', async () => {
   const unmigrated = await DBOSClient.create({
     systemDatabaseUrl: databaseUrl, systemDatabaseSchemaName: unmigratedSchema, applicationName: KEI_APPLICATION,
   })
+  const admin = new pg.Client({ connectionString: databaseUrl })
   try {
-    const error = await createKeiHandoff(unmigrated).submitConversion(convertSubmission(ingestChild())).then(
-      () => assert.fail('The submission reached a schema kei never migrated.'),
-      (reason: unknown) => reason,
-    )
-    assert.equal(keiNotReady(error), true, String(error))
+    const pending = createKeiHandoff(unmigrated)
+    const request = convertSubmission(ingestChild())
+    await assert.rejects(pending.submitConversion(request), keiNotReady)
+
+    // Reproduce the interval between Python's initial table creation and its completed_at migration.
+    await admin.connect()
+    const table = `"${unmigratedSchema}".workflow_status`
+    await admin.query(`CREATE SCHEMA "${unmigratedSchema}"`)
+    await admin.query(`CREATE TABLE ${table} (LIKE "${schema}".workflow_status INCLUDING ALL)`)
+    await admin.query(`ALTER TABLE ${table} RENAME COLUMN completed_at TO pending_column`)
+    // A lane estimate sees the missing column. Submission needs input and output too. Python creates
+    // those tables later, so PostgreSQL still reports a missing relation and the upload can wait.
+    await assert.rejects(unmigrated.listWorkflows({ loadInput: false, loadOutput: false }), { code: '42703' })
+    await assert.rejects(pending.submitConversion(request), keiNotReady)
   } finally {
-    await unmigrated.destroy()
+    await Promise.all([admin.end(), unmigrated.destroy()])
   }
 })
 

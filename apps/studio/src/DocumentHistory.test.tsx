@@ -27,6 +27,31 @@ const props = {
 }
 
 describe('document History', () => {
+  it('uses the last displayed id to open older runs without inventing a latest result or a missing template', async () => {
+    const onOpen = vi.fn()
+    const first = { truncated: true, extractions: history.extractions.slice(0, 2) }
+    vi.mocked(readDocumentHistory).mockResolvedValueOnce(first)
+      .mockResolvedValueOnce({ truncated: false, extractions: [extraction(ids[2]!, { schemaRevisions: [
+        { ...revision(1), templateName: 'Article' }, { ...revision(1), templateName: 'Catalog' },
+      ] })] })
+      .mockResolvedValueOnce(first)
+    render(<DocumentHistory {...props} onOpen={onOpen} />)
+    const older = await screen.findByRole('button', { name: 'Older extractions' })
+    expect(screen.queryByText(/Not run yet/)).not.toBeInTheDocument()
+    fireEvent.click(older)
+    const open = await screen.findByRole('button', { name: /^Open Extraction of / })
+    expect(screen.getByText('Page 2')).toHaveFocus()
+    expect(open).toHaveAccessibleName(/Article rev 1 · Catalog rev 1/)
+    expect(readDocumentHistory).toHaveBeenLastCalledWith(props.projectContextId, props.sourceDocumentId, expect.any(AbortSignal), ids[1])
+    expect(screen.queryByText(/Not run yet|Latest/)).not.toBeInTheDocument()
+    fireEvent.click(open)
+    expect(onOpen).toHaveBeenCalledWith(ids[2])
+    fireEvent.click(screen.getByRole('button', { name: 'Newer extractions' }))
+    expect(await screen.findByRole('button', { name: 'Older extractions' })).toBeVisible()
+    expect(screen.getByText('Page 1')).toHaveFocus()
+    expect(readDocumentHistory).toHaveBeenLastCalledWith(props.projectContextId, props.sourceDocumentId, expect.any(AbortSignal))
+  })
+
   it('lists each Extraction with its tags, template revisions and finalized reviews, and opens one or its review', async () => {
     vi.mocked(readDocumentHistory).mockResolvedValue(history)
     const onOpen = vi.fn()

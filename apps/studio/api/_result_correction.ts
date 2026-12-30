@@ -1,9 +1,8 @@
 import type { DurablePage } from 'extraction/durable-types'
-import { ApiError } from './_http.js'
 import { executeSchemaSuggestion, type ModelCaller, type ModelDependencies } from './_model_execution.js'
 import type { GeneralExecutionTarget } from './_provider.js'
 import { schemaSourceExcerpts } from './_schema.js'
-import { schemaChatRoutes } from './_schema_chat.js'
+import { answerRoute } from './_schema_chat.js'
 import { traceModelCall } from '../server/tracing.js'
 import type { ResultCorrectionProposal } from '../shared/resultCorrection.contract.js'
 import {
@@ -56,10 +55,7 @@ export async function proposeCorrectionsOnRoute(
   return correctionProposalOf(response, result, table, request.message)
 }
 
-/**
- * A chat message's proposed corrections of a result (ADR 0035), on the chat's general route: the Schema Suggestion
- * Route, or the Interaction Route beside NuExtract, which only generates templates. Nothing is saved here.
- */
+/** The Assistant proposes corrections for this snapshot. Nothing is saved here. */
 export function proposeResultCorrections(
   caller: ModelCaller,
   result: ResultToCorrect,
@@ -68,8 +64,7 @@ export function proposeResultCorrections(
   dependencies: ModelDependencies = {},
 ): Promise<ResultCorrectionProposal> {
   return traceModelCall('result-correction', async () => {
-    const { answer } = await schemaChatRoutes(caller, call.temperature, dependencies)
-    if (!answer) throw new ApiError(409, 'invalid_model_config', 'No Assistant model is configured to change results.')
-    return proposeCorrectionsOnRoute(answer, result, request, call)
+    const assistant = await answerRoute(caller, call, dependencies)
+    return proposeCorrectionsOnRoute(assistant, result, request, call)
   })
 }

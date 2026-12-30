@@ -1,7 +1,7 @@
 import { decodeExtractionRouteKey } from '../../studio/shared/modelTargetKey.ts'
 import * as React from 'react'
-import { activeSettings, type ExtractionSettings } from 'extraction/extraction-method'
-import { isCliProvider } from '../../studio/shared/providerCatalog.ts'
+import { extractionSettingsIssues, type ExtractionSettings } from 'extraction/extraction-method'
+import { isCliProvider, supportsReasoning } from '../../studio/shared/providerCatalog.ts'
 import type { ExtractionModelListing } from '../../studio/shared/extraction.contract'
 import {
   apiBaseIssue,
@@ -151,20 +151,11 @@ export function desktopBaseUrlIssue(provider: ProviderKind, baseUrl: string): st
   return null
 }
 
-/**
- * Desktop Article capability gate matching `apps/desktop/src/engine.ts` and `reader.py`:
- * only the `source_spans` reader regime is supported for Article extraction on Desktop,
- * while `grounding_overflow` (`Check in windows` / `Leave unchecked`) and all Catalog controls remain active.
- */
+/** Reject incompatible historical pins before the shared editor derives the new reader. */
 export function desktopArticleIssue(settings: ExtractionSettings): string | null {
   if (!settings.article) return null
-  if (!supportsDesktopArticlePins(settings.article)) {
-    return 'Desktop supports the source-spans reader only.'
-  }
-  const active = activeSettings(settings, 'ARTICLE')
-  return 'article' in active && active.article.reading === 'source_spans'
-    ? null
-    : 'Desktop supports the source-spans reader only.'
+  if (!supportsDesktopArticlePins(settings.article)) return 'Unsupported source-spans reader version.'
+  return extractionSettingsIssues(settings)[0]?.message ?? null
 }
 
 /**
@@ -574,6 +565,11 @@ export function createDesktopProviderConfigApi(
 
     async apply(input, signal): Promise<ProviderConfigApplyResult> {
       checkAborted(signal)
+      const reasoning = input.extractionRoutes?.reasoning ?? input.extractionRoutes?.fields
+      const connection = input.config.connections.find(conn => conn.id === reasoning?.connectionId)
+      if (connection && reasoning && !supportsReasoning(connection.provider, reasoning.modelId)) {
+        throw toProviderConfigError('reasoning_model_required')
+      }
       const diff = computeProviderDestinationDiff(cachedConfig, input.config, input.keys)
       if (diff.length > 0 && options?.confirmDestinationChanges) {
         const confirmed = await options.confirmDestinationChanges(diff)

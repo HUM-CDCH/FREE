@@ -60,6 +60,23 @@ describe('ProjectStatus', () => {
     expect(screen.getByRole('dialog', { name: 'Export options' })).toBeInTheDocument()
   })
 
+  it('offers export for saved cuts of this revision independently of live reviews', () => {
+    const { rerender } = render(<ProjectStatus summary={approved({ reviewedSourceDocumentCount: 0,
+      exportableSourceDocumentCount: 1 })} onContinue={null} batch={actions()} />)
+    expect(screen.getByRole('button', { name: 'Export results…' })).toBeEnabled()
+    rerender(<ProjectStatus summary={approved({ reviewedSourceDocumentCount: 1,
+      exportableSourceDocumentCount: 0 })} onContinue={null} batch={actions()} />)
+    expect(screen.getByRole('button', { name: 'Export results…' })).toBeDisabled()
+  })
+
+  it('distinguishes a first approval from re-approving a new draft in the same template', () => {
+    const original = summary({ phase: 'approve', currentSchemaRevisionReviewed: true })
+    const { rerender } = render(<ProjectStatus summary={original} onContinue={vi.fn()} batch={actions()} />)
+    expect(screen.getByText('Next in the chat: Approve template')).toBeInTheDocument()
+    rerender(<ProjectStatus summary={{ ...original, hasStabilisedSibling: true }} onContinue={vi.fn()} batch={actions()} />)
+    expect(screen.getByText('Next in the chat: Re-approve template')).toBeInTheDocument()
+  })
+
   it('sends a re-approval back to the chat', () => {
     render(<ProjectStatus summary={approved({ phase: 'review', schemaStabilised: false })} onContinue={vi.fn()} batch={actions()} />)
     expect(screen.getByText('Next in the chat: Re-approve template')).toBeInTheDocument()

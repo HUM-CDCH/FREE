@@ -151,7 +151,7 @@ async function publishCorrection(client: PoolClient, target: Awaited<ReturnType<
 
 /** The document History window: its live Extractions newest first, one more than it shows to tell it is truncated. Only
  *  the Project's researcher reads it. */
-async function documentWindow(client: PoolClient, owner: string, projectId: string, sourceDocumentId: string) {
+async function documentWindow(client: PoolClient, owner: string, projectId: string, sourceDocumentId: string, before?: string) {
   const owns=await client.query(`SELECT 1 FROM public."sourceDocument" d JOIN public."projectContext" p ON p.id=d."projectContextId"
     WHERE d.id=$1 AND p.id=$2 AND p."researcherAccountId"=$3`,[sourceDocumentId,projectId,owner])
   if(!owns.rowCount) throw new DurableNotFound('That Source Document was not found in this Project.')
@@ -162,7 +162,12 @@ async function documentWindow(client: PoolClient, owner: string, projectId: stri
         ORDER BY c."revisionNumber" DESC,c.id DESC LIMIT 1) AS "currentSource"
     FROM public.extraction e JOIN extraction_runtime.head h ON h.id=e.id AND NOT h.deleted
     JOIN public."sourceRepresentationRevision" r ON r.id=e."sourceRepresentationRevisionId"
-    WHERE e."sourceDocumentId"=$1 ORDER BY e."createdAt" DESC,e.id DESC LIMIT $2`,[sourceDocumentId,DOCUMENT_HISTORY_LIMIT+1])).rows
+    WHERE e."sourceDocumentId"=$1
+      AND ($3::uuid IS NULL OR (e."createdAt", e.id) < (
+        SELECT b."createdAt", b.id FROM public.extraction b
+        JOIN extraction_runtime.head bh ON bh.id=b.id AND NOT bh.deleted
+        WHERE b."sourceDocumentId"=$1 AND b.id=$3))
+    ORDER BY e."createdAt" DESC,e.id DESC LIMIT $2`,[sourceDocumentId,DOCUMENT_HISTORY_LIMIT+1,before ?? null])).rows
   const shown=rows.slice(0,DOCUMENT_HISTORY_LIMIT)
   const heads=new Map((await client.query('SELECT * FROM extraction_runtime.head WHERE id=ANY($1)',[shown.map(row=>row.id)])).rows
     .map(row=>{const head=durableHeadSchema.parse(row);return [head.id,head] as const}))
@@ -697,11 +702,14 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
     }},'REPEATABLE READ') },
     /** The document History list: its live Extractions newest first, at most DOCUMENT_HISTORY_LIMIT, each with its
      *  lifecycle, pins, the schema revisions its results and inputs used, and its finalized reviews; never values. */
-    documentHistory(projectId: string, sourceDocumentId: string) { return runtimeTransaction(source,async client=> {
-      const {truncated,shown,heads}=await documentWindow(client,owner,projectId,sourceDocumentId), ids=shown.map(row=>row.id)
-      const selections=new Map((await client.query<{id:string;schemaRevisionId:string;revisionNumber:number}>(`SELECT i.id,r.id AS "schemaRevisionId",r."revisionNumber"
-        FROM extraction_runtime.selection i JOIN public."schemaRevision" r ON r.id=i."schemaRevisionId" WHERE i."extractionId"=ANY($1)`,[ids])).rows
-        .map(row=>[row.id,{schemaRevisionId:row.schemaRevisionId,revisionNumber:row.revisionNumber}] as const))
+    documentHistory(projectId: string, sourceDocumentId: string, before?: string) { return runtimeTransaction(source,async client=> {
+      const {truncated,shown,heads}=await documentWindow(client,owner,projectId,sourceDocumentId,before), ids=shown.map(row=>row.id)
+      const selections=new Map((await client.query<{id:string;schemaRevisionId:string;revisionNumber:number;templateName:string}>(
+        `SELECT i.id,r.id AS "schemaRevisionId",r."revisionNumber",t.name AS "templateName"
+        FROM extraction_runtime.selection i JOIN public."schemaRevision" r ON r.id=i."schemaRevisionId"
+        JOIN public."extractionSchema" t ON t.id=r."extractionSchemaId" AND t."projectContextId"=$2
+        WHERE i."extractionId"=ANY($1)`,[ids,projectId])).rows
+        .map(row=>[row.id,{schemaRevisionId:row.schemaRevisionId,revisionNumber:row.revisionNumber,templateName:row.templateName}] as const))
       // Saved results name their inputs through their snapshot's selection; reading it never reads the values.
       const published=(await client.query<{extractionId:string;selectionId:string}>(`SELECT DISTINCT "extractionId","selectionId"
         FROM extraction_runtime.snapshot WHERE "extractionId"=ANY($1)`,[ids])).rows
@@ -722,8 +730,8 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
     /** One value's latest reading in each Extraction of the document History window, newest first. A value is the same
      *  only by its identity, which names its Source Representation, record and field: Extractions on another one are
      *  counted, never searched, and the others without it counted too. Never transfers values or Evidence it does not show. */
-    valueHistory(projectId: string, sourceDocumentId: string, anchorExtractionId: string, valueId: string) { return runtimeTransaction(source,async client=> {
-      const {truncated,shown,heads}=await documentWindow(client,owner,projectId,sourceDocumentId)
+    valueHistory(projectId: string, sourceDocumentId: string, anchorExtractionId: string, valueId: string, before?: string) { return runtimeTransaction(source,async client=> {
+      const {truncated,shown,heads}=await documentWindow(client,owner,projectId,sourceDocumentId,before)
       const anchor=(await client.query<{sourceRepresentationRevisionId:string}>(`SELECT e."sourceRepresentationRevisionId" FROM public.extraction e
         JOIN extraction_runtime.head h ON h.id=e.id AND NOT h.deleted WHERE e.id=$1 AND e."sourceDocumentId"=$2`,[anchorExtractionId,sourceDocumentId])).rows[0]
       if(!anchor) throw new DurableNotFound('That Extraction was not found for this Source Document.')
@@ -731,12 +739,13 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         row => row.sourceRepresentationRevisionId)
       const ids = same.map(row => row.id)
       // Each head snapshot is filtered inside PostgreSQL: only the matching value leaves it.
-      const readings=new Map((await client.query<{extractionId:string;snapshotVersion:number;revisionNumber:number;value:unknown}>(
-        `SELECT h.id AS "extractionId",s.version AS "snapshotVersion",r."revisionNumber",m.value
+      const readings=new Map((await client.query<{extractionId:string;snapshotVersion:number;revisionNumber:number;templateName:string;value:unknown}>(
+        `SELECT h.id AS "extractionId",s.version AS "snapshotVersion",r."revisionNumber",t.name AS "templateName",m.value
         FROM extraction_runtime.head h JOIN extraction_runtime.snapshot s ON s."extractionId"=h.id AND s.version=h."snapshotVersion"
         CROSS JOIN LATERAL jsonb_path_query_first(s.values,'$[*] ? (@.id == $id)',jsonb_build_object('id',$2::text)) m(value)
         JOIN public."schemaRevision" r ON r.id=(m.value->>'schemaRevisionId')::uuid
-        WHERE h.id=ANY($1)`,[ids,valueId])).rows
+        JOIN public."extractionSchema" t ON t.id=r."extractionSchemaId" AND t."projectContextId"=$3
+        WHERE h.id=ANY($1)`,[ids,valueId,projectId])).rows
         .map(row => ({ ...row, value: durableValueSchema.parse(row.value) }))
         .filter(row => !isRetiredNativePlaceholder(row.value))
         .map(row => [row.extractionId, row] as const))
@@ -749,13 +758,14 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         ORDER BY c."extractionId",c.revision DESC`,[ids,valueId,feedback])).rows
         .map(row=>[row.extractionId as string,row] as const))
       return {truncated,
+        ...(truncated ? { nextBefore: shown.at(-1)!.id } : {}),
         untraceableRevisions,
         unmatched:same.filter(row=>!readings.has(row.id)).length,
         readings:same.flatMap(row=> {
           const reading=readings.get(row.id)
           if(!reading) return []
           return [{extractionId:row.id,createdAt:row.createdAt.toISOString(),status:durableStatus(heads.get(row.id)!),snapshotVersion:reading.snapshotVersion,
-            ...historyReading(reading.value, reading.revisionNumber, corrections.get(row.id) ?? null)}]
+            ...historyReading(reading.value, reading.revisionNumber, corrections.get(row.id) ?? null, false, reading.templateName)}]
         })}
     },'REPEATABLE READ') },
     finalize(id: string, input: {snapshotVersion:number;feedbackVersion:number}) { return owned(id,async(client,head)=> {

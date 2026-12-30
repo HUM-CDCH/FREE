@@ -1,7 +1,7 @@
 import { IMPORT_LIMITS, previewWorkbook, projectSheet, SchemaImportError, type WorkbookPreview } from '../../studio/api/_schema_import.ts'
 
 export { IMPORT_LIMITS, previewWorkbook, SchemaImportError, type WorkbookPreview }
-export { preflightWorkbook, type ImportColumn } from '../../studio/api/_schema_import.ts'
+export { preflightWorkbook, WorkbookLimitError, type ImportColumn } from '../../studio/api/_schema_import.ts'
 
 function refuse(message: string): never {
   throw new SchemaImportError(message)
@@ -38,5 +38,5 @@ export async function previewWorkbookBase64(input: {
 }
 
 export function readProjectWorksheet(input: { filename: string; base64: string }) {
-  return projectSheet(workbookBytes(input), IMPORT_LIMITS)
+  return projectSheet(workbookBytes(input))
 }

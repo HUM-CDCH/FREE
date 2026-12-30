@@ -105,6 +105,8 @@ export function durableStatusOf(job: Pick<Job, 'state' | 'intent'>): DurableStat
   return 'PAUSED'
 }
 
+export const jobSourceIndex = 'CREATE INDEX IF NOT EXISTS job_source ON job(source);'
+
 export const schema = `
 CREATE TABLE IF NOT EXISTS job(
   id TEXT PRIMARY KEY, request TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL,
@@ -120,7 +122,7 @@ CREATE TABLE IF NOT EXISTS job(
   FOREIGN KEY(id,selection) REFERENCES selection(job,id) DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY(id,pendingSelection) REFERENCES selection(job,id) DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
-CREATE UNIQUE INDEX IF NOT EXISTS unfinished ON job(source) WHERE state NOT IN ('complete','stopped');
+${jobSourceIndex}
 CREATE TABLE IF NOT EXISTS selection(
   job TEXT REFERENCES job(id) ON DELETE CASCADE, id TEXT, ordinal INTEGER NOT NULL DEFAULT 1,
   createdAt TEXT NOT NULL, historicalSnapshot INTEGER,
@@ -284,6 +286,7 @@ function checkRetained(value: Value, old: Value | undefined, previous: Packet['s
 
 export class Queue {
   readonly db: DatabaseSync
+  private readonly deletingDocuments = new Set<string>()
   private activeClaim?: { id: string; at: number }
   private readonly hook?: Hook
   #previous?: { id: string; version: number; stamp: unknown; parts: Map<string, Part> }
@@ -308,6 +311,25 @@ export class Queue {
     }
   }
 
+  /** A worker can take time to drain. Keep the document reserved across that
+   * await without holding SQLite's writer lock or blocking unrelated PDFs. */
+  async duringDocumentDeletion<T>(documentId: string, remove: () => Promise<T>): Promise<T> {
+    this.assertDocumentAvailable(documentId)
+    this.deletingDocuments.add(documentId)
+    try { return await remove() }
+    finally { this.deletingDocuments.delete(documentId) }
+  }
+
+  assertDocumentAvailable(documentId: string) {
+    if (this.deletingDocuments.has(documentId)) throw Error('document_busy')
+  }
+
+  private assertSourceAvailable(id: string) {
+    if (!this.deletingDocuments.size) return
+    const source = this.db.prepare('SELECT documentId FROM source_revision WHERE id=?').get(id)
+    if (source) this.assertDocumentAvailable(String(source.documentId))
+  }
+
   admit(request: string, inputs: Inputs, priority = 1): Job {
     const body = json(inputs), fingerprint = hash(body)
     return this.write(() => {
@@ -315,6 +337,14 @@ export class Queue {
       if (admitted) {
         if (admitted.fingerprint !== fingerprint) throw Error('Request conflict')
         return this.get(String(admitted.id))
+      }
+      this.assertSourceAvailable(inputs.sourceRevisionId)
+      // Same rule as Studio. Runs check the latest attempt on this revision under the
+      // writer lock, while an explicitly selected pilot or batch owns independent work.
+      if (!inputs.batchId || (inputs.mode !== 'batch' && inputs.mode !== 'sample')) {
+        const last = this.db.prepare('SELECT state FROM job WHERE source=? ORDER BY rowid DESC LIMIT 1')
+          .get(inputs.sourceRevisionId)
+        if (last && last.state !== 'complete' && last.state !== 'stopped') throw Error('document_busy')
       }
       const id = randomUUID()
       const now = new Date().toISOString()
@@ -531,6 +561,7 @@ export class Queue {
       let schedule = false
       let resumeRollback: ResumeRollback | undefined
       if (cmd.action === 'resume' || cmd.action === 'retry') {
+        this.assertSourceAvailable(head.inputs.sourceRevisionId)
         if (head.pendingSelection) throw Error('control_conflict')
         if (head.state === 'complete') throw Error('control_conflict')
         if (idle) {
@@ -732,12 +763,8 @@ export class Queue {
       if (reprocessValueIds.some(v => !values.some(saved => saved.id === v))) {
         throw Error('selection_invalid')
       }
-      if (head.state === 'complete') {
-        const conflict = this.db.prepare(
-          "SELECT 1 FROM job WHERE source=? AND id<>? AND state NOT IN ('complete','stopped') LIMIT 1",
-        ).get(head.inputs.sourceRevisionId, id)
-        if (conflict) throw Error('control_conflict')
-      }
+      // Adoption resumes this job independently. Only admission of a new single
+      // extraction checks for another unfinished run on the same PDF.
       if (stagedRow && cleanFloor > stagedFloor) {
         const nextInputs = { ...stagedRow.inputs, cleanRestartAfterVersion: cleanFloor } as typeof stagedRow.inputs
         delete nextInputs.cleanRestart
@@ -842,6 +869,7 @@ export class Queue {
   ): ResumeRollback {
     return this.write(() => {
       const { state, version, inputs, pendingSelection, controlVersion } = this.get(id)
+      this.assertSourceAvailable(inputs.sourceRevisionId)
       if (opts?.expectedControlVersion !== undefined && controlVersion !== opts.expectedControlVersion) {
         throw Error('control_conflict')
       }

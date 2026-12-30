@@ -214,12 +214,13 @@ export type SchemaChat = {
  * instructions conversation before the first schema, the edit chat after it, its proposal review, and the recovery of
  * requests a reload left running.
  */
-export function useSchemaChat({ schema, sourceRepresentationId, scope = null, transport, maxMessageLength = PROJECT_CHAT_TEXT_LIMIT }: {
+export function useSchemaChat({ schema, sourceRepresentationId, scope = null, transport, expectedModels, maxMessageLength = PROJECT_CHAT_TEXT_LIMIT }: {
   schema: SchemaEditorController
   sourceRepresentationId?: string
   /** Kept with this Project Context, read back when the chat opens again; without it the chat lasts as long as the page. */
   scope?: ChatScope | null
   transport?: SchemaChatTransport
+  expectedModels?: string
   /** Maximum characters accepted for a user message before sending (defaults to PROJECT_CHAT_TEXT_LIMIT). */
   maxMessageLength?: number
 }): SchemaChat {
@@ -689,6 +690,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
             offer ? offerText(offer.card) : null,
             !!direct,
             where ?? null,
+            ...((direct?.editToken ?? expectedModels) ? [direct?.editToken ?? expectedModels] : []),
           )
       const currentAfterResponse = schema.snapshot()
       if (
@@ -718,13 +720,13 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
             history,
             ...(originalCorrectionTarget !== undefined ? { target: originalCorrectionTarget } : {}),
             view: originalView,
-            ...(response.correctionToken ? { correctionToken: response.correctionToken } : {}),
+            ...(response.correctionToken || expectedModels ? { correctionToken: response.correctionToken ?? expectedModels } : {}),
           })
         } else {
           // What the template made again should hold joins the instructions it is generated with.
           keepSent()
           if (response.focus) instructions.add(response.focus)
-          hear(response.action, offer, undefined, response.generateToken, response.extractToken)
+          hear(response.action, offer, undefined, response.generateToken ?? expectedModels, response.extractToken)
         }
       } else if (response.status === 'refused' || response.status === 'failed') {
         say(`${response.status === 'refused' ? 'Request refused' : 'Request failed'}: ${response.message}`)
@@ -905,6 +907,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
             operationId,
             askHistory,
             offer ? offerText(offer.card) : null,
+            ...(expectedModels ? [expectedModels] : []),
           )
       if (askAbortRef.current !== controller) return
       const askDocumentChanged =
@@ -925,7 +928,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
             pendingInstructionDocumentRef.current = originalDocument
             try { instructions.add(reply.focus) } finally { pendingInstructionDocumentRef.current = undefined }
           }
-          hear(reply.action === 'extract' ? 'generate' : reply.action, offer, undefined, reply.generateToken, reply.extractToken)
+          hear(reply.action === 'extract' ? 'generate' : reply.action, offer, undefined, reply.generateToken ?? expectedModels, reply.extractToken)
         }
       }
       else {

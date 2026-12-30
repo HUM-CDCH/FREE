@@ -31,6 +31,19 @@ function fixture(local: boolean, current: ProjectSpreadsheetVersion | null = nul
   return { api, onSaved, view }
 }
 
+it.each([true, false])('reports the measured file size before uploading or saving (local %s)', async local => {
+  const { api } = fixture(local)
+  fireEvent.click(screen.getByRole('button', { name: /spreadsheet of examples/ }))
+  const choose = screen.getByLabelText(/Drop a spreadsheet/)
+  await waitFor(() => expect(choose).toBeEnabled())
+  if (local) fireEvent.change(choose, { target: { files: [file] } })
+  const large = new File([new Uint8Array(5 * 1024 * 1024 + 1)], 'too-large.xlsx')
+  fireEvent.drop(choose.closest('label')!, { dataTransfer: { files: [large] } })
+  expect(screen.getByRole('alert')).toHaveTextContent(/5 MiB.*5,242,881 bytes/)
+  expect(screen.queryByRole('button', { name: 'Save spreadsheet' })).not.toBeInTheDocument()
+  expect(api.upload).not.toHaveBeenCalled()
+})
+
 it('keeps local workbook selection, version storage and template generation separate', async () => {
   const { api, onSaved } = fixture(true)
   fireEvent.click(screen.getByRole('button', { name: /spreadsheet of examples/ }))

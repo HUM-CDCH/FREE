@@ -15,7 +15,7 @@ import { admitReprocess, type ReprocessInput } from '../src/reprocess.ts'
 import { Reviews } from '../src/reviews.ts'
 import { Workspace } from '../src/workspace.ts'
 import { createDesktopProjectApi } from '../ui/desktopProjectApi.ts'
-import { fixture, makeParse } from './archive.mts'
+import { fixture, makeParse, restorePreV11Index } from './archive.mts'
 
 function writer(q: Queue, lib: Library, root: string) {
   const unexpected = () => assert.fail('No model provider, keychain or network access during PDF reprocessing')
@@ -182,6 +182,7 @@ test('v8 migration and restart retain queued or parsing rereads as explicit retr
   const handles: DatabaseSync[] = []
   t.after(() => { for (const handle of handles) handle.close() })
   const { db, q, root, input, initial, records, convert, projectId } = await setup(t)
+  restorePreV11Index(db)
   db.exec('DROP TRIGGER retire_schema_operations; DROP TABLE schema_operation; DROP TABLE source_reprocessing; PRAGMA user_version=8')
   migrate(db)
   assert.equal(db.prepare('PRAGMA user_version').get().user_version, CURRENT_VERSION)
@@ -242,4 +243,31 @@ test('drain finishes only the active conversion, releases waiting RPCs and keeps
   await call('cancelExit')
   assert.equal((await call('reprocess', next)).revisionNumber, 2)
   assert.equal(records.length, 2)
+})
+
+
+test('an incomplete reread never replaces the published revision and can be retried', async t => {
+  const { db, q, lib, root, file } = fixture(t)
+  const projectId = lib.create('Recovery').id
+  const initial = await lib.importPDF(projectId, file)
+  const unread = [2]
+  const call = writer(q, new Library(q, root, makeParse(db, undefined, unread)), root)
+  const input = {
+    projectId, sourceDocumentId: initial.documentId, expectedRepresentationId: initial.id,
+    requestKey: randomUUID(), layout: 'single', ocr: true, ocrModel: 'surya',
+  }
+  await assert.rejects(call('reprocess', input), /source_incomplete/)
+  const [failed] = (await call('listSourceIngestions', { projectId })).ingestions
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.failure.code, 'source_incomplete')
+  assert.match(failed.failure.message, /previous revision/i)
+  assert.equal(failed.retryable, true)
+  assert.equal(lib.sourceByDocument(projectId, initial.documentId).id, initial.id)
+  assert.equal(db.prepare('SELECT count(*) n FROM source_revision').get().n, 1)
+  assert.equal(db.prepare('SELECT publishedRevisionId FROM source_reprocessing').get().publishedRevisionId, null)
+  unread.pop()
+  await call('retrySourceIngestion', { projectId, id: failed.workflowId })
+  const recovered = await call('reprocess', input)
+  assert.equal(recovered.revisionNumber, 2)
+  assert.equal(lib.sourceByDocument(projectId, initial.documentId).id, recovered.id)
 })

@@ -1,4 +1,5 @@
-import { generatedTemplate } from '../src/generated-template.ts'
+import type { NoteRewrite } from '../../studio/shared/generatedSchema'
+import { generatedTemplate, generationCandidate } from '../src/generated-template.ts'
 import {
   isRecord,
   type FieldNote,
@@ -21,7 +22,6 @@ import type { ProjectChatTransport } from '../../studio/src/projectChat'
 import type { ResultCorrectionsTransport } from '../../studio/src/useResultCorrections'
 import type { SchemaChatTransport } from '../../studio/src/useSchemaChat'
 import type { Target } from '../src/connections.ts'
-import type { Decision, Page } from '../src/reviews.ts'
 import type { DesktopInvoke } from './desktopSchema.ts'
 import { call, sanitizeForIpc } from './native.ts'
 import { errorCodeOf, explainDesktopError } from './session.ts'
@@ -413,44 +413,17 @@ export function desktopResultCorrectionsTransport(options: {
       return normalizeResultCorrectionProposal(raw, target)
     },
     async saveValue(proposal, correction) {
-      // Desktop Reviews.decide checks monotonic project-wide revision; read current page and verify
-      // the target value's own revision (including PENDING Undo rows in `decisionRevisions`) before
-      // committing so multi-correction batches succeed cleanly without overwriting newer decisions.
-      const page = await invoke<Page & { decisionRevisions?: Record<string, number> }>('review', {
-        id: proposal.extractionId,
-        version: proposal.snapshotVersion,
-      })
-      const targetValue = page.values.find(value => value.id === correction.valueId)
-      if (!targetValue) throw new Error('Value is no longer present in this snapshot.')
-      const projectedRevision =
-        targetValue.correction && typeof targetValue.correction === 'object' && 'revision' in targetValue.correction && typeof targetValue.correction.revision === 'number'
-          ? targetValue.correction.revision
-          : 0
-      const historicalRevision =
-        targetValue.historicalCorrection && typeof targetValue.historicalCorrection === 'object' && 'revision' in targetValue.historicalCorrection && typeof targetValue.historicalCorrection.revision === 'number'
-          ? targetValue.historicalCorrection.revision
-          : 0
-      const hasDecisionRevisions = page.decisionRevisions !== undefined
-      const recordedDecisionRevision =
-        hasDecisionRevisions && typeof page.decisionRevisions![correction.valueId] === 'number'
-          ? page.decisionRevisions![correction.valueId]!
-          : 0
-      const currentValueRevision = Math.max(projectedRevision, historicalRevision, recordedDecisionRevision)
-      const wasUndoneWithoutMap =
-        !hasDecisionRevisions && correction.expectedRevision > 0 && projectedRevision === 0 && historicalRevision === 0
-      if (currentValueRevision > correction.expectedRevision || wasUndoneWithoutMap) {
-        throw new Error('Another view saved a newer correction.')
-      }
-      const decision: Decision = correction.action === 'EDITED'
-        ? { action: 'EDITED', value: correction.value }
-        : { action: 'REJECTED' }
+      // Chat and the manual editor commit through the same optimistic per-value check.
       try {
-        await invoke<Page>('decide', {
+        await invoke('durableSaveCorrection', {
           id: proposal.extractionId,
-          version: page.version,
-          revision: page.revision,
+          snapshotVersion: proposal.snapshotVersion,
           valueId: correction.valueId,
-          decision,
+          expectedRevision: correction.expectedRevision,
+          action: correction.action,
+          ...(correction.action === 'EDITED' ? { value: correction.value } : {}),
+          evidence: [],
+          included: true,
         })
       } catch (reason) {
         throw new Error(explainDesktopError(reason))
@@ -529,6 +502,7 @@ export async function desktopGenerateSchema(
   const raw = await runCancellableOperation(invoke, params.operationId, params.signal, () =>
     invoke<{
       definition?: SavedSchemaDefinition
+      noteRewrites?: NoteRewrite[]
       template?: Record<string, unknown>
       fieldDescriptions?: FieldNote[]
       summary?: string
@@ -553,7 +527,7 @@ export async function desktopGenerateSchema(
   let template: Record<string, unknown>
   let fieldDescriptions: FieldNote[]
   if (raw.definition) {
-    const generated = generatedTemplate(raw.definition)
+    const generated = generatedTemplate(generationCandidate(raw.definition, raw.noteRewrites))
     template = generated.template
     fieldDescriptions = generated.fieldDescriptions
   } else if (raw.template && isRecord(raw.template)) {

@@ -6,7 +6,7 @@ import { DisclosureGlyph, DocumentGlyph, PinGlyph } from '../ui/icons'
 import PlusIcon from '../PlusIcon'
 import PanelToggleIcon from '../PanelToggleIcon'
 import type { NavigableRoute } from '../projectNavigation'
-import { DeleteDialog, Overline } from '../ui'
+import { DeleteDialog, DeleteSourceDialog, Overline } from '../ui'
 import { CreateProjectModal } from './CreateProjectModal'
 import type { ProjectContextsValue } from './useProjectContexts'
 
@@ -594,14 +594,8 @@ export function ProjectContextRailView({
       )}
 
       {deletingSource && deleteSourceDocument && (
-        <DeleteDialog
-          title="Delete Source Document"
-          description={
-            <span className="[overflow-wrap:anywhere]">
-              Deleting “{deletingSource.name}” permanently removes its
-              annotations and extractions. This cannot be undone.
-            </span>
-          }
+        <DeleteSourceDialog
+          name={deletingSource.name}
           onConfirm={() =>
             deleteSourceDocument(
               deletingSource.projectContextId,

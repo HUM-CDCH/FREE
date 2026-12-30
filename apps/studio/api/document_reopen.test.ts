@@ -92,6 +92,24 @@ const url = (query = '') =>
   )
 
 describe('document reopen ExtractionModule projection', () => {
+  it('scopes the normal attempt to the selected template but keeps the single-run guard across templates', async () => {
+    const store = { getDocumentReopenSnapshot: vi.fn(async () => snapshot()) }
+    const reader = extractionModule({
+      readDocumentExtractions: async input => ({
+        sourceRepresentationRevisionId: representationId,
+        latestAttempt: input.extractionSchemaId ? null : extraction,
+        newestAttempt: extraction, latestReviewed: null,
+      }),
+    })
+    const get = createGetDocumentReopen(store, reader)
+    const response = await get(url('?extractionSchemaId=' + extractionSchemaId))
+    expect(store.getDocumentReopenSnapshot).toHaveBeenCalledWith(projectId, documentId, undefined, extractionSchemaId)
+    const parsed = documentReopenResponseSchema.parse(await response.json())
+    expect(parsed.latestAttempt).toBeNull()
+    expect(parsed.newestAttempt?.extractionId).toBe(extractionId)
+    expect((await get(url('?extractionSchemaId=bad'))).status).toBe(422)
+  })
+
   it.each(['', `?extractionId=${extractionId}`])('opens the current schema for editing while preserving extraction pins (%s)', async (query) => {
     const current = snapshot({ ...definition, recordDescription: 'Updated description.' })
     current.extractionSchema = {
@@ -170,6 +188,7 @@ describe('document reopen ExtractionModule projection', () => {
     expect(response.status).toBe(200)
     expect(module.readDocumentExtractions).toHaveBeenCalledWith({
       sourceDocumentId: documentId,
+      extractionSchemaId,
     })
     expect(body.latestAttempt).toMatchObject({
       extractionId,
@@ -262,6 +281,57 @@ describe('document reopen ExtractionModule projection', () => {
     )
   })
 
+  it('opens the current revision of the routed template without inheriting another template’s review', async () => {
+    const other = '88888888-8888-4888-8888-888888888888'
+    const getDocumentReopenSnapshot = vi.fn(async (_project: string, _document: string, pins?: unknown, preferred?: string) => {
+      const current = snapshot()
+      if (pins) return current
+      return { ...current, extractionSchema: {
+        ...current.extractionSchema!, extractionSchemaId: preferred ?? other, revisionNumber: 3,
+        schemaRevisionId: '99999999-9999-4999-8999-999999999999',
+      } }
+    })
+    const module = extractionModule({
+      readDocumentExtractions: vi.fn(async input => ({
+        sourceRepresentationRevisionId: representationId,
+        latestAttempt: extraction,
+        latestReviewed: input.extractionId ? extraction : null,
+      })),
+    })
+    const reopen = createGetDocumentReopen({ getDocumentReopenSnapshot }, module)
+    const result = await reopen(url(`?extractionId=${extractionId}&extractionSchemaId=${other}`))
+    const body = documentReopenResponseSchema.parse(await result.json())
+    expect(body.extractionSchema).toMatchObject({ extractionSchemaId, revisionNumber: 3 })
+    expect(body.latestAttempt?.extractionSchema.revisionNumber).toBe(2)
+    expect(body.latestReviewed).toBeNull()
+  })
+
+  it('keeps the active template’s newest run separate from a later blocking extraction', async () => {
+    const next = { ...extraction, extractionId: '88888888-8888-4888-8888-888888888888' }
+    const other = { ...extraction, extractionId: '99999999-9999-4999-8999-999999999999',
+      extractionSchemaId: '99999999-9999-4999-8999-999999999998',
+      schemaRevisionId: '99999999-9999-4999-8999-999999999997', executionStatus: 'PAUSED' as const }
+    const module = extractionModule({
+      readDocumentExtractions: async input => ({
+        sourceRepresentationRevisionId: representationId,
+        latestAttempt: input.extractionId ? extraction : next,
+        newestAttempt: other, latestReviewed: null,
+      }),
+    })
+    const getDocumentReopenSnapshot = vi.fn(async (_project: string, _doc: string, pins?: { schemaRevisionId: string }) => {
+      const current = snapshot()
+      if (pins?.schemaRevisionId === other.schemaRevisionId)
+        current.extractionSchema = { ...current.extractionSchema!, extractionSchemaId: other.extractionSchemaId, schemaRevisionId: other.schemaRevisionId }
+      return current
+    })
+    const reopen = createGetDocumentReopen({ getDocumentReopenSnapshot }, module)
+    const result = await reopen(url(`?extractionId=${extractionId}`))
+    const body = documentReopenResponseSchema.parse(await result.json())
+    expect(body.latestAttempt?.extractionId).toBe(extractionId)
+    expect(body.newestTemplateExtractionId).toBe(next.extractionId)
+    expect(body.newestAttempt?.extractionId).toBe(other.extractionId)
+  })
+
   it('names the Extraction the document opens on beside a routed older one', async () => {
     const newest = { ...extraction, extractionId: '88888888-8888-4888-8888-888888888888' }
     const module = extractionModule({
@@ -275,7 +345,7 @@ describe('document reopen ExtractionModule projection', () => {
     const routed = documentReopenResponseSchema.parse(await (await reopen(url(`?extractionId=${extractionId}`))).json())
     expect(routed.latestAttempt?.extractionId).toBe(extractionId)
     expect(routed.newestAttempt?.extractionId).toBe(newest.extractionId)
-    expect(module.readDocumentExtractions).toHaveBeenCalledWith({ sourceDocumentId: documentId })
+    expect(module.readDocumentExtractions).toHaveBeenCalledWith({ sourceDocumentId: documentId, extractionSchemaId })
     vi.mocked(module.readDocumentExtractions).mockClear()
     const plain = documentReopenResponseSchema.parse(await (await reopen(url())).json())
     expect(plain.newestAttempt).toEqual(plain.latestAttempt)

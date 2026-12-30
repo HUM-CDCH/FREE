@@ -1,7 +1,8 @@
 import { SaxesParser } from 'saxes'
+import { reservedSpreadsheetName } from '../shared/spreadsheetTemplate.js'
 import { randomUUID } from 'node:crypto'
 import { Unzip, UnzipInflate, type UnzipFile } from 'fflate'
-import { IMPORT_LIMITS, type ImportColumn } from '../shared/schemaImport.js'
+import { compressedWorkbookLimitMessage, IMPORT_LIMITS, PROJECT_SHEET_LIMITS, type ImportColumn } from '../shared/schemaImport.js'
 
 export { IMPORT_LIMITS, type ImportColumn }
 
@@ -16,6 +17,13 @@ export class SchemaImportError extends Error {
     super(message)
     this.name = 'SchemaImportError'
   }
+}
+
+/** Only fixed labels and numeric measurements may reach Desktop before secret screening. */
+export class WorkbookLimitError extends SchemaImportError {}
+
+function byteLimit(label: string, measured: number): never {
+  throw new WorkbookLimitError(`${label} Read ${measured.toLocaleString('en-US')} bytes.`)
 }
 
 function refuse(message: string): never {
@@ -44,7 +52,10 @@ function zipDirectory(input: Uint8Array) {
   }
   const count = view.getUint16(end + 10, true)
   const start = view.getUint32(end + 16, true)
-  if (count === 0 || count > 1000 || start + view.getUint32(end + 12, true) !== end) {
+  if (count > 1_000) {
+    throw new WorkbookLimitError(`The workbook contains ${count.toLocaleString('en-US')} ZIP entries. The limit is 1,000.`)
+  }
+  if (count === 0 || start + view.getUint32(end + 12, true) !== end) {
     refuse('Unsupported workbook ZIP directory.')
   }
   const entries = new Map<string, number>()
@@ -85,7 +96,7 @@ function zipDirectory(input: Uint8Array) {
     const local = view.getUint32(at + 42, true)
     declared += size
     if (size === 0xffffffff || declared > IMPORT_LIMITS.expanded) {
-      refuse('Workbook exceeds 25 MiB expanded ZIP bytes.')
+      byteLimit('Workbook exceeds 25 MiB expanded ZIP bytes.', declared)
     }
     let localNameText: string
     try {
@@ -114,7 +125,7 @@ function zipDirectory(input: Uint8Array) {
 
 /** Count actual inflated bytes from every entry before any XML parsing runs. */
 export function preflightWorkbook(input: Uint8Array): Map<string, Uint8Array> {
-  if (input.length > IMPORT_LIMITS.compressed) refuse('Workbook exceeds 5 MiB compressed input.')
+  if (input.length > IMPORT_LIMITS.compressed) throw new WorkbookLimitError(compressedWorkbookLimitMessage(input.length))
   const declared = zipDirectory(input)
   const files = new Map<string, Uint8Array>()
   const streams: UnzipFile[] = []
@@ -131,7 +142,7 @@ export function preflightWorkbook(input: Uint8Array): Map<string, Uint8Array> {
         if (error) throw error
         expanded += chunk.length
         size += chunk.length
-        if (expanded > IMPORT_LIMITS.expanded) refuse('Workbook exceeds 25 MiB actual expanded ZIP bytes.')
+        if (expanded > IMPORT_LIMITS.expanded) byteLimit('Workbook exceeds 25 MiB actual expanded ZIP bytes.', expanded)
         chunks.push(chunk)
         if (final) {
           if (size !== declared.get(file.name)) refuse(`Incorrect ZIP size for ${file.name}.`)
@@ -223,7 +234,7 @@ function readSharedStrings(files: Map<string, Uint8Array>): string[] {
       if (!inSi || inPhonetic || !inText) return
       currentBytes += byteLength(value)
       if (currentBytes > IMPORT_LIMITS.cell) {
-        refuse('Shared string exceeds 64 KiB decoded cell limit.')
+        byteLimit('Shared string exceeds 64 KiB decoded cell limit.', currentBytes)
       }
       current += value
     },
@@ -347,11 +358,10 @@ function formatIsoDateHeader(raw: string): string {
   return Number.isNaN(parsed.getTime()) ? raw : parsed.toISOString()
 }
 
-type SheetBounds = { rows: number; columns: number }
 type ProjectSheet = {
-  bounds: SheetBounds
   includeRows: boolean
-  data: Map<number, Map<number, string>>
+  // A single sparse index avoids allocating one map per row or a rectangle from XML coordinates.
+  data: Map<number, string>
   decoded: number
 }
 
@@ -364,7 +374,7 @@ function readWorksheetHeaders(
   date1904: boolean,
   project?: ProjectSheet,
 ): ImportColumn[] {
-  const bounds = project?.bounds ?? IMPORT_LIMITS
+  const bounds = project ? PROJECT_SHEET_LIMITS : IMPORT_LIMITS
   const headerCells = new Map<number, string>()
   let maxHeaderColumn = 0
 
@@ -390,7 +400,7 @@ function readWorksheetHeaders(
       if (name === 'row') {
         const rowNum = Number(attrs.r)
         if (Number.isFinite(rowNum) && rowNum > headerRow + bounds.rows) {
-          refuse(`Row ${attrs.r}: exceeds ${bounds.rows.toLocaleString('en-US')} data rows.`)
+          throw new WorkbookLimitError(`Row ${rowNum}: exceeds ${bounds.rows.toLocaleString('en-US')} data rows.`)
         }
         return
       }
@@ -410,10 +420,10 @@ function readWorksheetHeaders(
         cellRow = pos.row
         cellCol = pos.column
         if (cellCol > bounds.columns) {
-          refuse(`Row ${cellRow}, column ${cellCol}: exceeds ${bounds.columns} columns.`)
+          throw new WorkbookLimitError(`Row ${cellRow}, column ${cellCol}: exceeds ${bounds.columns} columns.`)
         }
         if (cellRow > headerRow + bounds.rows) {
-          refuse(`Row ${cellRow}, column ${cellCol}: exceeds ${bounds.rows.toLocaleString('en-US')} data rows.`)
+          throw new WorkbookLimitError(`Row ${cellRow}, column ${cellCol}: exceeds ${bounds.rows.toLocaleString('en-US')} data rows.`)
         }
         inCell = true
         cellType = attrs.t ?? ''
@@ -447,7 +457,7 @@ function readWorksheetHeaders(
       if (!inCell) return
       cellTextBytes += byteLength(chunk)
       if (cellTextBytes > IMPORT_LIMITS.cell) {
-        refuse(`Cell ${cellRef}: exceeds 64 KiB decoded cell limit.`)
+        byteLimit(`Row ${cellRow}, column ${cellCol}: exceeds 64 KiB decoded cell limit.`, cellTextBytes)
       }
       if (cellRow !== headerRow && !project?.includeRows) return
       if (inValue) valueText += chunk
@@ -520,26 +530,29 @@ function readWorksheetHeaders(
               refuse(`Cell ${cellRef}: unsupported cell representation.`)
             }
           }
-          if (byteLength(text) > IMPORT_LIMITS.cell) {
-            refuse(`Row ${cellRow}, column ${cellCol}: exceeds 64 KiB decoded cell limit.`)
+          const bytes = byteLength(text)
+          if (bytes > IMPORT_LIMITS.cell) {
+            byteLimit(`Row ${cellRow}, column ${cellCol}: exceeds 64 KiB decoded cell limit.`, bytes)
+          }
+          if (project) {
+            // Shared-string references can also multiply long header names.
+            project.decoded += bytes
+            if (project.decoded > PROJECT_SHEET_LIMITS.expanded) {
+              byteLimit('Workbook exceeds 25 MiB of decoded values.', project.decoded)
+            }
           }
           if (cellRow === headerRow) {
             if (project && headerCells.has(cellCol)) refuse('Duplicate header cell.')
             headerCells.set(cellCol, text)
             if (cellCol > maxHeaderColumn) maxHeaderColumn = cellCol
-          } else if (project?.includeRows) {
-            // Shared-string references can expand a small XML file into a much larger table.
-            project.decoded += byteLength(text)
-            if (project.decoded > IMPORT_LIMITS.expanded) refuse('Workbook exceeds 25 MiB of decoded values.')
-            // Empty or styled-only cells add nothing to a row, so they are not retained.
-            if (text === '') {
-              inCell = false
-              return
+          } else if (project?.includeRows && text !== '') {
+            const position = (cellRow - 1) * PROJECT_SHEET_LIMITS.columns + cellCol - 1
+            if (project.data.has(position)) refuse('Duplicate worksheet cell.')
+            if (project.data.size >= PROJECT_SHEET_LIMITS.cells) {
+              const count = (project.data.size + 1).toLocaleString('en-US')
+              throw new WorkbookLimitError(`The sheet contains ${count} populated cells. The limit is ${PROJECT_SHEET_LIMITS.cells.toLocaleString('en-US')}.`)
             }
-            const cells = project.data.get(cellRow) ?? new Map<number, string>()
-            if (cells.has(cellCol)) refuse('Duplicate worksheet cell.')
-            cells.set(cellCol, text)
-            project.data.set(cellRow, cells)
+            project.data.set(position, text)
           }
         }
         inCell = false
@@ -550,6 +563,7 @@ function readWorksheetHeaders(
   if (!project && maxHeaderColumn === 0) refuse(`Header row ${headerRow} is empty.`)
   const columns: ImportColumn[] = []
   for (let column = 1; column <= maxHeaderColumn; column++) {
+    if (project && !headerCells.has(column)) continue
     columns.push({
       id: randomUUID(),
       column,
@@ -642,42 +656,65 @@ export async function previewWorkbook(
   return readWorkbook(input, worksheet, headerRow)
 }
 
-/** Project spreadsheets use the first row of sheet one. Codebook previews never collect data rows.
- * The web project importer historically accepts sheets wider or longer than the local archive. */
-export function projectSheet(input: Uint8Array, bounds: SheetBounds, includeRows = true) {
-  const project: ProjectSheet = { bounds, includeRows, data: new Map(), decoded: 0 }
-  const headers = readWorkbook(input, null, 1, project).columns.filter(({ name }) => name.trim())
-  const columns = headers.map(({ name }) => ({ columnName: name.trim() }))
-  // M7: Reject duplicate trimmed column headers before projecting rows so later columns never overwrite earlier ones.
-  const seenHeaders = new Set<string>()
-  for (const { columnName } of columns) {
-    if (seenHeaders.has(columnName)) {
-      refuse(`Duplicate column header "${columnName}".`)
-    }
-    seenHeaders.add(columnName)
-  }
+/** Project spreadsheets use the first row of sheet one. Codebook previews never collect data rows. */
+export function projectSheet(input: Uint8Array, includeRows = true) {
+  const project: ProjectSheet = { includeRows, data: new Map(), decoded: 0 }
+  const headers = readWorkbook(input, null, 1, project).columns
+    .map(({ column, name }) => ({ offset: column - 1, name: name.trim() }))
+    .filter(({ name }) => name)
+  const columns = headers.map(({ name }) => ({ columnName: name }))
   const rows: Record<string, string>[] = []
-  let size = 2
-  if (headers.length) {
-    const headed = new Set(headers.map(({ column }) => column))
-    for (const [, cells] of [...project.data].sort(([a], [b]) => a - b)) {
-      // Check the row's own cells first: a wide header must not cost work for a row
-      // with nothing under it. Every row built below counts toward the size limit.
-      let nonempty = false
-      for (const [column, value] of cells) {
-        if (headed.has(column) && value.trim()) {
-          nonempty = true
-          break
-        }
-      }
-      if (!nonempty) continue
-      const row = Object.create(null) as Record<string, string>
-      for (const { column, name } of headers) row[name.trim()] = cells.get(column) ?? ''
-      // Account for header names repeated in every stored row before collecting all rows.
-      size += byteLength(JSON.stringify(row)) + Number(rows.length > 0)
-      if (size > IMPORT_LIMITS.expanded) refuse('Workbook exceeds 25 MiB of decoded rows.')
-      rows.push(row)
-    }
+  if (!columns.length) {
+    if (includeRows) refuse('The first row of the first sheet needs at least one named column.')
+    return { columns, rows }
+  }
+
+  const seenHeaders = new Set<string>()
+  let metadataBytes = 1, emptyRowBytes = 1
+  for (const column of columns) {
+    const { columnName } = column
+    if (reservedSpreadsheetName(columnName)) refuse('A column header uses a reserved field name.')
+    if (seenHeaders.has(columnName)) refuse('Duplicate column header in the first row.')
+    seenHeaders.add(columnName)
+    metadataBytes += byteLength(JSON.stringify(column)) + 1
+    // Include the quoted key, colon, empty string and comma. The initial byte
+    // above completes the braces after the last comma is omitted.
+    emptyRowBytes += byteLength(JSON.stringify(columnName)) + 4
+  }
+  if (metadataBytes > PROJECT_SHEET_LIMITS.expanded) byteLimit('Headers exceed 25 MiB when saved.', metadataBytes)
+  if (!includeRows) return { columns, rows }
+
+  const width = PROJECT_SHEET_LIMITS.columns
+  const headed = new Set(headers.map(({ offset }) => offset))
+  const starts = new Set<number>()
+  for (const [position, value] of project.data) {
+    const offset = position % width
+    if (headed.has(offset) && value.trim()) starts.add(position - offset)
+  }
+  // Estimate neither used rows nor storage from the sheet dimensions. The stored
+  // table contains every named column, including blanks, for every retained row.
+  const projected = starts.size * columns.length
+  if (projected > PROJECT_SHEET_LIMITS.cells) {
+    throw new WorkbookLimitError(
+      `${starts.size.toLocaleString('en-US')} nonblank rows × ${columns.length.toLocaleString('en-US')} columns ` +
+      `would store ${projected.toLocaleString('en-US')} cells. The limit is ${PROJECT_SHEET_LIMITS.cells.toLocaleString('en-US')}. ` +
+      'Reduce the number of rows or named columns.',
+    )
+  }
+  // Check exact UTF-8 JSON bytes, including escaped values and repeated keys,
+  // before allocating even the first dense row.
+  let size = 2 + Math.max(0, starts.size - 1) + starts.size * emptyRowBytes
+  for (const [position, value] of project.data) {
+    const offset = position % width
+    if (headed.has(offset) && starts.has(position - offset)) size += byteLength(JSON.stringify(value)) - 2
+  }
+  if (size > PROJECT_SHEET_LIMITS.expanded) byteLimit('Rows exceed 25 MiB when saved, including repeated headers.', size)
+
+  for (const start of [...starts].sort((a, b) => a - b)) {
+    // Define own properties even for unusual headers, and preserve the null-prototype
+    // row shape while allowing narrow tables to share an object layout.
+    const row = Object.fromEntries(headers.map(({ offset, name }) => [name, project.data.get(start + offset) ?? '']))
+    rows.push(Object.setPrototypeOf(row, null))
   }
   return { columns, rows }
 }

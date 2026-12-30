@@ -100,8 +100,18 @@ export function useDisplayedReview({
   onLive?: (cut: DisplayedCutInfo) => void
 }) {
   const routeCutKey = initialCut ? `${initialCut.snapshotVersion}:${initialCut.feedbackVersion}` : 'live'
-  const cutKey = `${extractionId ?? ''}:${routeCutKey}:${nonce}`
+  const [panel, setPanel] = useState({ extractionId, nonce, routeCutKey, instance: 0 })
   const [displayedCut, setDisplayedCut] = useState<(DisplayedCutInfo & { cutKey: string }) | null>(null)
+  // Showing live results from a linked review already dropped its historical detail and restored keyboard
+  // focus. Removing that link from the address must not remount the panel and discard its focus or drafts.
+  // An external navigation, including Back to the same review, still opens a fresh instance.
+  if (panel.extractionId !== extractionId || panel.nonce !== nonce || panel.routeCutKey !== routeCutKey) {
+    const alreadyLive = initialCut === null && panel.extractionId === extractionId && panel.nonce === nonce &&
+      displayedCut?.cutKey === `${panel.instance}:${panel.routeCutKey}` &&
+      displayedCut.historical === false && !displayedCut.pinnedCut
+    setPanel({ extractionId, nonce, routeCutKey, instance: alreadyLive ? panel.instance : panel.instance + 1 })
+  }
+  const cutKey = `${panel.instance}:${routeCutKey}`
   const current = useRef({ cutKey, onLive })
   useLayoutEffect(() => { current.current = { cutKey, onLive } }, [cutKey, onLive])
   const handleDisplayedCut = useCallback((next: DisplayedCutInfo | null) => {
@@ -117,7 +127,7 @@ export function useDisplayedReview({
   const localHistoricalCutReadOnly = !readOnly && (Boolean(activeDisplayedCut?.readOnly) || awaitingLinkedCut)
   const shownCut = useMemo(() => resolveShownCut(activeDisplayedCut, initialCut), [activeDisplayedCut, initialCut])
   return {
-    activeDisplayedCut, handleDisplayedCut, routeCutKey, shownCut, localHistoricalCutReadOnly,
+    activeDisplayedCut, handleDisplayedCut, resultsKey: panel.instance, shownCut, localHistoricalCutReadOnly,
     shownReadOnly: readOnly || localHistoricalCutReadOnly,
   }
 }
@@ -198,7 +208,7 @@ export function useRailViewChange(
  * Keep any one-time model pin with the request, even across a render of the conversation. */
 export function useRailCorrections({
   chat, view, onView, ...options
-}: Pick<Parameters<typeof useResultCorrections>[0], 'target' | 'document' | 'onSaved' | 'transport'> & {
+}: Pick<Parameters<typeof useResultCorrections>[0], 'target' | 'document' | 'onSaved' | 'transport' | 'expectedModels'> & {
   chat: SchemaChat
   view: RailView
   onView: (view: RailView) => void

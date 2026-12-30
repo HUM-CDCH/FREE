@@ -8,7 +8,7 @@ import {
 } from './_http.js'
 import { parseInstruction } from './_document.js'
 import { json, parseTemperature } from './_http.js'
-import { awaitOperation, startOrJoinOperation, type ModelOperationClient } from './_model_operation.js'
+import { awaitOperation, expectedModelRoutes, startOrJoinOperation, type ModelOperationClient } from './_model_operation.js'
 import {
   formContextIdentity,
   loadOwnedSchemaRevision,
@@ -34,6 +34,7 @@ const FIELDS = [
   'operation_id',
   'instruction',
   'temperature',
+  'expected_models',
   'record_scope',
 ] as const
 
@@ -66,6 +67,7 @@ export function createPostGenerateSchema(
       if (base) await loadOwnedSchemaRevision(store, projectContextId, base.extractionSchemaId, base.schemaRevisionId)
       const input: SchemaGenerationInput = {
         operationId,
+        ...expectedModelRoutes(form),
         owner: store.researcherAccountId,
         projectContextId,
         sourceRepresentationRevisionId,

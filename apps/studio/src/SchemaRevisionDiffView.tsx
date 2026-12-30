@@ -495,20 +495,20 @@ export function SchemaRevisionDiffBody({
       )}
 
       {visibleNodes.length > 0 ? (
-        <div role="list" aria-label="Template field differences" className="-mx-2 flex flex-col divide-y divide-line/50 px-2">
-          <SchemaTree
-            nodes={visibleNodes}
-            expanded={() => true}
-            removed={(node) => diff.changesById.get(node.id)?.kind === 'removed'}
-            renderRow={(node, _parentId, _index, ancestorRemoved) => (
-              <TemplateFieldEntry
-                node={node}
-                change={diff.changesById.get(node.id)}
-                impliedRemoved={ancestorRemoved}
-              />
-            )}
-          />
-        </div>
+        <SchemaTree
+          listLabel="Template field differences"
+          listClassName="divide-y divide-line/50"
+          nodes={visibleNodes}
+          expanded={() => true}
+          removed={(node) => diff.changesById.get(node.id)?.kind === 'removed'}
+          renderRow={(node, _parentId, _index, ancestorRemoved) => (
+            <TemplateFieldEntry
+              node={node}
+              change={diff.changesById.get(node.id)}
+              impliedRemoved={ancestorRemoved}
+            />
+          )}
+        />
       ) : (
         <p className="m-0 text-compact text-ink-muted">No field-level changes in this pair.</p>
       )}

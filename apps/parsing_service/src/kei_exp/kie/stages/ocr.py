@@ -11,7 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 from PIL import Image, ImageOps
@@ -953,7 +953,7 @@ def joined(parts: list[Transcription]) -> Transcription:
                          next((part.advice for part in parts if part.advice), None))
 
 
-def unreadable_blocks(native: Transcription, glyphs: bool, artwork: list[OcrRegion]) -> tuple[
+def unreadable_blocks(native: Transcription, glyphs: bool, artwork: Sequence[OcrRegion]) -> tuple[
         Transcription, list[OcrRegion], list[float], list[str]]:
     """What native text could not read, planned for OCR: native's records as they stay, and one region per box with
     its place among its page's native blocks and its crop kind.
@@ -1003,6 +1003,44 @@ def unreadable_blocks(native: Transcription, glyphs: bool, artwork: list[OcrRegi
         # An empty list, not a missing one: without blocks a page file publishes the record as one coarse segment.
         records.append(record if kept == blocks else replace(record, payload={**record.payload, "blocks": kept}))
     return replace(native, pages=records), regions, places, kinds
+
+
+@dataclass(frozen=True)
+class HybridRegion:
+    region: OcrRegion
+    kind: str
+    anchor: int
+    order: int
+    table: bool = False
+
+
+def hybrid_regions(native: Transcription, glyphs: bool, artwork: Sequence[OcrRegion]) -> tuple[
+        Transcription, list[HybridRegion]]:
+    """Plan crops in inference order, retaining the original reading order even at a shared anchor."""
+    blocks = {record.source_page: record.payload.get("blocks", []) for record in native.pages}
+    native, text_regions, positions, text_kinds = unreadable_blocks(native, glyphs, artwork)
+    regions = [*artwork, *text_regions]
+    kinds = ["figure"] * len(artwork) + text_kinds
+    tables = frozenset(len(artwork) + n for n, kind in enumerate(text_kinds, 1) if kind == "figure")
+    # Each region's place in the native reading before any block was removed: artwork just before the block it
+    # anchors at, a replaced block at its own, an unreadable table's just after its block. Placed among the blocks
+    # kept, two can share an anchor; this keeps them in the order they were printed.
+    places = [anchor([tuple(block["bbox"]) for block in blocks.get(region.page, [])], region.bbox,
+                     {n for n, block in enumerate(blocks.get(region.page, [])) if block["label"] in hybrid.FURNITURE})
+              - 0.5 for region in artwork] + positions
+    removed: dict[int, set[float]] = {}
+    for region, position, kind in zip(text_regions, positions, text_kinds):
+        if kind == "text":  # it replaces the block at its place; an unreadable table's own crops follow theirs
+            removed.setdefault(region.page, set()).add(position)
+    anchors = [sum(1 for i in range(len(blocks.get(region.page, []))) if i < place and i not in removed.get(region.page, ()))
+               for region, place in zip(regions, places)]
+    orders: dict[int, int] = {}
+    counts: dict[int, int] = {}
+    for n in sorted(range(len(regions)), key=lambda n: (regions[n].page, places[n], n)):
+        orders[n] = counts.get(regions[n].page, 0)
+        counts[regions[n].page] = orders[n] + 1
+    return native, [HybridRegion(region, kinds[n], anchors[n], orders[n], n + 1 in tables)
+                    for n, region in enumerate(regions)]
 
 
 def _strip_table_error(incomplete: str | None, page_no: int | None) -> tuple[str | None, bool]:
@@ -1132,38 +1170,19 @@ def _supplement(execution: Execution, inputs: Inventory, emit: Emit, debug: Debu
                 pages=[_empty_native_placeholder(r) if r.source_page in extra_set else r for r in native.pages],
                 unattributed=_clean_unattributed(native, frozenset(execution.ocr_pages)),
             )
-    blocks = {record.source_page: record.payload.get("blocks", []) for record in native.pages}
-    native, text_regions, positions, text_kinds = unreadable_blocks(native, execution.ocr_text, execution.ocr_regions)
-    regions = [*execution.ocr_regions, *text_regions]
-    kinds = ["figure"] * len(execution.ocr_regions) + text_kinds
-    tables = frozenset(len(execution.ocr_regions) + n for n, kind in enumerate(text_kinds, 1) if kind == "figure")
-    # Each region's place in the native reading before any block was removed: artwork just before the block it
-    # anchors at, a replaced block at its own, an unreadable table's just after its block. Placed among the blocks
-    # kept, two can share an anchor; this keeps them in the order they were printed.
-    places = [anchor([tuple(block["bbox"]) for block in blocks.get(region.page, [])], region.bbox,
-                     {n for n, block in enumerate(blocks.get(region.page, [])) if block["label"] in hybrid.FURNITURE})
-              - 0.5 for region in execution.ocr_regions] + positions
-    removed: dict[int, set[float]] = {}
-    for region, position, kind in zip(text_regions, positions, text_kinds):
-        if kind == "text":  # it replaces the block at its place; an unreadable table's own crops follow theirs
-            removed.setdefault(region.page, set()).add(position)
-    anchors = [sum(1 for i in range(len(blocks.get(region.page, []))) if i < place and i not in removed.get(region.page, ()))
-               for region, place in zip(regions, places)]
+    native, regions = hybrid_regions(native, execution.ocr_text, execution.ocr_regions)
+    anchors = [crop.anchor for crop in regions]
+    tables = frozenset(n for n, crop in enumerate(regions, 1) if crop.table)
     if not regions and not execution.ocr_pages:  # the screen saw an undecodable glyph that Docling's text does not keep
         return native, execution
     if before_ocr is not None:
         before_ocr()
     emit({"type": "log", "text": f"Preserving native PDF text; OCR only on {len(regions) + len(execution.ocr_pages)} regions."})
-    orders: dict[int, int] = {}
-    counts: dict[int, int] = {}
-    for n in sorted(range(len(regions)), key=lambda n: (regions[n].page, places[n], n)):
-        orders[n] = counts.get(regions[n].page, 0)
-        counts[regions[n].page] = orders[n] + 1
     try:
         with PdfPages(execution.pdf) as pages:
             plans: list[CropPlan] = []
-            for plan in artwork_crops(pages, ((region.page, region.bbox, orders[n], kinds[n])
-                                              for n, region in enumerate(regions)), execution.crop_dpi):
+            for plan in artwork_crops(pages, ((crop.region.page, crop.region.bbox, crop.order, crop.kind)
+                                              for crop in regions), execution.crop_dpi):
                 plans.append(plan)
                 announce(emit, plan, len(plans), None)
             for plan in whole_pages(pages, list(execution.ocr_pages), execution.crop_dpi):
@@ -1175,8 +1194,8 @@ def _supplement(execution: Execution, inputs: Inventory, emit: Emit, debug: Debu
 
             def recover(ordinal: int) -> CropPlan:
                 """Artwork input `ordinal` planned again with real page context around it."""
-                region = regions[ordinal - 1]
-                plan, = artwork_crops(pages, [(region.page, region.bbox, orders[ordinal - 1], "figure")],
+                crop = regions[ordinal - 1]
+                plan, = artwork_crops(pages, [(crop.region.page, crop.region.bbox, crop.order, "figure")],
                                       execution.crop_dpi, context_pt=ARTWORK_CONTEXT)
                 return plan
             # A screened artwork input's batch is budgeted for the larger crop a recovery may plan for it; one whose context

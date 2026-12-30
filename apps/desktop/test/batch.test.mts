@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { existsSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { strFromU8, unzipSync } from 'fflate'
+import { activeMethod, REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import { batchCompareProjectionsResponseSchema } from '../../studio/shared/batchCompare.contract.ts'
 import {
   batchExtractionEstimateResponseSchema,
@@ -15,6 +16,7 @@ import type { ExportBatchMemberPin } from '../src/batch.ts'
 import { Connections } from '../src/connections.ts'
 import { directory } from '../src/directory.ts'
 import { Engine } from '../src/engine.ts'
+import { IngestionQueue } from '../src/ingestion.ts'
 import { render } from '../src/export.ts'
 import { Library, type SourceLayout } from '../src/library.ts'
 import { Reviews } from '../src/reviews.ts'
@@ -94,7 +96,156 @@ async function setupWorkspace(
   return { ...f, lib, conns, reviews, engine, ws, target, call, parseCalls }
 }
 
-test('openBatchExtraction enforces trial/selection/consent/busy limits, replays before busy check, and listProjectExtractions + estimateBatchExtraction match Studio contracts', async (t) => {
+test('new batches refuse stale saved settings before dispatch, including on an explicit fresh run', async t => {
+  let dispatched = 0
+  const ctx = await setupWorkspace(t, { runJob() { dispatched++ } })
+  const { id: projectId } = await ctx.call('createProject', { name: 'Method check' })
+  const source = await ctx.lib.importPDF(projectId, ctx.file)
+  const { schemaRevisionId } = await ctx.call('initializeSchemaRevision', { projectId, name: 'Test', definition })
+  const input = {
+    projectId, schemaRevisionId, strategy: 'ARTICLE', target: ctx.target,
+    sourceDocumentIds: [source.documentId], expectedSourceRevisionIds: [source.id], trial: true,
+  }
+  const stale = activeMethod(null, { article: { ...REFERENCE_ARTICLE, grounding_overflow: null } }, 'ARTICLE')
+  for (const force of [false, true]) {
+    await assert.rejects(ctx.call('openBatchExtraction', { ...input, force, method: stale }), /method_changed/)
+  }
+  assert.equal(ctx.q.db.prepare('SELECT count(*) n FROM batch_extraction').get()?.n, 0)
+  assert.equal(dispatched, 0)
+  const current = activeMethod(null, {}, 'ARTICLE')
+  const result = await ctx.call('openBatchExtraction', { ...input, method: current, startPage: 1 })
+  await ctx.engine.idle()
+  assert.equal(result.disposition, 'created')
+  assert.equal(dispatched, 1)
+  ctx.q.db.prepare("INSERT OR REPLACE INTO preference(key,value) VALUES('extractionSettings',?)")
+    .run(JSON.stringify(stale.settings))
+  const prior = await ctx.call('openBatchExtraction', { ...input, method: current, startPage: 1 })
+  assert.equal(prior.disposition, 'replayed')
+  await assert.rejects(ctx.call('openBatchExtraction', { ...input, method: current, startPage: 1, force: true }), /method_changed/)
+  assert.equal(dispatched, 1)
+})
+
+test('Catalog calculations are rejected on save and admission but a historical template can be repaired', async t => {
+  let dispatched = 0
+  const ctx = await setupWorkspace(t, { runJob() { dispatched++ } })
+  const { id: projectId } = await ctx.call('createProject', { name: 'Arithmetic' })
+  const source = await ctx.lib.importPDF(projectId, ctx.file)
+  const catalog = { ...definition, recordScope: 'records' }
+  const calculated = {
+    ...catalog,
+    schemaNodes: [{
+      id: 'group', name: 'amounts', type: 'object',
+      children: [{ id: 'net', name: 'net', type: 'number', calculation: 'difference', evidencePolicy: 'derived' }],
+    }],
+  }
+  await assert.rejects(ctx.call('initializeSchemaRevision', { projectId, name: 'Test', definition: calculated }), /invalid_extraction_method/)
+  const { schemaRevisionId, extractionSchemaId } = await ctx.call('initializeSchemaRevision', { projectId, name: 'Test', definition: catalog })
+  const append = { projectId, extractionSchemaId, baseRevisionId: schemaRevisionId }
+  await assert.rejects(ctx.call('appendSchemaRevision', { ...append, definition: calculated }), /invalid_extraction_method/)
+  ctx.q.db.prepare('UPDATE schema_revision SET definition=? WHERE id=?').run(JSON.stringify(calculated), schemaRevisionId)
+  assert.deepEqual(ctx.lib.schema(schemaRevisionId).definition, calculated)
+  for (const mode of ['single', 'sample', 'batch']) {
+    await assert.rejects(ctx.call('admit', {
+      request: randomUUID(), mode, projectId, sourceIds: [source.id], schemaId: schemaRevisionId, target: ctx.target,
+    }), /invalid_extraction_method/)
+  }
+  await assert.rejects(ctx.call('openBatchExtraction', {
+    projectId, schemaRevisionId, strategy: 'CATALOG', target: ctx.target, trial: true,
+    sourceDocumentIds: [source.documentId], expectedSourceRevisionIds: [source.id],
+  }), /invalid_extraction_method/)
+  assert.equal(dispatched, 0)
+  const fixed = await ctx.call('appendSchemaRevision', { ...append, definition: catalog })
+  assert.deepEqual(ctx.lib.schema(fixed.schemaRevisionId).definition, catalog)
+})
+
+test('completed pilots reopen in either document order and after reprocessing, until an explicit fresh run', async (t) => {
+  const dispatches: string[] = []
+  const ctx = await setupWorkspace(t, {
+    runJob(job, q) {
+      dispatches.push(job.inputs.sourceRevisionId)
+      q.publish(job, 1, {
+        answers: {},
+        snapshot: {
+          records: [{ title: 'Read' }],
+          values: [makeValue('v-title', job.inputs.selectionId, job.inputs.schemaRevisionId, 'Read')],
+          coverage: { processingComplete: true },
+        },
+      }, true)
+    },
+  })
+  const { id: projectId } = await ctx.call('createProject', { name: 'Pilot reuse' })
+  const other = join(dirname(ctx.file), 'Other.pdf')
+  writeFileSync(other, '%PDF-1.6\\nother\\n%%EOF')
+  const a = await ctx.lib.importPDF(projectId, ctx.file)
+  const b = await ctx.lib.importPDF(projectId, other)
+  const { schemaRevisionId } = await ctx.call('initializeSchemaRevision', { projectId, name: 'Test', definition })
+  const input = {
+    projectId, schemaRevisionId, strategy: 'ARTICLE', target: ctx.target,
+    sourceDocumentIds: [a.documentId, b.documentId], expectedSourceRevisionIds: [a.id, b.id], trial: true,
+  }
+  const first = await ctx.call('openBatchExtraction', input)
+  await ctx.engine.idle()
+  assert.equal(first.disposition, 'created')
+  assert.equal(dispatches.length, 2)
+  const reversed = await ctx.call('openBatchExtraction', {
+    ...input, sourceDocumentIds: [b.documentId, a.documentId], expectedSourceRevisionIds: [b.id, a.id],
+  })
+  assert.equal(reversed.disposition, 'replayed')
+  assert.equal(reversed.batchExtraction.batchExtractionId, first.batchExtraction.batchExtractionId)
+  const next = await ctx.call('reprocess', { id: a.id, ocr: true })
+  assert.notEqual(next.id, a.id)
+  await assert.rejects(ctx.call('openBatchExtraction', input), /stale_source/)
+  const current = { ...input, expectedSourceRevisionIds: [next.id, b.id] }
+  const prior = await ctx.call('openBatchExtraction', current)
+  assert.equal(prior.disposition, 'replayed')
+  assert.equal(prior.batchExtraction.batchExtractionId, first.batchExtraction.batchExtractionId)
+  assert.equal(prior.batchExtraction.members[0].sourceRepresentationRevisionId, a.id)
+  await ctx.engine.idle()
+  assert.equal(dispatches.length, 2)
+  const fresh = await ctx.call('openBatchExtraction', { ...current, force: true })
+  await ctx.engine.idle()
+  assert.equal(fresh.disposition, 'created')
+  assert.equal(fresh.batchExtraction.members[0].sourceRepresentationRevisionId, next.id)
+  assert.equal(dispatches.length, 4)
+  const latest = await ctx.call('openBatchExtraction', current)
+  assert.equal(latest.disposition, 'replayed')
+  assert.equal(latest.batchExtraction.batchExtractionId, fresh.batchExtraction.batchExtractionId)
+  assert.equal((await ctx.call('listProjectExtractions', { projectId })).batchExtractions.length, 2)
+})
+
+test('overlapping pilots create independent jobs, including on an already paused or failed PDF', async t => {
+  const ctx = await setupWorkspace(t, { runJob() { throw Error('provider_unavailable') } })
+  const { id: projectId } = await ctx.call('createProject', { name: 'Overlap' })
+  const source = await ctx.lib.importPDF(projectId, ctx.file)
+  const pdf2 = join(dirname(ctx.file), 'Other.pdf')
+  writeFileSync(pdf2, '%PDF-1.6\nother\n%%EOF')
+  const other = await ctx.lib.importPDF(projectId, pdf2)
+  const { schemaRevisionId } = await ctx.call('initializeSchemaRevision', { projectId, name: 'Test', definition })
+  const start = (ids: string[], force = false) => ctx.call('openBatchExtraction', {
+    projectId, schemaRevisionId, strategy: 'ARTICLE', trial: true, sourceDocumentIds: ids, force, target: ctx.target,
+  }).then(value => batchExtractionOpenResponseSchema.parse(value).batchExtraction)
+  const first = await start([source.documentId])
+  await ctx.engine.idle()
+  const original = first.members[0]!.extractionId
+  assert.equal(ctx.q.get(original).state, 'failed')
+  const both = await start([source.documentId, other.documentId])
+  await ctx.engine.idle()
+  assert.equal(both.members.length, 2)
+  const shared = both.members.find(m => m.sourceDocumentId === source.documentId)!.extractionId
+  assert.notEqual(shared, original)
+  ctx.q.command(shared, 'PAUSE')
+  assert.equal((await start([other.documentId, source.documentId])).batchExtractionId, both.batchExtractionId)
+  const third = await start([source.documentId], true)
+  await ctx.engine.idle()
+  const last = third.members[0]!.extractionId
+  assert.notEqual(last, original)
+  ctx.q.command(last, 'STOP')
+  assert.equal(ctx.q.get(shared).state, 'paused')
+  assert.equal(ctx.q.get(original).state, 'failed')
+  assert.equal(ctx.q.get(last).state, 'stopped')
+})
+
+test('openBatchExtraction enforces trial/selection/consent and single-run limits, replays existing batches, and listProjectExtractions + estimateBatchExtraction match Studio contracts', async (t) => {
   let releaseWorker: (() => void) | undefined
   let workerRunning = false
   let blockWorker = true
@@ -277,7 +428,7 @@ test('openBatchExtraction enforces trial/selection/consent/busy limits, replays 
   await new Promise(r => setTimeout(r, 20))
   assert.equal(workerRunning, true)
 
-  // Replay BEFORE busy check: repeating the exact same selection while running MUST replay cleanly!
+  // A repeat of the same selection while running reopens the existing work.
   const replayed = batchExtractionOpenResponseSchema.parse(
     await ctx.call('openBatchExtraction', {
       projectId: proj.id,
@@ -290,22 +441,11 @@ test('openBatchExtraction enforces trial/selection/consent/busy limits, replays 
   assert.equal(replayed.disposition, 'replayed')
   assert.equal(replayed.batchExtraction.batchExtractionId, opened.batchExtraction.batchExtractionId)
 
-  // All-or-nothing busy check: overlapping batch with busy doc 1 + idle doc 3 MUST throw document_busy with ZERO partial rows!
-  const jobsBefore = Number(ctx.db.prepare('SELECT count(*) AS n FROM job').get()?.n)
-  const batchesBefore = Number(ctx.db.prepare('SELECT count(*) AS n FROM batch_extraction').get()?.n)
-  await assert.rejects(
-    ctx.call('openBatchExtraction', {
-      projectId: proj.id,
-      schemaRevisionId: rev.schemaRevisionId,
-      strategy: 'ARTICLE',
-      sourceDocumentIds: [s3.documentId, s1.documentId],
-      force: true,
-      target: ctx.target,
-    }),
-    /document_busy/,
-  )
-  assert.equal(Number(ctx.db.prepare('SELECT count(*) AS n FROM job').get()?.n), jobsBefore)
-  assert.equal(Number(ctx.db.prepare('SELECT count(*) AS n FROM batch_extraction').get()?.n), batchesBefore)
+  // A single run still waits for the latest job on the same PDF revision.
+  await assert.rejects(ctx.call('admit', {
+    request: randomUUID(), mode: 'single', projectId: proj.id,
+    sourceIds: [s1.id], schemaId: rev.schemaRevisionId, target: ctx.target,
+  }), /document_busy/)
 
   // Release worker and let both members finish!
   blockWorker = false
@@ -630,6 +770,63 @@ test('compareBatchExtractions produces model + reviewed projections and exportBa
   assert.equal(xlsxBytes[1], 0x4b) // 'K'
 })
 
+test('confirmed deletion stops only this PDF across batches and waits for its worker to exit', async t => {
+  const first = Promise.withResolvers<void>(), second = Promise.withResolvers<void>()
+  const started = Promise.withResolvers<void>()
+  let runs = 0
+  const ctx = await setupWorkspace(t, { async runJob() {
+    runs++
+    if (runs === 1) {
+      started.resolve()
+      await first.promise
+    } else await second.promise
+  } })
+  t.after(() => { first.resolve(); second.resolve() })
+  const { id: projectId } = await ctx.call('createProject', { name: 'Deletion' })
+  const source = await ctx.lib.importPDF(projectId, ctx.file)
+  const pdf2 = join(dirname(ctx.file), 'Other.pdf')
+  writeFileSync(pdf2, '%PDF-1.6\nother\n%%EOF')
+  const other = await ctx.lib.importPDF(projectId, pdf2)
+  const { schemaRevisionId } = await ctx.call('initializeSchemaRevision', { projectId, name: 'Test', definition })
+  const start = (sourceDocumentIds: string[]) => ctx.call('openBatchExtraction', {
+    projectId, schemaRevisionId, strategy: 'ARTICLE', trial: true, sourceDocumentIds, target: ctx.target,
+  }).then(value => batchExtractionOpenResponseSchema.parse(value).batchExtraction)
+  const pilot = await start([source.documentId])
+  await started.promise
+  const batch = await start([source.documentId, other.documentId])
+  const active = pilot.members[0]!.extractionId
+  const scope = { projectId, sourceDocumentId: source.documentId, stopExtractions: true }
+  await assert.rejects(ctx.call('deleteSourceDocument', { ...scope, projectId: randomUUID() }))
+  assert.equal(ctx.q.get(active).intent, 'RUN')
+  const pending = ctx.call('deleteSourceDocument', scope)
+  assert.equal(ctx.q.get(active).intent, 'STOP')
+  assert.equal(ctx.q.get(batch.members.find(m => m.sourceDocumentId === source.documentId)!.extractionId).state, 'stopped')
+  assert.ok(ctx.lib.source(source.id))
+  await assert.rejects(ctx.call('deleteSourceDocument', scope), /document_busy/)
+  await assert.rejects(ctx.call('openBatchExtraction', {
+    projectId, schemaRevisionId, strategy: 'ARTICLE', trial: true, sourceDocumentIds: [other.documentId, source.documentId],
+    target: ctx.target, force: true,
+  }), /document_busy/)
+  assert.throws(() => ctx.q.resume(active), /document_busy/)
+  assert.throws(() => ctx.q.durableCommand(active, {
+    id: randomUUID(), expectedVersion: ctx.q.get(active).controlVersion, action: 'resume',
+  }), /document_busy|terminal_extraction/)
+  first.resolve()
+  await pending
+  assert.throws(() => ctx.q.get(active), /Unknown extraction/)
+  assert.equal(ctx.lib.source(other.id).documentId, other.documentId)
+  assert.equal(ctx.q.get(batch.members.find(m => m.sourceDocumentId === other.documentId)!.extractionId).intent, 'RUN')
+  // Reopening the remaining selection while its worker is busy must not bill it twice.
+  assert.equal((await start([other.documentId])).batchExtractionId, batch.batchExtractionId)
+  second.resolve()
+  await ctx.engine.idle()
+  assert.equal(runs, 2)
+  assert.equal((await start([other.documentId])).batchExtractionId, batch.batchExtractionId)
+  const remaining = await ctx.call('listProjectExtractions', { projectId })
+  assert.equal(remaining.batchExtractions.length, 1)
+  assert.deepEqual(remaining.batchExtractions[0].members.map(m => m.sourceDocumentId), [other.documentId])
+})
+
 test('project pins persist in SQLite and directory, sourcePdfInfo verifies archive path, and deleteSourceDocument respects busy guards and shared PDF GC', async (t) => {
   let releaseWorker: (() => void) | undefined
   let blockWorker = true
@@ -722,6 +919,127 @@ test('project pins persist in SQLite and directory, sourcePdfInfo verifies archi
   // Deleting p2's doc collects the now-unreferenced PDF blob too!
   await ctx.call('deleteSourceDocument', { projectId: p2.id, sourceDocumentId: s2.documentId })
   assert.equal(existsSync(sharedPdfPath), false, 'unreferenced PDF blob MUST be garbage-collected')
+})
+
+test('successful upload reconciles failed copies by content and project, including after an archive restart', async t => {
+  const { root, file, q, parse } = fixture(t)
+  const lib = new Library(q, root, async (path, run, ocr, model) => {
+    if (model === 'surya') throw Error('ocr_missing')
+    return parse(path, run, ocr)
+  })
+  const queue = new IngestionQueue(q, lib)
+  const first = lib.create('First').id, second = lib.create('Second').id
+  const upload = async (projectId: string, path: string, model: 'surya' | 'granite_docling_v2_2b' = 'surya') => {
+    const { workflowIds } = await queue.queue(projectId, [{ path, layout: 'spread' }], true, model)
+    await queue.idle()
+    return workflowIds[0]!
+  }
+  const failed = await upload(first, file)
+  const another = await upload(first, file)
+  const otherProject = await upload(second, file)
+  const renamed = join(dirname(file), 'renamed.pdf')
+  writeFileSync(renamed, '%PDF-1.6\nchanged\n%%EOF')
+  const different = await upload(first, renamed)
+  // Reuse a name for different bytes, then change the name of the original upload.
+  copyFileSync(file, renamed)
+  const success = await upload(first, renamed, 'granite_docling_v2_2b')
+  const listing = queue.list(first, [failed, another])
+  assert.deepEqual(listing.absent, [failed, another])
+  assert.equal(listing.ingestions.find(row => row.workflowId === success)?.status, 'succeeded')
+  for (const id of [failed, another]) {
+    assert.equal(existsSync(lib.stagedIngestionPath(id)), false)
+    await assert.rejects(queue.retry(first, id), /unknown_ingestion/)
+  }
+  assert.equal(existsSync(lib.stagedIngestionPath(different)), true)
+  assert.equal(existsSync(lib.stagedIngestionPath(otherProject)), true)
+  // Recreate a pre-upgrade orphan. A more recent failure must remain actionable.
+  const legacyFailure = (updatedAt: string) => {
+    const id = randomUUID()
+    const { sha256 } = lib.stageIngestionPdf(first, id, file)
+    lib.finishStagingIngestion(id)
+    q.db.prepare(`INSERT INTO source_ingestion(id,projectId,name,sourcePath,sha256,status,createdAt,updatedAt)
+      VALUES(?,?,'legacy.pdf','',?,'failed',?,?)`).run(id, first, sha256, updatedAt, updatedAt)
+    return id
+  }
+  const old = legacyFailure('2000-01-01T00:00:00.000Z')
+  const recent = legacyFailure('2099-01-01T00:00:00.000Z')
+  assert.equal(queue.recover(), 0)
+  assert.equal(existsSync(lib.stagedIngestionPath(old)), false)
+  assert.equal(existsSync(lib.stagedIngestionPath(recent)), true)
+  assert.deepEqual(queue.list(first, [old]).absent, [old])
+  queue.dismiss(first, recent)
+  const document = lib.sources(first)[0]!
+  lib.deleteSourceDocument(first, document.documentId)
+  assert.deepEqual(queue.list(first).ingestions.map(row => row.workflowId), [different])
+  assert.deepEqual(queue.list(second).ingestions.map(row => row.workflowId), [otherProject])
+  assert.equal(existsSync(lib.stagedIngestionPath(otherProject)), true)
+  // The retained failure remains reachable, even after 200 newer admissions.
+  const insert = q.db.prepare(`INSERT INTO source_ingestion(id,projectId,name,sourcePath,status,createdAt,updatedAt)
+    VALUES(?,?,'done.pdf','','succeeded','2099-01-01T00:00:00.000Z','2099-01-01T00:00:00.000Z')`)
+  q.write(() => { for (let i = 0; i < 201; i++) insert.run(randomUUID(), first) })
+  assert.ok(queue.list(first).ingestions.some(row => row.workflowId === different))
+  queue.dismiss(first, different)
+  assert.equal(existsSync(lib.stagedIngestionPath(different)), false)
+})
+
+test('upload retry keeps the original bytes with saved or explicitly selected OCR and layout, never overriding a reread', async t => {
+  const ctx = await setupWorkspace(t, {
+    parseHook(_pdf, _run, _ocr, model) {
+      if (model === 'surya') throw Error('ocr_missing')
+    },
+  })
+  const projectId = ctx.lib.create('Settings').id
+  const wait = async () => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (!(await ctx.call('state', { projectId })).active) return
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.fail('upload did not settle')
+  }
+  const { workflowIds: [id] } = await ctx.call('queueSourceIngestions', {
+    projectId, files: [{ path: ctx.file, layout: 'spread' }], ocr: true, ocrModel: 'surya',
+  })
+  await wait()
+  const sha = ctx.db.prepare('SELECT sha256 FROM source_ingestion WHERE id=?').get(id)!.sha256
+  const [failed] = (await ctx.call('listSourceIngestions', { projectId })).ingestions
+  assert.equal(failed.retryWithSettings, true)
+  writeFileSync(ctx.file, '%PDF-1.6\nreplaced externally\n%%EOF')
+  await ctx.call('retrySourceIngestion', { projectId, id })
+  await wait()
+  const settings = { ocr: false, ocrModel: 'granite_docling_v2_2b', layout: 'single' }
+  await assert.rejects(ctx.call('retrySourceIngestion', { projectId: ctx.lib.create('Other').id, id, settings }), /unknown_ingestion/)
+  await ctx.call('retrySourceIngestion', { projectId, id, settings })
+  await wait()
+  const original = { ocr: true, ocrModel: 'surya', layout: 'spread' }
+  assert.deepEqual(ctx.parseCalls, [original, original, settings])
+  const [source] = ctx.lib.sources(projectId)
+  assert.equal(source!.sha256, sha)
+  assert.equal(existsSync(ctx.lib.stagedIngestionPath(id)), false)
+  const reprocess = {
+    projectId, sourceDocumentId: source!.documentId, expectedRepresentationId: source!.id,
+    requestKey: randomUUID(), ...original,
+  }
+  await assert.rejects(ctx.call('reprocess', reprocess), /ocr_missing/)
+  const reread = (await ctx.call('listSourceIngestions', { projectId })).ingestions.find(row => row.status === 'failed')
+  assert.equal(reread.retryable, true)
+  assert.equal(reread.retryWithSettings, undefined)
+  await assert.rejects(ctx.call('retrySourceIngestion', { projectId, id: reread.workflowId, settings }), /invalid_request/)
+  await ctx.call('queueSourceIngestions', { projectId, files: [{ path: source!.pdf }], ocr: false })
+  await wait()
+  const listing = await ctx.call('listSourceIngestions', { projectId })
+  assert.ok(listing.ingestions.some(row => row.workflowId === reread.workflowId && row.retryable))
+  assert.equal(ctx.lib.sourceByDocument(projectId, source!.documentId).id, source!.id)
+})
+
+test('only new PDF names are limited to 180 Unicode characters, including the extension', async t => {
+  const ctx = await setupWorkspace(t)
+  const projectId = ctx.lib.create('Names').id
+  const path = (size: number) => join(dirname(ctx.file), '📄' + 'x'.repeat(size - 5) + '.pdf')
+  writeFileSync(path(180), '%PDF-1.6\nallowed\n%%EOF')
+  const submit = (size: number) => ctx.call('importPDF', { projectId, path: path(size), ocr: false })
+  await submit(180)
+  await assert.rejects(submit(181), /filename_too_long/)
+  assert.equal(ctx.lib.sources(projectId).length, 1)
 })
 
 test('IngestionQueue processes multi-file PDFs sequentially with layout threading, retries failures, dismisses settled rows, rejects secrets, and recovers after crash', async (t) => {
@@ -1182,6 +1500,10 @@ test('P3 R1 #10 & #15: listProjectExtractions retains per-template reviewedExtra
   const listing = projectExtractionsResponseSchema.parse(
     await ctx.call('listProjectExtractions', { projectId: proj.id }),
   )
+  const live = listing.latestExtractions.filter(r => r.sourceDocumentId === sX.documentId)
+  assert.deepEqual(live.map(r => r.extractionId).sort(), [jobXA, jobXB].sort())
+  assert.ok(listing.newestExtractionIds.includes(jobXA))
+  assert.ok(listing.newestExtractionIds.includes(jobXB))
   const docXReviews = listing.reviewedExtractions.filter(r => r.sourceDocumentId === sX.documentId)
   assert.equal(docXReviews.length, 2, 'finalizing DocX under template B MUST NOT hide DocX review under template A (#10)')
   assert.ok(docXReviews.some(r => r.schemaRevisionId === revA.schemaRevisionId && r.extractionId === jobXA))
@@ -1249,7 +1571,7 @@ test('H3 & M10: immutable Finalized Reviews survive edits, newer snapshots, and 
     evidence: [],
   })
 
-  // H3 scenario 1: Post-finalization edit MUST NOT drop job1 from reviewedExtractions or directory reviewed count!
+  // The named pair stays exportable, while the live result needs another review.
   const listAfterEdit = projectExtractionsResponseSchema.parse(
     await ctx.call('listProjectExtractions', { projectId: proj.id }),
   )
@@ -1258,9 +1580,11 @@ test('H3 & M10: immutable Finalized Reviews survive edits, newer snapshots, and 
   assert.deepEqual(listAfterEdit.reviewedExtractions[0]!.review, { snapshotVersion: 1, feedbackVersion: 1 })
   assert.equal(
     directory(ctx.q.db).projects.find(p => p.id === proj.id)?.summary.reviewedSourceDocumentCount,
-    1,
-    'directory summary must keep document reviewed after post-finalization edit',
+    0,
+    'directory summary must reflect the change after review',
   )
+  assert.equal(listAfterEdit.latestExtractions[0]!.review, null)
+  assert.equal(directory(ctx.q.db).projects.find(p => p.id === proj.id)?.summary.exportableSourceDocumentCount, 1)
 
   // M10 + H3 scenario 2: Reopen job1 via Change inputs (adoptSelection -> state='paused'), then publish v2.
   const head1 = ctx.q.get(job1)

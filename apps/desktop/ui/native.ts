@@ -3,6 +3,13 @@ import type { ExportChoices, ExportFormat } from 'extraction-result-export'
 import type { SourceIngestion } from '../../studio/shared/sourceDocumentIngestion.contract'
 
 export type Ticket = { ticket: number; name: string }
+export type PdfSelection = {
+  selected: number
+  files: Ticket[]
+  rejected: { position: number; reason: 'not_pdf' | 'unavailable' | 'filename_too_long' }[]
+  /** Present only when the entire selection exceeded the native ticket limit. */
+  limit?: number
+}
 export type SourceLayoutOption = 'single' | 'spread'
 export type QueuedIngestionFile = { ticket: number; layout?: SourceLayoutOption | 'pages' | 'spreads' }
 
@@ -37,8 +44,8 @@ export function call<T>(method: string, params: object = {}) {
   return invoke<T>('api', { method: sanitizeUtf16String(method), params: sanitizeForIpc(params) })
 }
 
-export function pickPdfs(): Promise<Ticket[]> {
-  return call<Ticket[]>('pickPdfs')
+export function pickPdfs(): Promise<PdfSelection> {
+  return call<PdfSelection>('pickPdfs')
 }
 
 export function queueSourceIngestions(params: {
@@ -92,8 +99,8 @@ export function exportBatch(params: {
   })
 }
 
-export function onDrop(receive: (files: Ticket[]) => void) {
-  const channel = new Channel<Ticket[]>()
+export function onDrop(receive: (selection: PdfSelection) => void) {
+  const channel = new Channel<PdfSelection>()
   channel.onmessage = receive
   return invoke<void>('on_drop', { channel })
 }

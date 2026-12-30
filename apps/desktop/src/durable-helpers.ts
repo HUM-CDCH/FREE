@@ -26,6 +26,24 @@ export {
 
 export const CELLS_SLOT = '__cells__'
 
+/** In queries with a job named j, only decisions projected onto its current
+ * snapshot invalidate a finalization. A cell decision stays on its snapshot. */
+export const liveDecisionRevision = `coalesce((
+  SELECT max(cor.revision) FROM correction cor
+  WHERE cor.job=j.id AND (cor.slot='[]' OR cor.version=j.version)
+), 0)`
+
+/** One revision must account for all saved, reviewable values in a pilot. */
+export const savedRevisionSql = `CASE WHEN count(DISTINCT json_extract(body,'$.schemaRevisionId'))
+  FILTER (WHERE json_extract(body,'$.processing')='saved') = 1
+  THEN min(json_extract(body,'$.schemaRevisionId')) FILTER (WHERE json_extract(body,'$.processing')='saved')
+END`
+
+/** In queries with a job named j. Bind RETIRED_NATIVE_PLACEHOLDER to the parameter. */
+export const liveSavedRevision = `(SELECT ${savedRevisionSql} FROM part
+  WHERE job=j.id AND until IS NULL AND path LIKE '["snapshot","values",%'
+    AND NOT EXISTS (SELECT 1 FROM json_each(body,'$.lineage') WHERE value=?))`
+
 const hash = (body: unknown) => createHash('sha256').update(canonicalJson(body)).digest('hex')
 
 export { projectEvidenceLink } from 'extraction/durable-review'

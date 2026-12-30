@@ -91,24 +91,41 @@ impl Archive {
     }
 
     fn offer(&self, paths: &[PathBuf]) -> Value {
+        // Count before filtering. Never issue tickets for a partial oversized selection.
+        if paths.len() > LIMIT {
+            return json!({"selected": paths.len(), "files": [], "rejected": [], "limit": LIMIT});
+        }
         let now = Instant::now();
         let mut tickets = self.tickets.lock().unwrap();
         tickets.files.retain(|_, (born, _)| born.elapsed() < TTL);
         let mut items = Vec::new();
-        for path in paths
-            .iter()
-            .filter_map(|path| self.external_pdf(path))
-            .take(LIMIT)
-        {
+        let mut rejected = Vec::new();
+        for (index, candidate) in paths.iter().enumerate() {
+            let position = index + 1;
+            let Some(path) = self.external_pdf(candidate) else {
+                // Even the basename of a private or unavailable file stays outside the webview.
+                let reason = match candidate.extension() {
+                    Some(ext) if !ext.eq_ignore_ascii_case("pdf") => "not_pdf",
+                    _ => "unavailable",
+                };
+                rejected.push(json!({"position": position, "reason": reason}));
+                continue;
+            };
+            let name = path.file_name().unwrap().to_str().unwrap();
+            // Count Unicode scalar values, as in Studio's sourceDocumentFilenameFailure.
+            if name.chars().count() > 180 {
+                rejected.push(json!({"position": position, "reason": "filename_too_long"}));
+                continue;
+            }
             if tickets.files.len() == LIMIT {
                 tickets.files.pop_first();
             }
             tickets.next += 1;
             let ticket = tickets.next;
-            items.push(json!({"ticket":ticket, "name":path.file_name().unwrap().to_str()}));
+            items.push(json!({"ticket":ticket, "name":name}));
             tickets.files.insert(ticket, (now, path));
         }
-        Value::Array(items)
+        json!({"selected": paths.len(), "files": items, "rejected": rejected})
     }
 
     fn consume(&self, ticket: u64) -> Result<PathBuf, String> {
@@ -235,6 +252,7 @@ fn forwarded(method: &str) -> bool {
             | "compareBatchExtractions"
             | "listProjectPins"
             | "toggleProjectPin"
+            | "selectProjectTemplate"
             | "deleteSourceDocument"
             | "listSourceIngestions"
             | "retrySourceIngestion"
@@ -560,7 +578,8 @@ async fn api(
                 .blocking_pick_files()
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|file| file.into_path().ok())
+                // An unsupported URL still occupies its original position in the report.
+                .map(|file| file.into_path().unwrap_or_default())
                 .collect::<Vec<_>>();
             Ok(archive.offer(&paths))
         }
@@ -1029,14 +1048,22 @@ fn main() {
                 }
                 WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
                     let app = window.app_handle().clone();
-                    let paths = paths.clone();
-                    tauri::async_runtime::spawn_blocking(move || {
-                        let archive = app.state::<Archive>();
-                        let channel = archive.tickets.lock().unwrap().drop_channel.clone();
-                        if let Some(channel) = channel {
+                    // Capture the board that received the drop before moving work off the UI
+                    // thread. Navigation must never deliver these files to a different project.
+                    let channel = app
+                        .state::<Archive>()
+                        .tickets
+                        .lock()
+                        .unwrap()
+                        .drop_channel
+                        .clone();
+                    if let Some(channel) = channel {
+                        let paths = paths.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let archive = app.state::<Archive>();
                             let _ = channel.send(archive.offer(&paths));
-                        }
-                    });
+                        });
+                    }
                 }
                 _ => {}
             }

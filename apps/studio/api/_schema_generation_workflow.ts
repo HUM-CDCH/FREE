@@ -15,6 +15,7 @@ export const SUGGEST_SCHEMA = 'suggestSchema'
 /** IDs, the instruction and the temperature only: never the document, never a key (spec, *What DBOS history holds*). */
 export type SchemaGenerationInput = Readonly<{
   operationId: string
+  expectedModels?: string
   owner: string
   projectContextId: string
   sourceRepresentationRevisionId: string
@@ -78,7 +79,7 @@ async function suggestFromWindows(
   ports: SchemaGenerationPorts,
   markdown: string,
 ): Promise<OperationResult<SchemaGenerated>> {
-  const caller = { researcherAccountId: input.owner }
+  const caller = { researcherAccountId: input.owner, ...(input.expectedModels ? { expectedModels: input.expectedModels } : {}) }
   try {
     // A step recorded before suggestions returned notes replays without `fieldDescriptions`.
     const suggestions: { template: Record<string, unknown>; fieldDescriptions?: readonly FieldNote[]; raw: string; pages: number | null }[] = []

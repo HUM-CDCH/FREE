@@ -267,15 +267,32 @@ export function subscribeProjectSchemaSync(
 
 export async function listExtractionSchemas(
   projectContextId: string,
-  limit = 20,
+  limit?: number,
   signal?: AbortSignal,
 ) {
   await awaitPendingSchemaWrites(projectContextId, signal)
-  const query = new URLSearchParams({ projectContextId, limit: String(limit) })
-  const response = await authenticatedFetch(`/api/extraction-schemas?${query}`, { signal })
-  const value = await body(response)
-  if (!response.ok) throw failure(value, response.status)
-  return extractionSchemaListResponseSchema.parse(value).extractionSchemas
+  // A bounded call asks for just that many. Selectors and lookups without
+  // a limit need every page, including previously selected older templates.
+  const pageSize = limit ?? 20
+  const read = async (offset: number) => {
+    const query = new URLSearchParams({ projectContextId, limit: String(pageSize) })
+    if (offset) query.set('offset', String(offset))
+    const response = await authenticatedFetch(`/api/extraction-schemas?${query}`, { signal })
+    const value = await body(response)
+    if (!response.ok) throw failure(value, response.status)
+    return extractionSchemaListResponseSchema.parse(value).extractionSchemas
+  }
+  let page = await read(0)
+  if (limit !== undefined || page.length < pageSize) return page
+  const schemas = new Map(page.map(schema => [schema.extractionSchemaId, schema]))
+  for (let offset = pageSize; page.length === pageSize; offset += pageSize) {
+    page = await read(offset)
+    const previous = schemas.size
+    for (const schema of page) schemas.set(schema.extractionSchemaId, schema)
+    if (page.length && schemas.size === previous)
+      throw new Error('The template list changed while it was loading. Reload it to continue.')
+  }
+  return [...schemas.values()]
 }
 
 /** With `expectedName` the server renames only while the schema still carries that name, and otherwise answers the

@@ -86,6 +86,55 @@ afterEach(() => {
 })
 
 describe('ProjectContextsProvider schema sync', () => {
+  it('shows the chosen template summary after a refresh, a remount and deletion', async () => {
+    let both = true
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      const newest = makeSummary({ currentSchemaRevisionId: REV_2, currentSchemaRevisionReviewed: false })
+      const older = makeSummary({ schemaStabilised: true })
+      const project = (await makeProjectResponse().json()).projectContexts[0]
+      return Response.json({ projectContexts: [{ ...project, summary: newest, templateSummaries: [
+        { extractionSchemaId: '51000000-0000-4000-8003-000000000002', name: 'B', revisionNumber: 1, summary: newest },
+        ...(both ? [{ extractionSchemaId: SCHEMA_ID, name: 'A', revisionNumber: 2, summary: older }] : []),
+      ] }], recentActivity: [] })
+    }))
+    let context!: ReturnType<typeof useProjectContexts>
+    const mount = () => render(<ProjectContextsProvider><SummaryObserver onContext={ctx => { context = ctx }} /></ProjectContextsProvider>)
+    const first = mount()
+    await screen.findByText(`${REV_2}|false|false`)
+    act(() => context.selectTemplate!(PROJECT_ID, SCHEMA_ID))
+    expect(screen.getByTestId('summary')).toHaveTextContent(`${REV_1}|true|true`)
+    first.unmount()
+    mount()
+    await screen.findByText(`${REV_1}|true|true`)
+    both = false
+    act(() => context.refreshProjects())
+    await screen.findByText(`${REV_2}|false|false`)
+  })
+
+  it('does not make a late save on A the project default over B during refresh', async () => {
+    const newest = makeSummary({ currentSchemaRevisionId: REV_2, currentSchemaRevisionReviewed: false })
+    const older = makeSummary({ schemaStabilised: true })
+    const project = (await makeProjectResponse().json()).projectContexts[0]
+    const pending = Promise.withResolvers<Response>()
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({
+      projectContexts: [{ ...project, summary: newest, templateSummaries: [
+        { extractionSchemaId: '51000000-0000-4000-8003-000000000002', name: 'B', revisionNumber: 1, summary: newest },
+        { extractionSchemaId: SCHEMA_ID, name: 'A', revisionNumber: 1, summary: older },
+      ] }], recentActivity: [],
+    })).mockReturnValue(pending.promise))
+    let context!: ReturnType<typeof useProjectContexts>
+    render(<ProjectContextsProvider><SummaryObserver onContext={ctx => { context = ctx }} /></ProjectContextsProvider>)
+    await screen.findByText(`${REV_2}|false|false`)
+    const edited = '51000000-0000-4000-8004-000000000003'
+    act(() => notifySchemaMutation({ projectContextId: PROJECT_ID, kind: 'revision', extractionSchemaId: SCHEMA_ID,
+      schemaRevisionId: edited, revision: makeRevision({ schemaRevisionId: edited }) }))
+    expect(screen.getByTestId('summary')).toHaveTextContent(`${REV_2}|false|false`)
+    act(() => context.selectTemplate!(PROJECT_ID, SCHEMA_ID))
+    expect(screen.getByTestId('summary')).toHaveTextContent(`${edited}|false|true`)
+    act(() => notifySchemaMutation({ projectContextId: PROJECT_ID, kind: 'stabilised', schemaRevisionId: edited }))
+    expect(screen.getByTestId('summary')).toHaveTextContent(`${edited}|true|true`)
+  })
+
   it('deduplicates focus refreshes while a list read is in flight, without a standalone focus listener', async () => {
     const addEventListener = vi.spyOn(window, 'addEventListener')
     const initialRead = Promise.withResolvers<Response>()

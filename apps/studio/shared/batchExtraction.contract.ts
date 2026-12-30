@@ -182,8 +182,8 @@ const latestExtractionSchema = z
 export type LatestExtraction = z.output<typeof latestExtractionSchema>
 
 export const batchExtractionListResponseSchema = z
-  // Only when asked for (`latest=1`): each document's latest Extraction, its most recently reviewed one, and its newest
-  // of any state, which it shows.
+  // With latest=1: current results and named reviews per document and revision,
+  // plus the newest attempt of any state for each document and template.
   .object({ batchExtractions: z.array(batchExtractionSchema), latestExtractions: z.array(latestExtractionSchema).optional(),
     reviewedExtractions: z.array(latestExtractionSchema).optional(), newestExtractionIds: z.array(canonicalUuidSchema).optional() })
   .strict()
@@ -204,15 +204,9 @@ export const byMostMissing = (members: readonly BatchExtractionMember[]) =>
 export const reviewableMember = (member: BatchExtractionMember) =>
   member.reviewable && (member.completed || SETTLED.has(member.executionStatus))
 
-/** Whether a member's document was run again since: it shows another Extraction (`newest`, each document's), so only
- *  that newer run is reviewed. Unknown (`newest` null) is never superseded. */
+/** A newer extraction is available for comparison. Each batch member still owns its decisions. */
 export const supersededMember = (member: BatchExtractionMember, newest: ReadonlySet<string> | null) =>
   newest !== null && !newest.has(member.extractionId)
-
-/** The batch as its outcome counts it: a member superseded before it was reviewed can no longer be, so it is left out;
- *  one reviewed before it was superseded still counts as reviewed. */
-export const currentBatch = (batch: BatchExtraction, newest: ReadonlySet<string> | null): BatchExtraction => newest === null ? batch
-  : { ...batch, members: batch.members.filter((member) => member.currentReview !== null || !supersededMember(member, newest)) }
 
 /**
  * Execution counts and the separate persisted research-review digest.

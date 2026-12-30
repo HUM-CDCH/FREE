@@ -375,7 +375,7 @@ describe('ProviderConfigApi fail-closed seam', () => {
     }
   })
 
-  it('preserves stored keys across canonically equivalent URLs (P4-15), disables keychain opt-in when unavailable, and reports fallback routes (P4-20)', async () => {
+  it('preserves stored keys across canonically equivalent URLs (P4-15), disables keychain opt-in when unavailable, and distinguishes unassigned Assistant and Template from Reasoning (P4-20)', async () => {
     setDefaultProviderConfigApiForbidden(true)
     const appliesSeen: ProviderConfigApplyInput[] = []
     const normalizeUrl = (provider: string, raw: string | null) =>
@@ -449,8 +449,9 @@ describe('ProviderConfigApi fail-closed seam', () => {
       </ProviderConfigApiProvider>,
     )
 
-    // P4-20 (ModelsTab Step 2): unset Assistant & Template Suggestion clearly report inheriting Field values.
-    expect(await screen.findByText(/Chat, template editing and Template Suggestion follow Field values/i)).toBeInTheDocument()
+    // A configured extraction connection alone cannot authorize sending chat or template requests.
+    expect(await screen.findByText('No model is configured yet.')).toBeInTheDocument()
+    expect(screen.queryByText(/Template Suggestion follow Field values/i)).not.toBeInTheDocument()
     expect(screen.getAllByText(/OpenAI Primary · gpt-5-mini/).length).toBeGreaterThanOrEqual(1)
 
     // P4-20 (AdvancedTab): unset reasoning reports following field values, never "Not configured".

@@ -1,6 +1,8 @@
 import ExcelJS from 'exceljs'
+import { strToU8, zipSync } from 'fflate'
 import { describe, expect, it } from 'vitest'
-import { templateToNodes } from 'extraction/schema'
+import { MAX_SCHEMA_DEFINITION_BYTES, templateToNodes } from 'extraction/schema'
+import { fitsSpreadsheetTemplate } from '../shared/spreadsheetTemplate.js'
 import {
   buildSpreadsheetTemplate,
   columnFieldIds,
@@ -54,7 +56,7 @@ describe('M7 & L2: spreadsheet header collisions and time/serial-60 preservation
     sheet.addRow(['Amount', ' Amount '])
     sheet.addRow(['100', ''])
     const buffer = (await workbook.xlsx.writeBuffer()) as ArrayBuffer
-    await expect(parseSpreadsheetRows(buffer)).rejects.toThrow(/Duplicate column header "Amount"/)
+    await expect(parseSpreadsheetRows(buffer)).rejects.toThrow(/Duplicate column header in the first row/)
   })
 
   it('M7: buildSpreadsheetTemplate rejects equal normalized paths such as a.b vs a..b', () => {
@@ -91,7 +93,58 @@ describe('M7 & L2: spreadsheet header collisions and time/serial-60 preservation
   })
 })
 
+function worksheetBytes(rows: string, strings?: string) {
+  return Buffer.from(zipSync({
+    '[Content_Types].xml': strToU8('<Types><Override ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>'),
+    'xl/workbook.xml': strToU8('<workbook><sheets><sheet name="Data" r:id="first"/></sheets></workbook>'),
+    'xl/_rels/workbook.xml.rels': strToU8('<Relationships><Relationship Id="first" Target="worksheets/data.xml"/></Relationships>'),
+    'xl/worksheets/data.xml': strToU8(`<worksheet><sheetData>${rows}</sheetData></worksheet>`),
+    ...(strings ? { 'xl/sharedStrings.xml': strToU8(`<sst><si><t>${strings}</t></si></sst>`) } : {}),
+  }))
+}
+
 describe('parseSpreadsheetRows', () => {
+  it('identifies the ZIP entry limit separately from the compressed size limit', async () => {
+    const files = Object.fromEntries(Array.from({ length: 1_001 }, (_, index) => [String(index), new Uint8Array()]))
+    const input = Buffer.from(zipSync(files, { level: 0 }))
+    await expect(parseSpreadsheetRows(input)).rejects.toThrow('1,001 ZIP entries. The limit is 1,000.')
+  })
+
+  it('counts only retained rows and named columns, including a cell at Excel’s last address', async () => {
+    const input = worksheetBytes(
+      '<row r="1"><c r="A1" t="str"><v>first</v></c><c r="XFD1" t="str"><v>last</v></c></row>' +
+      '<row r="1048576"><c r="XFD1048576"><v>42</v></c></row>' +
+      '<row r="8500"><c r="B8500"><v>unlabelled</v></c></row>' +
+      '<row r="3"><c r="A3"><v>3</v></c></row>',
+    )
+    expect(await parseSpreadsheetRows(input)).toEqual({
+      columns: [{ columnName: 'first' }, { columnName: 'last' }],
+      rows: [{ first: '3', last: '' }, { first: '', last: '42' }],
+    })
+  })
+
+  it('accepts a million stored cells and rejects a larger sparse rectangle before materialization', async () => {
+    const workbook = new ExcelJS.Workbook()
+    const sheet = workbook.addWorksheet('Rows')
+    sheet.addRow(Array.from({ length: 1_000 }, (_, i) => `col${i}`))
+    for (let i = 0; i < 1_000; i++) sheet.addRow([i])
+    const data = await parseSpreadsheetRows(await workbook.xlsx.writeBuffer() as ArrayBuffer)
+    expect(data.rows).toHaveLength(1_000)
+    expect(data.rows.at(-1)).toMatchObject({ col0: '999', col999: '' })
+    sheet.addRow(['excess'])
+    await expect(parseSpreadsheetRows(await workbook.xlsx.writeBuffer() as ArrayBuffer))
+      .rejects.toThrow(/1,001 nonblank rows × 1,000 columns.*1,001,000 cells.*1,000,000/)
+  })
+
+  it('charges each decoded shared-string header before expanding data rows', async () => {
+    const headers = Array.from({ length: 401 }, (_, n) =>
+      `<c r="${String.fromCharCode(65 + Math.floor(n / 26))}${String.fromCharCode(65 + n % 26)}1" t="s"><v>0</v></c>`,
+    ).join('')
+    const data = worksheetBytes(`<row r="1">${headers}</row>`, 'x'.repeat(65_536))
+    await expect(parseSpreadsheetRows(data)).rejects.toThrow(/25 MiB of decoded values.*26,279,936 bytes/)
+    await expect(parseSpreadsheetColumns(data)).rejects.toThrow(/25 MiB of decoded values/)
+  })
+
   it('projects only named columns, retains padded identifiers and never evaluates formulas', async () => {
     const workbook = new ExcelJS.Workbook()
     const sheet = workbook.addWorksheet('Rows')
@@ -128,17 +181,14 @@ describe('parseSpreadsheetRows', () => {
     ])
   })
 
-  it('returns no rows when the workbook has no header row', async () => {
+  it('rejects answer rows without a header row instead of storing an empty version', async () => {
     const workbook = new ExcelJS.Workbook()
     const sheet = workbook.addWorksheet('Sheet1')
     sheet.addRow([null, null])
     sheet.addRow(['ignored', 'ignored'])
     const buffer = await workbook.xlsx.writeBuffer()
 
-    expect(await parseSpreadsheetRows(buffer as unknown as ArrayBuffer)).toEqual({
-      columns: [],
-      rows: [],
-    })
+    await expect(parseSpreadsheetRows(buffer as unknown as ArrayBuffer)).rejects.toThrow('at least one named column')
   })
 
   it('keeps an error code as its displayed text, as the web importer always has', async () => {
@@ -183,18 +233,43 @@ describe('parseSpreadsheetRows', () => {
     expect(parsed.rows).toEqual([{ filename: 'doc1.pdf', huge_date: '1000000000', plain_num: '42' }])
   })
 
-  it('returns nothing for a worksheet with no rows', async () => {
+  it('requires a header row when storing a project worksheet', async () => {
     const workbook = new ExcelJS.Workbook()
     workbook.addWorksheet('Sheet1')
     const buffer = await workbook.xlsx.writeBuffer()
-    expect(await parseSpreadsheetRows(buffer as unknown as ArrayBuffer)).toEqual({
-      columns: [],
-      rows: [],
-    })
+    await expect(parseSpreadsheetRows(buffer as unknown as ArrayBuffer)).rejects.toThrow('at least one named column')
   })
 })
 
 describe('buildSpreadsheetTemplate', () => {
+  it('reserves the record scope before accepting a definition exactly at the UTF-8 limit', () => {
+    const base = { recordDescription: 'à', schemaNodes: [] }
+    const remaining = MAX_SCHEMA_DEFINITION_BYTES - Buffer.byteLength(JSON.stringify({ ...base, recordScope: 'document' }))
+    const recordDescription = base.recordDescription + 'x'.repeat(remaining)
+    expect(fitsSpreadsheetTemplate({ ...base, recordDescription })).toBe(true)
+    expect(fitsSpreadsheetTemplate({ ...base, recordDescription: recordDescription + 'x' })).toBe(false)
+  })
+
+  it('indexes a full-width sheet and reports normalized conflicts in either order', () => {
+    const columns = Array.from({ length: 16_384 }, (_, i) => ({ columnName: 'group.field' + i }))
+    const built = buildSpreadsheetTemplate(columns, '.')
+    if (!built.ok) throw Error('A full-width sheet is supported')
+    const mapping = columnFieldIds(templateToNodes(built.template), built.columnPaths)
+    expect(Object.keys(mapping)).toHaveLength(columns.length)
+    expect(mapping['group.field16383']).toBeTruthy()
+    expect(buildSpreadsheetTemplate([...columns, { columnName: 'group' }], '.')).toEqual({
+      ok: false, conflicts: [['group', 'group.field0']],
+    })
+  })
+
+  it('bounds path depth and template size before recursive conversion and refuses reserved segments', () => {
+    expect(buildSpreadsheetTemplate([{ columnName: 'x.'.repeat(59) + 'y' }], '.').ok).toBe(true)
+    expect(buildSpreadsheetTemplate([{ columnName: 'x.'.repeat(60) + 'y' }], '.')).toMatchObject({ issue: 'depth' })
+    expect(buildSpreadsheetTemplate([{ columnName: 'x._description' }], '.')).toMatchObject({ issue: 'reserved' })
+    const large = Array.from({ length: 1100 }, (_, i) => ({ columnName: i + '.x'.repeat(59) }))
+    expect(buildSpreadsheetTemplate(large, '.')).toMatchObject({ issue: 'size' })
+  })
+
   const temperature = { columnName: 'temperature' }
   const notes = { columnName: 'notes' }
 

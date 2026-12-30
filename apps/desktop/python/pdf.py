@@ -82,10 +82,10 @@ from kei_exp.geometry import crop_overlap
 from kei_exp.kie.ingest_model import IngestConfig
 from kei_exp.kie.primitives import IngestError
 from kei_exp.kie.stages import ingest as ingest_stage
-from kei_exp.kie.stages.ocr import ARTWORK_CONTEXT, inventory, unreadable_blocks
+from kei_exp.kie.stages.ocr import ARTWORK_CONTEXT, HybridRegion, _page_has_ink, hybrid_regions, inventory
 from kei_exp.models import MODELS
 from kei_exp.pages import BookPages, PdfPages, check_render_size
-from kei_exp.regions import DEFAULT_LAYOUT_MODEL, anchor, region_info
+from kei_exp.regions import DEFAULT_LAYOUT_MODEL, region_info
 from kei_exp.result import Source, fingerprint, write_result
 from kei_exp.transcription import html as html_export
 from kei_exp.transcription import hybrid
@@ -95,9 +95,9 @@ from kei_exp.transcription.specs import VLM_SPECS
 from kei_exp.transcription.types import (
     ConversionError,
     Execution,
-    OcrRecord,
     OcrRegion,
     PageRecord,
+    RunParams,
     Transcription,
     html_to_text,
 )
@@ -105,7 +105,10 @@ from kei_exp.transcription.vlm import DocLangPage
 
 OCR = "granite_docling_v2_2b"
 REPO = MODELS[OCR].repo
-DPI = 144
+# Keep native-only layout's existing render guard. Both local OCR engines use
+# the same crop resolution as the parsing service, independent of model scaling.
+NATIVE_DPI = 144
+OCR_DPI = RunParams.crop_dpi
 OCR_FILES = (
     "chat_template.jinja",
     "config.json",
@@ -121,7 +124,6 @@ SURYA_OCR = "surya"
 # local transformers path independently of the Parsing Service's vLLM client.
 DESKTOP_SURYA_TEXT_RULES = 3
 SURYA_REPO = MODELS[SURYA_OCR].repo
-SURYA_DPI = round(72 * MODELS[SURYA_OCR].scale)
 SURYA_MAX_NEW_TOKENS = MODELS[SURYA_OCR].max_new_tokens or 16384
 SURYA_LAYOUT_MAX_TOKENS = MODELS[SURYA_OCR].params["SURYA_MAX_TOKENS_LAYOUT"]
 SURYA_BLOCK_CEILING = MODELS[SURYA_OCR].params["SURYA_MAX_TOKENS_BLOCK_CEILING"]
@@ -383,7 +385,15 @@ def _layout(device, pdf, source, *, table_root=None, allow_adjacent_tables=None)
             raise RuntimeError(f"Local Docling weights required: {DEFAULT_LAYOUT_MODEL}") from error
         finally:
             del converter
-        if result.status != ConversionStatus.SUCCESS:
+        # Only recover a partial conversion whose missing or damaged pages are identifiable.
+        # A document-wide failure must never masquerade as a successful native read.
+        built = [page.page_no for page in result.pages]
+        failed = {error.page_no for error in result.errors}
+        missing = set(source.sizes).difference(built)
+        if (result.status not in (ConversionStatus.SUCCESS, ConversionStatus.PARTIAL_SUCCESS)
+                or len(set(built)) != len(built) or not set(built).issubset(source.sizes)
+                or not failed.issubset(source.sizes)
+                or (result.status == ConversionStatus.PARTIAL_SUCCESS and not (missing or failed))):
             reason = " ".join(error.error_message for error in result.errors)
             raise RuntimeError("Docling layout failed: " + reason)
 
@@ -392,7 +402,8 @@ def _layout(device, pdf, source, *, table_root=None, allow_adjacent_tables=None)
         scans, artwork, pages = set(), [], []
         with PdfPages(pdf) as images:
             for n in source.sizes:
-                regions = native_regions(pdf, (n, n), allow_large_raster_artwork=True)
+                regions = (None if n in failed or n in missing else
+                           native_regions(pdf, (n, n), allow_large_raster_artwork=True))
                 if regions is None:
                     # Do not publish a scan's invisible search layer as native evidence.
                     with images.page(n).render(72) as image:
@@ -416,10 +427,9 @@ def _layout(device, pdf, source, *, table_root=None, allow_adjacent_tables=None)
                     stats={}, markdown=markdown, text=text, incomplete=None, source_page=n))
     finally:
         del result
-    native, repairs, _, kinds = unreadable_blocks(Transcription({}, pages), True, artwork)
-    regions = [(r, "figure", False) for r in artwork]
-    regions.extend((r, kind, kind == "figure") for r, kind in zip(repairs, kinds, strict=True))
-    regions.extend((OcrRegion(n, (0.0, 0.0, *source.sizes[n])), "page", False) for n in sorted(scans))
+    native, regions = hybrid_regions(Transcription({}, pages), True, artwork)
+    regions.extend(HybridRegion(OcrRegion(n, (0.0, 0.0, *source.sizes[n])), "page", 0, 0)
+                   for n in sorted(scans))
     return native, regions, tables
 
 
@@ -885,7 +895,26 @@ def _granite_ocr_crop(pages, plan, dpi, number, processor, model, device, dtype,
     )
 
 
-def _recognize(device, pdf, native, regions, path):
+def _hybrid_plans(pages, regions: list[HybridRegion], dpi):
+    for crop in regions:
+        region = crop.region
+        if crop.kind == "page":
+            # Only nonblank pages are escalated by _layout. Use the same ink-bearing
+            # whole-page plan as the service, including for faint scans.
+            plan, = whole_pages(pages, [region.page], dpi)
+        else:
+            plan, = artwork_crops(pages, [(region.page, region.bbox, crop.order, crop.kind)], dpi)
+        yield plan
+
+
+def _merge_ocr(native, regions, plans, records):
+    anchors = [crop.anchor for crop in regions]
+    tables = frozenset(i for i, crop in enumerate(regions, 1) if crop.table)
+    with _no_artifacts_path():
+        return hybrid.supplement(native, Transcription({}, records), plans, anchors, tables)
+
+
+def _recognize(device, pdf, native, regions, path, dpi=OCR_DPI):
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
     dtype = accelerator_device.select_dtype(device, torch)
@@ -898,39 +927,22 @@ def _recognize(device, pdf, native, regions, path):
     plain = PlainTextParams(layers=BLOCK_LAYERS, traverse_pictures=True, allowed_meta_names=set(),
                             include_picture_classification=False)
     # Native blocks stay untouched. Each crop owns only its pixels and is spliced at its reading position.
-    scans, records, plans, anchors, tables = {}, [], [], [], set()
+    records, plans = [], []
     try:
         with PdfPages(pdf) as pages, torch.inference_mode():
-            for region, kind, table in regions:
-                number = region.page
-                blocks = native.pages[number - 1].payload["blocks"]
-                at = anchor([b["bbox"] for b in blocks], region.bbox,
-                            {i for i, b in enumerate(blocks) if b["label"] in hybrid.FURNITURE})
-                plan, = artwork_crops(pages, [(number, region.bbox, at, kind)], DPI)
-                ordinal = len(records) + 1
+            for ordinal, plan in enumerate(_hybrid_plans(pages, regions, dpi), 1):
+                number = plan[0]
                 record = _granite_ocr_crop(
-                    pages, plan, DPI, number, processor, model, device, dtype, prompt, spec, plain, ordinal,
+                    pages, plan, dpi, number, processor, model, device, dtype, prompt, spec, plain, ordinal,
                 )
-                if kind == "page":
-                    scans[number] = plan, record
-                else:
-                    records.append(record)
-                    plans.append(plan)
-                    anchors.append(at)
-                    if table:
-                        tables.add(ordinal)
+                records.append(record)
+                plans.append(plan)
     finally:
         del model, processor
-    if plans:
-        with _no_artifacts_path():
-            native = hybrid.supplement(native, Transcription({}, records), plans, anchors, frozenset(tables))
-    for ordinal, (number, (plan, record)) in enumerate(scans.items(), len(plans) + 1):
-        native.pages[number - 1] = replace(record, page=number, source_page=number,
-            payload={"blocks": []}, ocr=(OcrRecord(ordinal, plan, record, 0),))
-    return native
+    return _merge_ocr(native, regions, plans, records)
 
 
-def _recognize_plans(device, pdf, book, plans, path, dpi=DPI):
+def _recognize_plans(device, pdf, book, plans, path, dpi=OCR_DPI):
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
     dtype = accelerator_device.select_dtype(device, torch)
@@ -1212,7 +1224,7 @@ def _surya_processor(path):
     return processor
 
 
-def _recognize_surya(device, pdf, native, regions, path, dpi=SURYA_DPI):
+def _recognize_surya(device, pdf, native, regions, path, dpi=OCR_DPI):
     from transformers import AutoModelForImageTextToText
 
     dtype = accelerator_device.select_dtype(device, torch)
@@ -1222,41 +1234,25 @@ def _recognize_surya(device, pdf, native, regions, path, dpi=SURYA_DPI):
     converter = html_export.converter()
     generate_with_retries = _surya_generate_fn(processor, model, device, dtype)
 
-    scans, records, plans, anchors, tables = {}, [], [], [], set()
+    records, plans = [], []
     try:
         with PdfPages(pdf) as pages, torch.inference_mode():
-            for region, kind, table in regions:
-                number = region.page
-                native_blocks = native.pages[number - 1].payload["blocks"]
-                at = anchor([b["bbox"] for b in native_blocks], region.bbox,
-                            {i for i, b in enumerate(native_blocks) if b["label"] in hybrid.FURNITURE})
-                plan, = artwork_crops(pages, [(number, region.bbox, at, kind)], dpi)
-                ordinal = len(records) + 1
-                is_screened_artwork = kind == "figure" and not table
+            for ordinal, plan in enumerate(_hybrid_plans(pages, regions, dpi), 1):
+                number = plan[0]
+                crop = regions[ordinal - 1]
+                is_screened_artwork = crop.kind == "figure" and not crop.table
                 final_plan, record = _surya_transcribe_crop(
                     pages, plan, dpi, number, ordinal, pdf.stem, converter, generate_with_retries,
                     allow_context_expand=is_screened_artwork, is_hybrid_artwork=is_screened_artwork,
                 )
-                if kind == "page":
-                    scans[number] = final_plan, record
-                else:
-                    records.append(record)
-                    plans.append(final_plan)
-                    anchors.append(at)
-                    if table:
-                        tables.add(ordinal)
+                records.append(record)
+                plans.append(final_plan)
     finally:
         del model, processor
-    if plans:
-        with _no_artifacts_path():
-            native = hybrid.supplement(native, Transcription({}, records), plans, anchors, frozenset(tables))
-    for ordinal, (number, (plan, record)) in enumerate(scans.items(), len(plans) + 1):
-        native.pages[number - 1] = replace(record, page=number, source_page=number,
-            payload={"blocks": []}, ocr=(OcrRecord(ordinal, plan, record, 0),))
-    return native
+    return _merge_ocr(native, regions, plans, records)
 
 
-def _recognize_surya_plans(device, pdf, book, plans, path, dpi=SURYA_DPI):
+def _recognize_surya_plans(device, pdf, book, plans, path, dpi=OCR_DPI):
     from transformers import AutoModelForImageTextToText
 
     dtype = accelerator_device.select_dtype(device, torch)
@@ -1278,6 +1274,9 @@ def _recognize_surya_plans(device, pdf, book, plans, path, dpi=SURYA_DPI):
                     pages, plan, dpi, number, ordinal, pdf.stem, converter, generate_with_retries,
                     allow_context_expand=True, is_hybrid_artwork=False,
                 )
+                if (final_plan[1].kind == "page" and not record.incomplete
+                        and not hybrid._has_text(record) and _page_has_ink(pages.page(unit_no))):
+                    record = replace(record, incomplete=f"page {number}: whole-page OCR crop {ordinal} returned no text")
                 final_plans.append(final_plan)
                 records.append(record)
     finally:
@@ -1308,6 +1307,9 @@ def _plan_scanned_crops(pages, numbers, dpi, *, layout_model, keep_margins):
                 # CutError (thresholds, scanner border, invalid crop) or layout failure:
                 # fall back cleanly to the full page rather than aborting the PDF.
                 page_plans = list(whole_pages(pages, [number], dpi))
+            if not page_plans and _page_has_ink(pages.page(number)):
+                # An empty layout is not proof of an empty page.
+                page_plans = list(whole_pages(pages, [number], dpi))
             plans.extend(page_plans)
     finally:
         cut_module._layout_converter.cache_clear()
@@ -1319,12 +1321,16 @@ def _publish_result(
     outcome, execution, inputs, source, *,
     run, summary, tables, layout_version, ocr_revision, resolved_layout, ingest_digest, table_revision=None,
 ):
+    # Keep recoverable incomplete imports for inspection, but do not publish an
+    # empty success (e.g. all blank pages, or a layout cut with no content).
+    if not outcome.incomplete and not any(hybrid._has_text(record) for record in outcome.pages):
+        raise ConversionError("No readable content in PDF")
     manifest = write_result(
         outcome, execution, inputs, source,
         ingest_digest=ingest_digest, directory=run / "result",
     )
     manifest.recipe.update(
-        desktop=2,
+        desktop=3,
         layout=resolved_layout,
         table_structure=tables,
         layout_revision=layout_version,
@@ -1459,7 +1465,7 @@ def convert(
     resolved_ocr = _resolve_ocr_model(ocr_model)
     resolved_layout, requested_page_source = _resolve_layout(layout)
     folder, layout_revision = _select(local, "layout")
-    ocr_dpi = SURYA_DPI if ocr and resolved_ocr == SURYA_OCR else DPI
+    ocr_dpi = OCR_DPI if ocr else NATIVE_DPI
     with PdfPages(pdf) as pages:
         if not 1 <= pages.count <= 2000:
             raise ValueError("Invalid page count")
@@ -1502,7 +1508,7 @@ def convert(
             target = replace(native, pages=native.pages.copy())
             if resolved_ocr == SURYA_OCR:
                 return _recognize_surya(device, pdf, target, regions, path, ocr_dpi)
-            return _recognize(device, pdf, target, regions, path)
+            return _recognize(device, pdf, target, regions, path, ocr_dpi)
 
         ocr_repo = SURYA_REPO if resolved_ocr == SURYA_OCR else REPO
         ocr_files = SURYA_FILES if resolved_ocr == SURYA_OCR else OCR_FILES
@@ -1510,9 +1516,10 @@ def convert(
         native, device, reason = _phase(recognize, min_cuda_free_bytes=_OCR_MIN_FREE_VRAM[resolved_ocr])
         summary["ocr"] = _info(ocr_repo, revision, device, reason)
         execution = replace(execution, transcriber="hybrid", model=resolved_ocr, repo=ocr_repo, crop_dpi=ocr_dpi,
-                            ocr_regions=tuple(region for region, _, _ in regions))
+                            ocr_regions=tuple(crop.region for crop in regions if crop.kind != "page"),
+                            ocr_pages=tuple(crop.region.page for crop in regions if crop.kind == "page"))
     elif regions:
-        missing = {r.page for r, _, _ in regions}
+        missing = {crop.region.page for crop in regions}
         native = replace(native, pages=[replace(page, incomplete=f"Page {page.page} needs OCR")
                          if page.page in missing else page for page in native.pages])
 

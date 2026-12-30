@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useMachine } from '@xstate/react'
 import { sourceIngestionMachine } from '../sourceIngestionMachine'
 import { isLiveIngestion, MAX_NAMED_INGESTIONS } from '../../shared/sourceDocumentIngestion.contract'
@@ -21,6 +21,7 @@ import type { SourceDocumentReprocessResponse } from '../../shared/sourceDocumen
 import { sourceDocumentFilenameFailure } from '../../shared/sourceDocumentFilename'
 import { useProjectApi } from '../projectApi'
 import { useProjectPins } from './useProjectPins'
+import { projectForSelectedTemplate, rememberTemplate } from './activeTemplate'
 
 function withSourceDocumentCount(
   projects: ProjectContext[],
@@ -57,7 +58,12 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
     Record<string, string>
   >({})
   const [projects, setProjects] = useState<ProjectContext[]>([])
-  const { projects: orderedProjects, pinned, togglePin } = useProjectPins(projects)
+  const visible = useMemo(() => projects.map(projectForSelectedTemplate), [projects])
+  const { projects: orderedProjects, pinned, togglePin } = useProjectPins(visible)
+  const selectTemplate = useCallback((projectContextId: string, id: string | null) => {
+    rememberTemplate(projectContextId, id)
+    setProjects(current => [...current])
+  }, [])
   const [recentActivity, setRecentActivity] = useState<
     ProjectContextActivityEvent[]
   >([])
@@ -227,22 +233,36 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
         const nextRevisionId =
           event.revision?.schemaRevisionId ?? event.schemaRevisionId ?? null
         if (nextRevisionId !== null) {
+          const templateId = event.extractionSchemaId ?? event.revision?.extractionSchemaId
           const nextStabilised = Boolean(event.revision?.stabilisedAt)
-          setProjects((current) =>
-            current.map((project) =>
-              project.projectContextId === event.projectContextId
-                ? {
-                    ...project,
-                    summary: {
-                      ...project.summary,
-                      currentSchemaRevisionId: nextRevisionId,
-                      schemaStabilised: nextStabilised,
-                      currentSchemaRevisionReviewed: false,
-                    },
-                  }
-                : project,
-            ),
-          )
+          setProjects(current => current.map(project => {
+            if (project.projectContextId !== event.projectContextId) return project
+            const templates = project.templateSummaries
+            const row = templates?.find(item => item.extractionSchemaId === templateId)
+            // A new template has no local summary yet. Wait for the owner's
+            // list instead of attaching its revision to an unrelated project default.
+            if (templates?.length && (!row || (event.revision && event.revision.revisionNumber < row.revisionNumber))) return project
+            const previous = row?.summary ?? project.summary
+            if (previous.currentSchemaRevisionId === nextRevisionId) return project
+            const reapproval = Boolean(previous.hasStabilisedSibling || previous.schemaStabilised)
+            const summary: ProjectContext['summary'] = {
+              ...previous,
+              currentSchemaRevisionId: nextRevisionId,
+              schemaStabilised: nextStabilised,
+              currentSchemaRevisionReviewed: !!row && reapproval,
+              hasStabilisedSibling: reapproval,
+              exportableSourceDocumentCount: 0,
+              pendingExtractionSourceDocumentCount: project.sourceDocumentCount,
+              phase: !project.sourceDocumentCount ? 'upload' : nextStabilised ? 'batch' : reapproval ? 'approve' : 'pilot',
+            }
+            return {
+              ...project,
+              summary: !row || project.summary.currentSchemaRevisionId === previous.currentSchemaRevisionId ? summary : project.summary,
+              templateSummaries: templates?.map(item => item === row
+                ? { ...item, revisionNumber: event.revision?.revisionNumber ?? item.revisionNumber, summary }
+                : item),
+            }
+          }))
         }
         refreshProjects()
         return
@@ -253,14 +273,14 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
         if (targetRevisionId !== null) {
           setProjects((current) =>
             current.map((project) =>
-              project.projectContextId === event.projectContextId &&
-              project.summary.currentSchemaRevisionId === targetRevisionId
+              project.projectContextId === event.projectContextId
                 ? {
                     ...project,
-                    summary: {
-                      ...project.summary,
-                      schemaStabilised: true,
-                    },
+                    summary: project.summary.currentSchemaRevisionId === targetRevisionId
+                      ? { ...project.summary, schemaStabilised: true, hasStabilisedSibling: true } : project.summary,
+                    templateSummaries: project.templateSummaries?.map(item => item.summary.currentSchemaRevisionId === targetRevisionId
+                      ? { ...item, summary: { ...item.summary, schemaStabilised: true, hasStabilisedSibling: true } }
+                      : item),
                   }
                 : project,
             ),
@@ -701,6 +721,7 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
     <ProjectContextsContext
       value={{
         projects: orderedProjects,
+        selectTemplate,
         pinned,
         togglePin,
         recentActivity,

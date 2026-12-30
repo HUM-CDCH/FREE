@@ -42,7 +42,7 @@ const MAX_NUEXTRACT_RESPONSE_BYTES = 4 * 1024 * 1024
 
 /** Whose configuration and keys a model call uses: the Project Context's owner. Background and (from M4/M5) workflow
  *  calls carry only this ID and resolve the rest when the call runs. */
-export type ModelCaller = Readonly<{ researcherAccountId: string }>
+export type ModelCaller = Readonly<{ researcherAccountId: string; expectedModels?: string }>
 /** The resolver's seams, less the account: that is always the caller's, so no call can name another account's keys. */
 export type ModelDependencies = Omit<RouteResolverDependencies, 'readConfig' | 'researcherAccountId'> & {
   readConfig?: () => Promise<ModelConfig>
@@ -56,7 +56,7 @@ export async function resolveModelTarget(
   caller: ModelCaller,
   dependencies: ModelDependencies,
 ): Promise<ExecutionTarget> {
-  return target ?? resolveCapabilityRoute(operation, { temperature }, {
+  return target ?? resolveCapabilityRoute(operation, { temperature, expectedModels: caller.expectedModels }, {
     ...dependencies,
     researcherAccountId: caller.researcherAccountId,
     readConfig: dependencies.readConfig ?? (() => readAccountModelConfig(caller.researcherAccountId)),

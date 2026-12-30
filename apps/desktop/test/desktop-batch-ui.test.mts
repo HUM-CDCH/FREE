@@ -53,6 +53,7 @@ const { useSavedMethod } = await import('../../studio/src/savedMethod')
 const {
   buildDesktopSavedMethodConfig,
   createDesktopBatchApi,
+  openChatBatch,
   mapDesktopExtractionSchemaToListItem,
 } = await import('../ui/desktopBatchApi.ts')
 const { createDesktopDurableApi } = await import('../ui/desktopDurableApi.ts')
@@ -80,7 +81,7 @@ const {
   resolveSchemaIdForExtraction,
 } = await import('../ui/App.tsx')
 const { buildDesktopProjectGuide } = await import('../ui/Inspector.tsx')
-const { default: Project, sliceBatchRunSources } = await import('../ui/Project.tsx')
+const { default: Project } = await import('../ui/Project.tsx')
 const { default: Shell } = await import('../ui/Shell.tsx')
 const { Session, explainDesktopError } = await import('../ui/session.ts')
 
@@ -1452,6 +1453,7 @@ test('Project renders async ingestion queue (Retry/Dismiss), spread layout contr
       status: 'failed',
       createdAt: '2026-12-16T12:01:00.000Z',
       retryable: true,
+      retryWithSettings: true,
       failure: {
         kind: 'conversion',
         code: 'conversion_failed',
@@ -1485,14 +1487,13 @@ test('Project renders async ingestion queue (Retry/Dismiss), spread layout contr
               projectId: PROJECT_ID,
               activeDocumentId: null,
               openDocument: () => {},
-              onRunBatch: async () => {},
               onHome: () => {},
               onImport: () => {},
               onReprocess: () => {},
               runs: null,
               resource: { tab: 'sources' },
               ingestions,
-              onRetryIngestion: async id => { retried.push(id) },
+              onRetryIngestion: async (id, current) => { retried.push(id + (current ? '-current' : '-saved')) },
               onDismissIngestion: async id => { dismissed.push(id) },
               modelControls: React.createElement(
                 'select',
@@ -1518,15 +1519,16 @@ test('Project renders async ingestion queue (Retry/Dismiss), spread layout contr
     assert.match(text, /Two-page spread/)
 
     // Retry and Dismiss buttons on failed ingestion row
-    const retryBtn = dom.container.querySelector<HTMLButtonElement>('button[aria-label="Retry broken-scan.pdf"]')
+    const retryBtn = dom.container.querySelector<HTMLButtonElement>('button[aria-label="Retry broken-scan.pdf with the same settings"]')
+    const retryCurrent = dom.container.querySelector<HTMLButtonElement>('button[aria-label="Retry broken-scan.pdf with current settings"]')
     const dismissBtn = dom.container.querySelector<HTMLButtonElement>('button[aria-label="Dismiss broken-scan.pdf"]')
     assert.ok(retryBtn)
+    assert.ok(retryCurrent)
     assert.ok(dismissBtn)
-    await act(async () => {
-      retryBtn.click()
-      dismissBtn.click()
-    })
-    assert.deepEqual(retried, ['wf-failed'])
+    await act(async () => { retryBtn.click() })
+    await act(async () => { retryCurrent.click() })
+    await act(async () => { dismissBtn.click() })
+    assert.deepEqual(retried, ['wf-failed-saved', 'wf-failed-current'])
     assert.deepEqual(dismissed, ['wf-failed'])
 
     // Per-PDF Download button -> native Rust saveSourcePdf
@@ -1553,6 +1555,9 @@ test('Project renders async ingestion queue (Retry/Dismiss), spread layout contr
       b => /Delete permanently/i.test((b.textContent ?? '').trim()),
     )
     assert.ok(confirmDelete, 'DeleteDialog should render confirm button')
+    assert.match(dom.container.textContent ?? '', /stops unfinished extractions and template suggestions using this PDF/)
+    assert.match(dom.container.textContent ?? '', /Requests already sent may still be billed/)
+    assert.match(dom.container.textContent ?? '', /Requests already sent may still be billed/)
 
     await act(async () => {
       confirmDelete.click()
@@ -1570,7 +1575,7 @@ test('Project renders async ingestion queue (Retry/Dismiss), spread layout contr
     await flushTicks(4)
     assert.ok(
       ipcCalls.some(
-        c => c.method === 'deleteSourceDocument' && c.params.projectId === PROJECT_ID && c.params.sourceDocumentId === DOC_1,
+        c => c.method === 'deleteSourceDocument' && c.params.stopExtractions === true && c.params.projectId === PROJECT_ID && c.params.sourceDocumentId === DOC_1,
       ),
     )
     assert.equal(fetchCalls, 0)
@@ -1710,7 +1715,6 @@ test('Codex P3 R1 #1: opening Runs & exports in Project never triggers an unboun
               activeDocumentId: null,
               resource: { tab: 'extractions' },
               openDocument: () => {},
-              onRunBatch: async () => {},
               onHome: () => {},
               onImport: () => {},
               onReprocess: () => {},
@@ -1874,7 +1878,30 @@ test('batch resume pins job identities, unknown counts and both destinations', a
   assert.deepEqual(mixedSummary.destinations.map(dest => dest.target.id), [TARGET_A.id, TARGET_B.id])
 })
 
-test('Codex P3 R1 #6: Project-level Run extraction enforces 50-document batch limit and labels first 50 pending PDFs', async () => {
+test('chat reopens a pilot through the batch API, preserving selection order, revision pins and both destinations', async () => {
+  const calls: object[] = []
+  const invoke = async <T,>(method: string, params: object = {}): Promise<T> => {
+    assert.equal(method, 'openBatchExtraction')
+    calls.push(params)
+    return { disposition: 'replayed', batchExtraction: makeBatchExtraction({ trial: true }) } as T
+  }
+  const input = {
+    projectId: PROJECT_ID, schemaRevisionId: REV_1, strategy: 'CATALOG' as const, trial: true,
+    target: TARGET_A, reasoningTarget: TARGET_B, extractToken: SEL_1,
+  }
+  const reopened = await openChatBatch({
+    ...input, sources: makeWorkspace().sources, sourceRevisionIds: [SRC_REV_2, SRC_REV_1],
+  }, invoke)
+  assert.equal(reopened.disposition, 'replayed')
+  assert.deepEqual(reopened.jobIds, [JOB_2, JOB_1])
+  assert.deepEqual(calls, [{ ...input, sourceDocumentIds: [DOC_2, DOC_1], expectedSourceRevisionIds: [SRC_REV_2, SRC_REV_1] }])
+  await assert.rejects(openChatBatch({
+    ...input, sources: makeWorkspace().sources.slice(0, 1), sourceRevisionIds: [SRC_REV_1, SRC_REV_2],
+  }, invoke), /stale_source/)
+  assert.equal(calls.length, 1)
+})
+
+test('the project opens an editable selection with a time estimate of up to 50 pending PDFs and waits for Run', async () => {
   const dom = setupJsdom()
   const sources55 = Array.from({ length: 55 }, (_, i) => ({
     id: `33333333-3333-4333-8333-${String(i + 1).padStart(12, '0')}`,
@@ -1884,7 +1911,6 @@ test('Codex P3 R1 #6: Project-level Run extraction enforces 50-document batch li
     pageCount: 2,
     info: { pages: 2, ocr: null, incompletePages: [], layout: 'single' as const },
   }))
-  assert.equal(sliceBatchRunSources(sources55).length, 50)
 
   const ws55 = makeWorkspace({
     sources: sources55,
@@ -1912,49 +1938,63 @@ test('Codex P3 R1 #6: Project-level Run extraction enforces 50-document batch li
     ],
   })
 
-  const submittedBatches: Array<{ schemaRevisionId: string; sourceRevisionIds: readonly string[] }> = []
+  const starts: Array<{ sourceDocumentIds: string[] }> = []
+  const estimates: string[][] = []
+  const invoke = async <T,>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
+    if (method === 'listProjectExtractions') return makeProjectExtractions([]) as T
+    if (method === 'listExtractionSchemas') return ws55.extractionSchemas as T
+    if (method === 'listSchemaSuggestions') return [] as T
+    if (method === 'listSchemaRevisions') return [makeSchemaRevision()] as T
+    if (method === 'getSchemaRevision') return makeSchemaRevision() as T
+    if (method === 'estimateBatchExtraction') {
+      estimates.push(params.sourceDocumentIds as string[])
+      return { available: true, estimatedMs: 120000, estimatedQueueWaitMs: null, documentCount: 50, sampleCount: 1, totalPages: 100, calibrationSource: 'project' } as T
+    }
+    if (method === 'openBatchExtraction') {
+      starts.push(params as { sourceDocumentIds: string[] })
+      return { disposition: 'created', batchExtraction: makeBatchExtraction() } as T
+    }
+    throw Error('unexpected_ipc:' + method)
+  }
+  const api = createDesktopBatchApi(invoke, { getWorkspace: () => ws55 })
+  const durable = createDesktopDurableApi(invoke, { getWorkspace: () => ws55 })
   const root = createRoot(dom.container)
   try {
     await act(async () => {
-      root.render(
-        React.createElement(
-          Session.Provider,
-          {
-            value: {
-              data: ws55,
-              busy: '',
-              work: async () => true,
-              connect: () => {},
-              refresh: () => {},
-            },
-          },
-          React.createElement(Project, {
-            data: ws55,
-            projectId: PROJECT_ID,
-            activeDocumentId: null,
-            runs: null,
-            openDocument: () => {},
-            onRunBatch: async (schemaRevisionId, sourceRevisionIds) => {
-              submittedBatches.push({ schemaRevisionId, sourceRevisionIds })
-            },
-            onHome: () => {},
-            onImport: () => {},
-            onReprocess: () => {},
-          }),
+      root.render(React.createElement(Session.Provider,
+        { value: { data: ws55, busy: '', work: async () => true, connect() {}, refresh() {} } },
+        React.createElement(DurableApiProvider, { api: durable },
+          React.createElement(BatchApiProvider, { api },
+            React.createElement(Project, {
+              data: ws55, projectId: PROJECT_ID, activeDocumentId: null,
+              openDocument() {}, onOpenTemplate() {}, onHome() {}, onImport() {}, onReprocess() {}, modelControls: null,
+            }),
+          ),
         ),
-      )
+      ))
     })
-    await flushTicks(4)
-    const runBtn = Array.from(dom.container.querySelectorAll('button')).find(
-      b => /Run on first 50 pending PDFs/.test(b.textContent ?? ''),
-    )
-    assert.ok(runBtn, 'Status view should clearly indicate capping at first 50 pending PDFs')
-    await act(async () => {
-      runBtn.click()
-    })
-    await flushTicks(2)
-    assert.equal(submittedBatches.length, 1)
-    assert.equal(submittedBatches[0]!.sourceRevisionIds.length, 50)
+    await flushTicks()
+    const button = (label: string) => Array.from(dom.container.querySelectorAll('button')).find(b => b.textContent === label)
+    const prepare = button('Select first 50 of 55 pending PDFs')
+    assert.ok(prepare)
+    await act(async () => { prepare.click() })
+    await flushTicks()
+    const boxes = Array.from(dom.container.querySelectorAll<HTMLInputElement>('input[type=checkbox]'))
+      .filter(box => box.closest('label')?.textContent?.includes('.pdf'))
+    assert.equal(boxes.length, 55)
+    assert.equal(boxes.filter(box => box.checked).length, 50)
+    assert.equal(boxes[50]!.checked, false)
+    assert.match(dom.container.textContent ?? '', /Left out: doc-51\.pdf/)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)) })
+    assert.deepEqual(estimates[0], sources55.slice(0, 50).map(s => s.documentId))
+    assert.equal(starts.length, 0)
+    await act(async () => { boxes[0]!.click() })
+    const run = button('Run 49 Source Documents')
+    assert.ok(run && !run.disabled)
+    await act(async () => { run.click() })
+    await flushTicks()
+    assert.equal(starts.length, 1)
+    assert.deepEqual(starts[0]!.sourceDocumentIds, sources55.slice(1, 50).map(s => s.documentId))
   } finally {
     await act(async () => { root.unmount() })
     dom.cleanup()

@@ -4,6 +4,7 @@ import {
   type CanonicalPackageStore,
 } from './artifact-store.js'
 import { createHash, randomUUID } from 'node:crypto'
+import { currentReviews, resultRevisions, reviewedPilots } from './current-reviews.js'
 import {
   db,
   type Database,
@@ -249,12 +250,9 @@ export type ProjectContextWorkflowPhase =
  * its current Source Representation Revision differs from the one pinned by
  * its latest Extraction.
  *
- * `phase` is the furthest step reached, read from facts that later work never
- * undoes (a reviewed pilot, an approved revision, a finished Batch
- * Extraction), so editing the schema or adding documents never moves it back.
- * Deleting can: no documents is `upload` again, no template `schema`. An
- * approval stands for its pilot, so deleting the reviewed documents after it
- * does not return to `pilot`.
+ * The active template's current revision determines the phase. Revising an
+ * approved template requires re-approval, while revising a first pilot or
+ * invalidating its only current review can return the guide to the trial.
  * What those changes leave to do is counted instead: `schemaStabilised`,
  * `currentSchemaRevisionReviewed` and `pendingExtractionSourceDocumentCount`.
  */
@@ -263,14 +261,17 @@ export type ProjectContextActivitySummary = {
   extractionCount: number
   extractedSourceDocumentCount: number
   reviewedSourceDocumentCount: number
+  /** Named cuts remain exportable independently of the current review status. */
+  exportableSourceDocumentCount?: number
+  hasStabilisedSibling?: boolean
   staleSourceDocumentCount: number
   /** Source Documents whose latest Extraction is missing, on another revision than the current one, or stale. */
   pendingExtractionSourceDocumentCount: number
-  /** The Current Schema Revision of the project's newest Extraction Schema, or null when absent. */
+  /** The latest revision of the selected template, or null when absent. */
   currentSchemaRevisionId: string | null
   /** The Current Schema Revision is approved (stabilised) for Batch Extraction. */
   schemaStabilised: boolean
-  /** Some Source Document's latest Extraction on the Current Schema Revision is reviewed: it has been piloted. */
+  /** A current review on this revision or an already approved sibling makes it eligible for approval. */
   currentSchemaRevisionReviewed: boolean
   lastActivityAt: Date
   runningBatch: { batchExtractionId: string; completedMemberCount: number; memberCount: number } | null
@@ -279,6 +280,12 @@ export type ProjectContextActivitySummary = {
 export type ProjectContextListItem = ProjectContextSummary & {
   sourceDocumentCount: number
   summary: ProjectContextActivitySummary
+  templateSummaries?: {
+    extractionSchemaId: string
+    name: string
+    revisionNumber: number
+    summary: ProjectContextActivitySummary
+  }[]
 }
 
 /**
@@ -424,31 +431,41 @@ export const suggestWorkflowId = (batchSchemaSuggestionId: string, attempt: numb
  * `finished` is a COMPLETED, FAILED or STOPPED acknowledgement; `reviewedAt` is the latest named finalization of any of
  * its result/decision cuts. A row without a live head is no Extraction these summaries count.
  */
-async function durableExtractionFacts(database: Database, where: { documentIds?: readonly string[]; batchIds?: readonly string[] }) {
-  const rows = where.documentIds
-    ? where.documentIds.length === 0 ? [] : await database.orm.public.Extraction.where((row) => row.sourceDocumentId.in([...where.documentIds!]))
-      .select('id', 'sourceDocumentId', 'sourceRepresentationRevisionId', 'schemaRevisionId', 'batchExtractionId', 'createdAt').all()
-    : (where.batchIds ?? []).length === 0 ? [] : await database.orm.public.Extraction.where((row) => row.batchExtractionId.in([...where.batchIds!]))
-      .select('id', 'sourceDocumentId', 'sourceRepresentationRevisionId', 'schemaRevisionId', 'batchExtractionId', 'createdAt').all()
+async function durableExtractionFacts(database: Database, { documentIds }: { documentIds: readonly string[] }) {
+  if (!documentIds.length) return []
+  const rows = await database.orm.public.Extraction.where(row => row.sourceDocumentId.in([...documentIds]))
+    .select('id', 'sourceDocumentId', 'sourceRepresentationRevisionId', 'schemaRevisionId', 'batchExtractionId', 'createdAt').all()
   if (rows.length === 0) return []
   const ids = rows.map((row) => row.id)
-  const heads = new Map((await database.orm.extraction_runtime.Head.where((head) => head.id.in(ids)).select('id', 'acknowledgement', 'deleted').all())
-    .filter((head) => !head.deleted).map((head) => [head.id, head.acknowledgement]))
+  const heads = new Map((await database.orm.extraction_runtime.Head.where((head) => head.id.in(ids)).select('id', 'acknowledgement', 'selectionId', 'snapshotVersion', 'deleted').all())
+    .filter((head) => !head.deleted).map((head) => [head.id, head]))
   const completed = new Set(heads.size === 0 ? [] : (await database.orm.extraction_runtime.Attempt
     .where(row => row.extractionId.in([...heads.keys()])).where({ outcome: 'COMPLETED' })
     .select('extractionId').all()).map(row => row.extractionId))
   const finalizations = heads.size === 0 ? [] : await database.orm.extraction_runtime.Finalization.where((row) => row.extractionId.in([...heads.keys()]))
     .select('extractionId', 'snapshotVersion', 'feedbackVersion', 'createdAt').all()
+  const current = await currentReviews(database.orm, heads, finalizations)
   const reviewed = new Map<string, (typeof finalizations)[number]>()
+  const cuts = new Map<string, typeof finalizations>()
   for (const finalization of finalizations) {
+    const named = cuts.get(finalization.extractionId) ?? []
+    named.push(finalization)
+    cuts.set(finalization.extractionId, named)
     const latest = reviewed.get(finalization.extractionId)
     if (!latest || finalization.createdAt > latest.createdAt) reviewed.set(finalization.extractionId, finalization)
   }
+  const revisionFor = await resultRevisions(database.orm, rows, heads)
   return rows.filter((row) => heads.has(row.id)).map((row) => {
-    const acknowledgement = heads.get(row.id)!
+    const { acknowledgement } = heads.get(row.id)!
     const review = reviewed.get(row.id)
-    return { ...row, completed: acknowledgement === 'COMPLETED' || completed.has(row.id),
+    const active = current.get(row.id)
+    const schemaRevisionId = revisionFor(row)
+    const namedCuts = (cuts.get(row.id) ?? []).map(cut => ({
+      ...cut, schemaRevisionId: revisionFor(row, cut.snapshotVersion),
+    }))
+    return { ...row, schemaRevisionId, namedCuts, completed: acknowledgement === 'COMPLETED' || completed.has(row.id),
       finished: acknowledgement === 'COMPLETED' || acknowledgement === 'FAILED' || acknowledgement === 'STOPPED',
+      currentReview: active ? { snapshotVersion: active.snapshotVersion, feedbackVersion: active.feedbackVersion } : null,
       reviewedAt: review?.createdAt ?? null, review: review ? { snapshotVersion: review.snapshotVersion, feedbackVersion: review.feedbackVersion } : null }
   })
 }
@@ -793,8 +810,7 @@ export type ProjectSpreadsheetVersionRecord = {
    *  schema suggestion reads. */
   columns: unknown
   /** `SpreadsheetRow[]`-shaped JSON: `{ [columnName]: string }[]` — the answer
-   *  rows the developer evaluation reads; null on versions uploaded before
-   *  rows were kept. */
+   *  rows the developer evaluation reads. An empty table is stored as []. */
   rows: unknown
   /** Whether the answers cover every scored document; an unmatched prediction
    *  is a false positive when true and an unscored extra when false. */
@@ -950,8 +966,8 @@ export type ResearcherProjectStore = {
     projectContext: ProjectContextSummary
     sourceDocuments: SourceDocumentSummary[]
   } | null>
-  /** Each Source Document's latest Extraction as listProjectContexts counts it (its newest completed or reviewed one),
-   *  its most recently reviewed one, and its newest of any state, which the document shows. */
+  /** Each document's latest completed or reviewed result and latest review per
+   *  revision, plus the newest attempt of any state per template. */
   listLatestExtractions(projectContextId: string): Promise<{ extractions: LatestExtraction[]; reviewedExtractions: LatestExtraction[];
     newestExtractionIds: string[] } | null>
   /** Reads no Extraction state; callers may supply Extraction-owned pins. */
@@ -962,6 +978,7 @@ export type ResearcherProjectStore = {
       sourceRepresentationRevisionId: string
       schemaRevisionId: string
     },
+    preferredSchemaId?: string,
   ): Promise<DocumentReopenSnapshot | null>
   /** The revision's package descriptor with its Source Document, or null when the account does not own it. */
   getSourceRepresentation(
@@ -1038,6 +1055,7 @@ export type ResearcherProjectStore = {
   listBatchSchemaSuggestions(
     projectContextId: string,
     limit: number,
+    documentsOnly?: boolean,
   ): Promise<BatchSchemaSuggestionRecord[] | null>
   /**
    * Saves the retained result of `attempt` as a new Extraction Schema (revision 1, no Record Scope) and records it, once:
@@ -1080,6 +1098,7 @@ export type ResearcherProjectStore = {
   listExtractionSchemas(
     projectContextId: string,
     limit: number,
+    offset?: number,
   ): Promise<ExtractionSchemaSummary[] | null>
   /**
    * With `expectedName`, the rename applies only while the schema still carries that name (trimmed, as names are
@@ -1127,16 +1146,15 @@ export type ResearcherProjectStore = {
     originalFilename: string,
     /** `SpreadsheetColumn[]`-shaped JSON value. */
     columns: unknown,
-    /** `SpreadsheetRow[]`-shaped JSON value; null for a version that carries
-     *  headers alone. */
+    /** `SpreadsheetRow[]`-shaped JSON value, [] for a header-only sheet. */
     rows: unknown,
     /** Defaults to true: an uploaded standard-answer sheet is exhaustive. */
     exhaustive?: boolean,
   ): Promise<ProjectSpreadsheetVersionRecord | null>
-  /** The most recently appended spreadsheet version for this project, or null when none has been uploaded. */
+  /** Metadata and headers of the latest version. Evaluation reads its own pinned rows. */
   getCurrentProjectSpreadsheet(
     projectContextId: string,
-  ): Promise<ProjectSpreadsheetVersionRecord | null>
+  ): Promise<Omit<ProjectSpreadsheetVersionRecord, 'rows'> | null>
   /** Appends one developer-evaluation round (PENDING); null when the account
    *  does not own the Project Context. */
   appendEvaluationRound(
@@ -1575,20 +1593,13 @@ export function createResearcherProjectStore(
             )
               .select('id', 'sourceDocumentId', 'revisionNumber')
               .all()
-      // A completed durable Extraction counts as extracted, and so does one with a finalization of any of its cuts,
-      // whatever its processing state: finalization is independent of processing, and a stopped, failed or paused
-      // Extraction keeps its reviewed result ("Latest reviewed" opens it too). Reviewed stays a subset of extracted.
-      const extractions = (await durableExtractionFacts(database, { documentIds }))
-        .filter((extraction) => extraction.completed || extraction.reviewedAt !== null)
+      const extractions = await durableExtractionFacts(database, { documentIds })
       const schemas = await database.orm.public.ExtractionSchema.where(
         (schema) => schema.projectContextId.in(projectIds),
       )
-        .select('id', 'projectContextId', 'createdAt')
+        .select('id', 'projectContextId', 'name', 'createdAt')
         .orderBy([(schema) => schema.createdAt.desc(), (schema) => schema.id.desc()])
         .all()
-      const projectBySchema = new Map(
-        schemas.map((schema) => [schema.id, schema.projectContextId]),
-      )
       const schemaRevisions =
         schemas.length === 0
           ? []
@@ -1607,8 +1618,6 @@ export function createResearcherProjectStore(
       )
         .select('id', 'projectContextId', 'schemaRevisionId', 'createdAt')
         .all()
-      // A batch's member Extractions are its selection; each is finished once its head acknowledges a terminal state.
-      const members = await durableExtractionFacts(database, { batchIds: batches.map((batch) => batch.id) })
 
       // The current representation of each Source Document is its highest
       // revision; its latest Extraction is the most recently created one.
@@ -1621,209 +1630,131 @@ export function createResearcherProjectStore(
         if (!current || revision.revisionNumber > current.revisionNumber)
           currentRepresentation.set(revision.sourceDocumentId, revision)
       }
-      const latestExtraction = new Map<
-        string,
-        {
-          sourceRepresentationRevisionId: string
-          schemaRevisionId: string
-          createdAt: Date
-          reviewed: boolean
-        }
-      >()
-      const project = new Map(
-        rows.map((row) => [
-          row.id,
-          {
-            sourceDocumentCount: 0,
-            extractionCount: 0,
-            extractedDocuments: new Set<string>(),
-            reviewedDocuments: new Set<string>(),
-            reviewedRevisionIds: new Set<string>(),
-            staleDocuments: new Set<string>(),
-            documentIds: [] as string[],
-            hasSchemaRevision: false,
-            hasReviewedExtraction: false,
-            hasStabilisedRevision: false,
-            hasFinishedApprovedBatch: false,
-            schemaStabilised: false,
-            currentRevisionId: null as string | null,
-            currentRevisionReviewed: false,
-            lastActivityAt: row.createdAt,
-            runningBatch: null as {
-              id: string
-              createdAt: Date
-              completedMemberCount: number
-              memberCount: number
-            } | null,
-          },
-        ]),
-      )
-      const bump = (projectContextId: string, at: Date | null | undefined) => {
-        const state = project.get(projectContextId)
-        if (state && at && at > state.lastActivityAt) state.lastActivityAt = at
+      // Group by template before choosing any per-document result. A new run on
+      // template B must never hide the work performed on A for the same PDF.
+      type Fact = (typeof extractions)[number]
+      type Revision = (typeof schemaRevisions)[number]
+      const projects = new Map(rows.map(row => [row.id, {
+        documents: [] as string[],
+        templates: [] as typeof schemas,
+        lastActivityAt: row.createdAt,
+      }]))
+      const templates = new Map(schemas.map(schema => [schema.id, {
+        projectId: schema.projectContextId,
+        revision: null as Revision | null,
+        approvedSibling: false,
+        reviewed: new Set<string>(),
+        exportable: new Set<string>(),
+        extractionCount: 0,
+        latest: new Map<string, Fact>(),
+        running: null as (ProjectContextActivitySummary['runningBatch'] & { createdAt: Date }) | null,
+      }]))
+      const bump = (id: string, at?: Date | null) => {
+        const project = projects.get(id)
+        if (project && at && at > project.lastActivityAt) project.lastActivityAt = at
       }
-      for (const document of documents) {
-        const state = project.get(document.projectContextId)
-        if (!state) continue
-        state.sourceDocumentCount += 1
-        state.documentIds.push(document.id)
-        bump(document.projectContextId, document.createdAt)
+      for (const doc of documents) {
+        projects.get(doc.projectContextId)?.documents.push(doc.id)
+        bump(doc.projectContextId, doc.createdAt)
       }
-      // `durableExtractionFacts` already keeps published Extractions only; a
-      // native review is its latest cut being finalized, which it reports as
-      // `reviewedAt`.
-      const isReviewed = (extraction: (typeof extractions)[number]) =>
-        extraction.reviewedAt !== null
-      for (const extraction of extractions) {
-        const projectContextId = projectByDocument.get(
-          extraction.sourceDocumentId,
-        )
-        const state = projectContextId && project.get(projectContextId)
-        if (!projectContextId || !state) continue
-        state.extractionCount += 1
-        bump(projectContextId, extraction.createdAt)
-        if (extraction.reviewedAt) {
-          bump(projectContextId, extraction.reviewedAt)
-          state.hasReviewedExtraction = true
-        }
-        const latest = latestExtraction.get(extraction.sourceDocumentId)
-        if (!latest || extraction.createdAt >= latest.createdAt)
-          latestExtraction.set(extraction.sourceDocumentId, {
-            sourceRepresentationRevisionId:
-              extraction.sourceRepresentationRevisionId,
-            schemaRevisionId: extraction.schemaRevisionId,
-            createdAt: extraction.createdAt,
-            reviewed: isReviewed(extraction),
-          })
-      }
-      // A Source Document reads as reviewed only when its latest published
-      // Extraction is reviewed; an older review must not hide a newer,
-      // unreviewed run. Staleness follows that same latest Extraction.
-      for (const [sourceDocumentId, latest] of latestExtraction) {
-        const projectContextId = projectByDocument.get(sourceDocumentId)
-        const state = projectContextId && project.get(projectContextId)
-        if (!state) continue
-        state.extractedDocuments.add(sourceDocumentId)
-        if (latest.reviewed) {
-          state.reviewedDocuments.add(sourceDocumentId)
-          state.reviewedRevisionIds.add(latest.schemaRevisionId)
-        }
-        const current = currentRepresentation.get(sourceDocumentId)
-        if (current && current.id !== latest.sourceRepresentationRevisionId)
-          state.staleDocuments.add(sourceDocumentId)
-      }
-      const stabilisedAt = new Map<string, Date>()
+      for (const suggestion of suggestions) bump(suggestion.projectContextId, suggestion.createdAt)
+      for (const schema of schemas) projects.get(schema.projectContextId)?.templates.push(schema)
+      const byRevision = new Map<string, NonNullable<ReturnType<typeof templates.get>>>()
       for (const revision of schemaRevisions) {
-        const projectContextId = projectBySchema.get(revision.extractionSchemaId)
-        const state = projectContextId && project.get(projectContextId)
-        if (!projectContextId || !state) continue
-        state.hasSchemaRevision = true
-        if (revision.stabilisedAt) {
-          state.hasStabilisedRevision = true
-          stabilisedAt.set(revision.id, revision.stabilisedAt)
+        const state = templates.get(revision.extractionSchemaId)
+        if (!state) continue
+        byRevision.set(revision.id, state)
+        state.approvedSibling ||= Boolean(revision.stabilisedAt)
+        if (!state.revision || revision.revisionNumber > state.revision.revisionNumber) state.revision = revision
+        bump(state.projectId, revision.createdAt)
+        bump(state.projectId, revision.stabilisedAt)
+      }
+      const pilots = []
+      for (const fact of extractions) {
+        const projectId = projectByDocument.get(fact.sourceDocumentId)
+        // A later snapshot may be on another revision or even another template.
+        for (const cut of fact.namedCuts) {
+          const owner = byRevision.get(cut.schemaRevisionId)
+          if (owner && owner.projectId === projectId && owner.revision?.id === cut.schemaRevisionId)
+            owner.exportable.add(fact.sourceDocumentId)
         }
-        bump(projectContextId, revision.createdAt)
+        const state = byRevision.get(fact.schemaRevisionId)
+        if (!state || state.projectId !== projectId) continue
+        if (!fact.completed && !fact.reviewedAt) continue
+        bump(projectId, fact.createdAt)
+        bump(projectId, fact.reviewedAt)
+        if (fact.currentReview && fact.schemaRevisionId === state.revision?.id) {
+          if (state.approvedSibling) state.reviewed.add(fact.schemaRevisionId)
+          else pilots.push({ id: fact.id, schemaRevisionId: fact.schemaRevisionId, currentReview: fact.currentReview })
+        }
+        state.extractionCount++
+        const last = state.latest.get(fact.sourceDocumentId)
+        if (!last || fact.createdAt > last.createdAt || (+fact.createdAt === +last.createdAt && fact.id > last.id))
+          state.latest.set(fact.sourceDocumentId, fact)
       }
-      const currentSchemaProjects = new Set<string>()
-      for(const schema of schemas) {
-        if (currentSchemaProjects.has(schema.projectContextId)) continue
-        currentSchemaProjects.add(schema.projectContextId)
-        const latest=schemaRevisions.filter(revision=>revision.extractionSchemaId===schema.id)
-          .reduce<(typeof schemaRevisions)[number]|null>((current,revision)=>!current||revision.revisionNumber>current.revisionNumber?revision:current,null)
-        const state=project.get(schema.projectContextId)
-        if(state&&latest)state.currentRevisionId=latest.id
-        if(state&&latest?.stabilisedAt)state.schemaStabilised=true
-      }
-      for (const state of project.values()) {
-        state.currentRevisionReviewed =
-          state.currentRevisionId !== null &&
-          state.reviewedRevisionIds.has(state.currentRevisionId)
-      }
-      for (const suggestion of suggestions) {
-        if (!project.has(suggestion.projectContextId)) continue
-        bump(suggestion.projectContextId, suggestion.createdAt)
-      }
-      const completedMembers = new Map<string, number>()
-      const totalMembers = new Map<string, number>()
-      for (const member of members) {
-        const batchExtractionId = member.batchExtractionId
-        if (batchExtractionId === null) continue
-        totalMembers.set(
-          batchExtractionId,
-          (totalMembers.get(batchExtractionId) ?? 0) + 1,
-        )
-        if (member.finished)
-          completedMembers.set(
-            batchExtractionId,
-            (completedMembers.get(batchExtractionId) ?? 0) + 1,
-          )
+      for (const revision of await reviewedPilots(database.orm, pilots)) byRevision.get(revision)!.reviewed.add(revision)
+      const progress = new Map<string, { memberCount: number; completedMemberCount: number }>()
+      for (const member of extractions) {
+        if (!member.batchExtractionId) continue
+        const batch = progress.get(member.batchExtractionId) ?? { memberCount: 0, completedMemberCount: 0 }
+        batch.memberCount++
+        if (member.finished) batch.completedMemberCount++
+        progress.set(member.batchExtractionId, batch)
       }
       for (const batch of batches) {
-        const state = project.get(batch.projectContextId)
-        if (!state) continue
         bump(batch.projectContextId, batch.createdAt)
-        const memberCount = totalMembers.get(batch.id) ?? 0
-        if (memberCount === 0) continue
-        if (completedMembers.get(batch.id) === memberCount) {
-          // A pilot opened before its revision was approved is not the Batch Extraction the approval unlocked.
-          const approvedAt = stabilisedAt.get(batch.schemaRevisionId)
-          if (approvedAt && approvedAt <= batch.createdAt) state.hasFinishedApprovedBatch = true
-          continue
-        }
-        if (!state.runningBatch || batch.createdAt > state.runningBatch.createdAt)
-          state.runningBatch = {
-            id: batch.id,
-            createdAt: batch.createdAt,
-            completedMemberCount: completedMembers.get(batch.id) ?? 0,
-            memberCount,
-          }
+        const state = byRevision.get(batch.schemaRevisionId)
+        const counts = progress.get(batch.id)
+        if (!state || state.projectId !== batch.projectContextId || !counts || counts.memberCount === counts.completedMemberCount) continue
+        if (!state.running || batch.createdAt > state.running.createdAt)
+          state.running = { batchExtractionId: batch.id, createdAt: batch.createdAt, ...counts }
       }
 
       return rows.map(({ id, name, createdAt }) => {
-        const state = project.get(id)!
-        const pendingExtractionSourceDocumentCount = state.documentIds.filter((sourceDocumentId) => {
-          const latest = latestExtraction.get(sourceDocumentId)
-          return !latest || latest.schemaRevisionId !== state.currentRevisionId || state.staleDocuments.has(sourceDocumentId)
-        }).length
-        // When the whole collection fits a pilot, the approved revision may already cover it: nothing is left to batch.
-        const batched =
-          state.hasFinishedApprovedBatch ||
-          (state.schemaStabilised && pendingExtractionSourceDocumentCount === 0 && state.runningBatch === null)
-        const phase: ProjectContextWorkflowPhase =
-          state.sourceDocumentCount === 0
-            ? 'upload'
-            : !state.hasSchemaRevision
-              ? 'schema'
-              // An approved revision has been piloted: deleting the reviewed documents since never asks for a pilot again.
-              : !state.hasReviewedExtraction && !state.hasStabilisedRevision
-                ? 'pilot'
-                : !state.hasStabilisedRevision
-                  ? 'approve'
-                  : !batched
-                    ? 'batch'
-                    : 'review'
-        return {
-          projectContextId: id,
-          name,
-          createdAt,
-          sourceDocumentCount: state.sourceDocumentCount,
-          summary: {
-            phase,
+        const project = projects.get(id)!
+        const sourceDocumentCount = project.documents.length
+        const blank = emptyProjectContextActivitySummary(project.lastActivityAt)
+        blank.pendingExtractionSourceDocumentCount = sourceDocumentCount
+        if (sourceDocumentCount) blank.phase = 'schema'
+        const templateSummaries = project.templates.flatMap(schema => {
+          const state = templates.get(schema.id)!
+          const revision = state.revision
+          if (!revision) return []
+          const active: ProjectContextActivitySummary = {
+            ...blank,
             extractionCount: state.extractionCount,
-            extractedSourceDocumentCount: state.extractedDocuments.size,
-            reviewedSourceDocumentCount: state.reviewedDocuments.size,
-            staleSourceDocumentCount: state.staleDocuments.size,
-            pendingExtractionSourceDocumentCount,
-            currentSchemaRevisionId: state.currentRevisionId,
-            schemaStabilised: state.schemaStabilised,
-            currentSchemaRevisionReviewed: state.currentRevisionReviewed,
-            lastActivityAt: state.lastActivityAt,
-            runningBatch: state.runningBatch && {
-              batchExtractionId: state.runningBatch.id,
-              completedMemberCount: state.runningBatch.completedMemberCount,
-              memberCount: state.runningBatch.memberCount,
-            },
-          },
+            exportableSourceDocumentCount: state.exportable.size,
+            hasStabilisedSibling: state.approvedSibling,
+            currentSchemaRevisionId: revision.id,
+            schemaStabilised: Boolean(revision.stabilisedAt),
+            currentSchemaRevisionReviewed: state.reviewed.has(revision.id) || (!revision.stabilisedAt && state.approvedSibling),
+          }
+          if (state.running) {
+            const { batchExtractionId, memberCount, completedMemberCount } = state.running
+            active.runningBatch = { batchExtractionId, memberCount, completedMemberCount }
+          }
+          for (const [docId, latest] of state.latest) {
+            const current = currentRepresentation.get(docId)
+            const stale = current && latest.sourceRepresentationRevisionId !== current.id
+            if (stale) active.staleSourceDocumentCount++
+            if (latest.completed && !stale && latest.schemaRevisionId === revision.id)
+              active.pendingExtractionSourceDocumentCount--
+            // A previous revision's unreviewed single-document trial cannot
+            // replace the pilot of a new revision. Rounds keep their own review.
+            if (latest.currentReview || (latest.completed && (latest.batchExtractionId || latest.schemaRevisionId === revision.id))) {
+              active.extractedSourceDocumentCount++
+              if (latest.currentReview) active.reviewedSourceDocumentCount++
+            }
+          }
+          active.phase = !sourceDocumentCount ? 'upload'
+            : active.schemaStabilised ? (active.pendingExtractionSourceDocumentCount ? 'batch' : 'review')
+            : active.currentSchemaRevisionReviewed ? 'approve' : 'pilot'
+          return [{ extractionSchemaId: schema.id, name: schema.name, revisionNumber: revision.revisionNumber, summary: active }]
+        })
+        return {
+          projectContextId: id, name, createdAt, sourceDocumentCount,
+          summary: templateSummaries[0]?.summary ?? blank,
+          ...(templateSummaries.length ? { templateSummaries } : {}),
         }
       })
     },
@@ -1846,7 +1777,7 @@ export function createResearcherProjectStore(
         documents.map((document) => [document.id, document.projectContextId]),
       )
       const extractions = (await durableExtractionFacts(database, { documentIds: documents.map((document) => document.id) }))
-        .filter((extraction) => extraction.completed || extraction.reviewedAt !== null)
+        .filter(extraction => extraction.completed || extraction.reviewedAt !== null)
       const schemas = await database.orm.public.ExtractionSchema.where(
         (schema) => schema.projectContextId.in(projectIds),
       )
@@ -1935,22 +1866,34 @@ export function createResearcherProjectStore(
     async listLatestExtractions(projectContextId) {
       if (!(await database.orm.public.ProjectContext.select('id').first({ id: projectContextId, researcherAccountId }))) return null
       const documents = await database.orm.public.SourceDocument.where({ projectContextId }).select('id').all()
+      const facts = await durableExtractionFacts(database, { documentIds: documents.map(({ id }) => id) })
+      const revisionIds = [...new Set(facts.map(row => row.schemaRevisionId))]
+      const revisions = !revisionIds.length ? [] : await database.orm.public.SchemaRevision
+        .where(row => row.id.in(revisionIds)).select('id', 'extractionSchemaId').all()
+      const template = new Map(revisions.map(row => [row.id, row.extractionSchemaId]))
       const latest = new Map<string, LatestExtraction>(), newest = new Map<string, { id: string; createdAt: Date }>()
       const reviewed = new Map<string, LatestExtraction & { reviewedAt: Date }>()
-      for (const extraction of await durableExtractionFacts(database, { documentIds: documents.map(({ id }) => id) })) {
-        const known = latest.get(extraction.sourceDocumentId), shown = newest.get(extraction.sourceDocumentId)
-        const last = reviewed.get(extraction.sourceDocumentId)
+      for (const extraction of facts) {
+        const resultKey = `${extraction.sourceDocumentId}\0${extraction.schemaRevisionId}`
+        const templateKey = `${extraction.sourceDocumentId}\0${template.get(extraction.schemaRevisionId) ?? extraction.schemaRevisionId}`
+        const known = latest.get(resultKey), shown = newest.get(templateKey)
         const entry = { sourceDocumentId: extraction.sourceDocumentId, extractionId: extraction.id,
           schemaRevisionId: extraction.schemaRevisionId, sourceRepresentationRevisionId: extraction.sourceRepresentationRevisionId,
           batchExtractionId: extraction.batchExtractionId, createdAt: extraction.createdAt, completed: extraction.completed,
-          review: extraction.review }
+          review: extraction.currentReview }
         if (!shown || extraction.createdAt > shown.createdAt || (+extraction.createdAt === +shown.createdAt && extraction.id > shown.id))
-          newest.set(extraction.sourceDocumentId, extraction)
-        if ((extraction.completed || extraction.reviewedAt !== null) && (!known || extraction.createdAt >= known.createdAt))
-          latest.set(extraction.sourceDocumentId, entry)
-        // The most recent review, as "Latest reviewed" opens it: a newer run not reviewed yet never hides it.
-        if (extraction.reviewedAt && (!last || extraction.reviewedAt > last.reviewedAt))
-          reviewed.set(extraction.sourceDocumentId, { ...entry, reviewedAt: extraction.reviewedAt })
+          newest.set(templateKey, extraction)
+        if ((extraction.completed || extraction.reviewedAt !== null) && (!known || extraction.createdAt > known.createdAt ||
+          (+extraction.createdAt === +known.createdAt && extraction.id > known.extractionId)))
+          latest.set(resultKey, entry)
+        // A single run can produce named reviews on multiple template revisions.
+        for (const { schemaRevisionId, createdAt: reviewedAt, snapshotVersion, feedbackVersion } of extraction.namedCuts) {
+          const key = `${extraction.sourceDocumentId}\0${schemaRevisionId}`
+          const last = reviewed.get(key)
+          if (!last || reviewedAt > last.reviewedAt || (+reviewedAt === +last.reviewedAt &&
+            (extraction.id > last.extractionId || (extraction.id === last.extractionId && feedbackVersion > last.review!.feedbackVersion))))
+            reviewed.set(key, { ...entry, schemaRevisionId, review: { snapshotVersion, feedbackVersion }, reviewedAt })
+        }
       }
       return { extractions: [...latest.values()], reviewedExtractions: [...reviewed.values()].map(({ reviewedAt: _, ...entry }) => entry),
         newestExtractionIds: [...newest.values()].map(({ id }) => id) }
@@ -1959,6 +1902,7 @@ export function createResearcherProjectStore(
       projectContextId,
       sourceDocumentId,
       pins,
+      preferredSchemaId,
     ) {
       return database.transaction(async (transaction) => {
         const { orm } = transaction
@@ -2001,12 +1945,15 @@ export function createResearcherProjectStore(
               pins.schemaRevisionId,
             )
           : null
+        const preferred = !pins && preferredSchemaId
+          ? await orm.public.ExtractionSchema.select('id', 'name').first({ id: preferredSchemaId, projectContextId })
+          : null
         const extractionSchema = schemaRevision
           ? await orm.public.ExtractionSchema.select('id', 'name').first({
               id: schemaRevision.extractionSchemaId,
               projectContextId,
             })
-          : await orm.public.ExtractionSchema.where({
+          : preferred ?? await orm.public.ExtractionSchema.where({
               projectContextId,
             })
               .select('id', 'name')
@@ -2384,7 +2331,7 @@ export function createResearcherProjectStore(
       const row = await database.orm.public.ProjectSpreadsheetVersion.where({
         projectContextId,
       })
-        .select('id', 'revisionNumber', 'originalFilename', 'columns', 'rows', 'exhaustive', 'createdAt')
+        .select('id', 'revisionNumber', 'originalFilename', 'columns', 'exhaustive', 'createdAt')
         .orderBy((version) => version.revisionNumber.desc())
         .first()
       if (!row) return null
@@ -2394,7 +2341,6 @@ export function createResearcherProjectStore(
         revisionNumber: row.revisionNumber,
         originalFilename: row.originalFilename,
         columns: row.columns,
-        rows: row.rows,
         exhaustive: row.exhaustive,
         createdAt: row.createdAt,
       }
@@ -2535,10 +2481,10 @@ export function createResearcherProjectStore(
       if (!(await ownsProjectContext(database.orm, researcherAccountId, projectContextId))) return null
       return loadBatchSchemaSuggestion(database.orm, statuses, projectContextId, batchSchemaSuggestionId)
     },
-    async listBatchSchemaSuggestions(projectContextId, limit) {
+    async listBatchSchemaSuggestions(projectContextId, limit, documentsOnly = false) {
       if (!(await ownsProjectContext(database.orm, researcherAccountId, projectContextId))) return null
       const rows = await database.orm.public.BatchSchemaSuggestion.where({
-        projectContextId,
+        projectContextId, ...(documentsOnly && { sourceKind: 'DOCUMENTS' as const }),
       })
         .select('id')
         .orderBy([
@@ -2678,7 +2624,7 @@ export function createResearcherProjectStore(
         return schemaRevision(created as StoredSchemaRevision)
       })
     },
-    async listExtractionSchemas(projectContextId, limit) {
+    async listExtractionSchemas(projectContextId, limit, offset = 0) {
       return database.transaction(async ({ orm }) => {
         const project = await orm.public.ProjectContext.select('id').first({
           id: projectContextId,
@@ -2693,9 +2639,10 @@ export function createResearcherProjectStore(
             (schema) => schema.createdAt.desc(),
             (schema) => schema.id.desc(),
           ])
+          .skip(offset)
           .take(limit)
           .all()
-        // ponytail: bounded to 50 schemas; use a window query if this becomes hot.
+        // Each page includes only the current revision metadata of up to 50 templates.
         const summaries: ExtractionSchemaSummary[] = []
         for (const schema of schemas) {
           const revision = await orm.public.SchemaRevision.where({

@@ -276,7 +276,7 @@ test('only strip an endpoint suffix from the URL path, preserving its host', asy
   }
 })
 
-test('effective role fallback follows schema -> chat -> extract while explicit roles stay intact', async (t) => {
+test('Template follows Assistant and neither role silently uses the extraction provider', async (t) => {
   const { c } = store(t)
   const ext = await c.add(local)
   const chat = await c.add(codex)
@@ -287,17 +287,18 @@ test('effective role fallback follows schema -> chat -> extract while explicit r
   assert.equal(c.effective('schema'), undefined)
   assert.deepEqual(c.effectiveRoles(), { chat: null, schema: null, extract: null })
 
-  // Only extract assigned: chat and schema inherit extract
+  // Fields alone does not authorize chat or template requests.
   c.assign({ extract: ext.id })
   assert.equal(c.current('chat'), undefined)
   assert.equal(c.current('schema'), undefined)
   assert.deepEqual(c.effective('extract'), ext)
-  assert.deepEqual(c.effective('chat'), ext)
-  assert.deepEqual(c.effective('schema'), ext)
-  assert.deepEqual(c.effectiveRoles(), { chat: ext.id, schema: ext.id, extract: ext.id })
+  assert.equal(c.effective('chat'), undefined)
+  assert.equal(c.effective('schema'), undefined)
+  assert.deepEqual(c.effectiveRoles(), { chat: null, schema: null, extract: ext.id })
 
-  // Assign chat explicitly: schema inherits chat, extract stays ext
+  // Assign chat explicitly: schema inherits chat, even if an earlier Setup finishes saving.
   c.assign({ chat: chat.id })
+  c.assign({ chat: schema.id, schema: schema.id }, { onlyIfUnset: ['chat', 'schema'] })
   assert.equal(c.current('schema'), undefined)
   assert.deepEqual(c.effective('chat'), chat)
   assert.deepEqual(c.effective('schema'), chat)

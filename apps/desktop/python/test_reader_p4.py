@@ -383,6 +383,29 @@ def test_dual_target_catalog_emits_distinct_roles_and_respects_large_per_role_bu
     assert ("title", "Beta artifact") in by_field
 
 
+def test_nuextract_uses_literal_fields_and_requires_instruction_reasoning(tmp_path: Path):
+    reader = _load_reader()
+    fields = {
+        "provider": "vllm", "model": "numind/NuExtract3-FP8",
+        "contextTokens": 128_000, "maxTokens": 8192,
+    }
+    reasoning = {**fields, "model": "instruction-model"}
+    inputs = _make_article_inputs(tmp_path, ["Title: Atlante"], target=fields, reasoning_target=reasoning)
+    state = reader.step(inputs, tmp_path, {})
+    request, = state["pending"]
+    assert request["role"] == "fields"
+    assert reader.llm.nuextract_template(request["schema"]) == {"title": "string"}
+    # A native reader cannot supply the labelled ranges requested by the instruction reader.
+    assert "spans" not in request["schema"]["properties"]
+    assert inputs["options"]["article"]["reading"] == "source_spans"
+    answers = {request["key"]: _reply_article_with_grounding(request)}
+    state = reader.step(inputs, tmp_path, answers)
+    assert state["pending"] and all(item["role"] == "reasoning" for item in state["pending"])
+    for invalid in (None, fields):
+        with pytest.raises(ValueError, match="reasoning_model_required"):
+            reader.step({**inputs, "reasoningTarget": invalid}, tmp_path, {})
+
+
 def test_dual_target_article_emits_fields_and_reasoning_roles_with_separate_budgets(tmp_path: Path):
     """Dual-target Article emits `role='fields'` for `record` and `role='reasoning'` for `grounding`."""
     reader = _load_reader()

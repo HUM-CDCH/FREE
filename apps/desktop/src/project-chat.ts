@@ -2,11 +2,12 @@ import { collectDynamicJsonStrings } from './screening-strings.ts'
 import { randomUUID } from 'node:crypto'
 import { isRecord } from 'extraction/schema'
 import { z } from 'zod'
+import { PROJECT_CHAT_TEXT_LIMIT } from '../../studio/shared/chatHistory.ts'
 import type { ProjectChatEntry as StudioProjectChatEntry } from '../../studio/shared/projectChat.contract.ts'
 import { containsAuthUrl } from './connections.ts'
 import type { Queue } from './queue.ts'
 
-export const PROJECT_CHAT_TEXT_LIMIT = 20_000
+export { PROJECT_CHAT_TEXT_LIMIT }
 export const PROJECT_CHAT_APPEND_LIMIT = 20
 export const PROJECT_CHAT_READ_LIMIT = 1_000
 

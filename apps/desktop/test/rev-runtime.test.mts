@@ -617,41 +617,29 @@ test('Pause and incompletePages never delete cached finish:length entries', asyn
     }
   }
 
-  // Case 2: Source has incompletePages (missing === true) -> cached finish:length entries survive.
-  for (const leafMode of ['stop', 'cut'] as const) {
-    const db = new DatabaseSync(':memory:')
-    t.after(() => db.close())
-    const q = new Queue(db)
-    const { id } = q.admit('req-missing-' + leafMode, {
-      selectionId: randomUUID(),
-      sourceRevisionId: 's1',
-      schemaRevisionId: 'r1',
-      projectId: 'p1',
-      model: 'requested',
-      strategy: 'ARTICLE',
-      generation: 'g1',
-      incompletePages: [2],
-    })
-    const job = q.claim()!
-    const child = spawn(process.execPath, ['--input-type=module', '-e', makeChild()])
-    const worker = start(
-      q,
-      job,
-      { runDir: 'none', pdf: 'fake' } as never,
-      async () => async (req, signal) => {
-        httpMode = req.user === 'p12' ? 'cut' : leafMode
-        return complete(httpConfig, { ...sampleRequest, max_tokens: req.max_tokens }, signal)
-      },
-      child,
-      (_job, p) => durableValueSchema.array().parse(p.snapshot.values),
-    )
-    await worker.finished
-    assert.equal(q.get(id).state, 'failed', `missing(${leafMode}) should fail with source_incomplete`)
-    assert.equal((db.prepare('SELECT error FROM job WHERE id=?').get(id) as { error: string | null }).error, 'source_incomplete')
-    const saved = q.latest(id)!
-    assert.equal(saved.answers[kParent]?.finish, 'length', `missing(${leafMode}) must preserve cached parent`)
-    if (leafMode === 'cut') {
-      assert.equal(saved.answers[kLeaf]?.finish, 'length', 'missing(cut) must preserve truncated leaf on source_incomplete')
-    }
-  }
+  // A legacy job may have paid replies. Stop before asking for new ones, leaving its checkpoint alone.
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const q = new Queue(db)
+  const { id } = q.admit('req-missing', {
+    selectionId: randomUUID(), sourceRevisionId: 's1', schemaRevisionId: 'r1', projectId: 'p1',
+    model: 'requested', strategy: 'ARTICLE', generation: 'g1', incompletePages: [2],
+  })
+  const job = q.claim()!
+  const truncated = { text: '', inputTokens: 10, outputTokens: 4, finish: 'length' as const }
+  const { version } = q.publish(job, 1, {
+    answers: { [kParent]: truncated, [kLeaf]: truncated },
+    snapshot: { records: [], values: [], coverage: { sourceGeneration: 'g1', processingComplete: false } },
+  })
+  let authorized = 0
+  const child = spawn(process.execPath, ['--input-type=module', '-e', makeChild()])
+  const worker = start(q, { ...job, version }, { runDir: 'none', pdf: 'fake' } as never,
+    async () => { authorized++; throw Error('unexpected authorization') }, child, () => assert.fail('new checkpoint'))
+  await worker.finished
+  assert.equal(authorized, 0)
+  assert.equal(q.get(id).state, 'failed')
+  assert.equal(db.prepare('SELECT error FROM job WHERE id=?').get(id)?.error, 'source_incomplete')
+  assert.equal(q.get(id).version, version)
+  assert.equal(q.latest(id)!.answers[kParent]?.finish, 'length')
+  assert.equal(q.latest(id)!.answers[kLeaf]?.finish, 'length')
 })

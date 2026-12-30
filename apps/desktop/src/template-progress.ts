@@ -51,39 +51,6 @@ export function templateMetrics(
   return { pending, extracted, reviewed, stale }
 }
 
-/** Prefer an approved template, then one ready for approval, then a draft.
- * An archive ordinal orders revisions more reliably than the timestamp on old hosts. */
-export function preferredTemplate<T>(
-  templates: readonly T[],
-  priority: (template: T, index: number) => {
-    approved: boolean
-    stabilisedAt: string | null
-    reviewed: boolean
-    ordinal?: number
-    createdAt?: string
-  },
-): T | null {
-  let selected: T | null = null
-  let best: ReturnType<typeof priority> | undefined
-  for (const [index, template] of templates.entries()) {
-    const score = priority(template, index)
-    if (best) {
-      if (score.approved !== best.approved) {
-        if (!score.approved) continue
-      } else if (!score.approved && score.reviewed !== best.reviewed) {
-        if (!score.reviewed) continue
-      } else if (score.approved && score.stabilisedAt !== best.stabilisedAt) {
-        if ((score.stabilisedAt ?? '') <= (best.stabilisedAt ?? '')) continue
-      } else if (score.ordinal !== undefined && best.ordinal !== undefined && score.ordinal !== best.ordinal) {
-        if (score.ordinal < best.ordinal) continue
-      } else if ((score.createdAt ?? '') <= (best.createdAt ?? '')) continue
-    }
-    selected = template
-    best = score
-  }
-  return selected
-}
-
 export type SchemaStatusSummary = {
   extractionSchemaId: string
   latestRevisionId: string
@@ -94,6 +61,7 @@ export type SchemaStatusSummary = {
   hasStabilisedSibling: boolean
   extractedSourceDocumentCount: number
   reviewedSourceDocumentCount: number
+  exportableSourceDocumentCount?: number
   staleSourceDocumentCount: number
   pendingExtractionSourceDocumentCount: number
   phase: ReturnType<typeof phaseOf>
@@ -105,6 +73,8 @@ export function summaryForHead(chosen: SchemaStatusSummary) {
     currentSchemaRevisionId: chosen.latestRevisionId,
     schemaStabilised: chosen.approved,
     currentSchemaRevisionReviewed: chosen.reviewed,
+    hasStabilisedSibling: chosen.hasStabilisedSibling,
+    exportableSourceDocumentCount: chosen.exportableSourceDocumentCount ?? chosen.reviewedSourceDocumentCount,
     extractedSourceDocumentCount: chosen.extractedSourceDocumentCount,
     reviewedSourceDocumentCount: chosen.reviewedSourceDocumentCount,
     staleSourceDocumentCount: chosen.staleSourceDocumentCount,

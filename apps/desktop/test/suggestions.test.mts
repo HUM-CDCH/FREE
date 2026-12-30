@@ -132,6 +132,26 @@ test('admission requires consent, current distinct owned revisions and an exact 
   assert.equal((await list()).length, 2)
 })
 
+test('confirmed deletion cancels suggestions using that PDF and late results stay discarded', async t => {
+  const started = Promise.withResolvers<AbortSignal>()
+  const release = Promise.withResolvers<string>()
+  t.after(() => release.resolve(answer()))
+  const { create, first, second, projectId, call, done, list } = await setup(t, (n, signal) => {
+    if (n !== 1) return answer()
+    started.resolve(signal!)
+    return release.promise
+  })
+  const batch = await create()
+  const signal = await started.promise
+  await call('deleteSourceDocument', { projectId, sourceDocumentId: first.documentId, stopExtractions: true })
+  assert.ok(signal.aborted)
+  release.resolve(answer())
+  assert.equal((await done(await create([second.id]))).phase, 'READY')
+  const cancelled = (await list()).find(s => s.batchSchemaSuggestionId === batch.batchSchemaSuggestionId)
+  assert.equal(cancelled?.failure?.code, 'cancelled')
+  assert.equal(cancelled?.savedSchema, null)
+})
+
 test('stopping aborts the provider and late results cannot overwrite a retry', async t => {
   const started = Promise.withResolvers<AbortSignal>()
   const release = Promise.withResolvers<string>()
@@ -163,7 +183,9 @@ test('failed regeneration retains the applied proposal, and a heterogeneous resu
   })
   const ready = await done(await create())
   const saved = await call('applySchemaSuggestion', ref(ready))
-  const failed = await done(await retry(saved))
+  const retrying = await retry(saved)
+  assert.equal(retrying.savedSchema, null)
+  const failed = await done(retrying)
   assert.equal(failed.executionStatus, 'FAILED')
   assert.deepEqual(failed.proposal, saved.proposal)
   assert.deepEqual(failed.savedSchema, saved.savedSchema)
@@ -225,7 +247,9 @@ test('a different proposal creates a named sibling and keeps the original schema
   const { call, ref, create, done, retry, db } = await setup(t, n =>
     n <= 3 ? answer() : answer({ title: 'integer' }))
   const first = await call('applySchemaSuggestion', ref(await done(await create())))
-  const second = await call('applySchemaSuggestion', ref(await done(await retry(first))))
+  const retrying = await retry(first)
+  assert.equal(retrying.savedSchema, null)
+  const second = await call('applySchemaSuggestion', ref(await done(retrying)))
   assert.notEqual(first.savedSchema.extractionSchemaId, second.savedSchema.extractionSchemaId)
   assert.deepEqual(db.prepare('SELECT name FROM extraction_schema ORDER BY ordinal').all().map(row => row.name),
     ['Suggested from Alpha +1', 'Suggested from Alpha +1 (2)'])

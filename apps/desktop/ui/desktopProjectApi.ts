@@ -11,7 +11,7 @@ import type {
 } from '../../studio/src/projectContexts/transport'
 import type { ProjectSpreadsheetVersion } from '../../studio/shared/projectSpreadsheet.contract'
 import type { BatchSchemaSuggestion } from '../../studio/shared/batchSchemaSuggestion.contract'
-import { IMPORT_LIMITS } from '../../studio/shared/schemaImport'
+import { compressedWorkbookLimitMessage, IMPORT_LIMITS } from '../../studio/shared/schemaImport'
 import { bytesToBase64, desktopPreviewWorkbook, makeAbortError } from './desktopChat.ts'
 import {
   createDesktopExtractionSchema,
@@ -23,6 +23,7 @@ import { call } from './native.ts'
 import {
   errorCodeOf,
   explainDesktopError,
+  pdfReadingSettings,
   projectSourceDocumentId,
   type DesktopWorkspaceState,
 } from './session.ts'
@@ -30,7 +31,7 @@ import {
 export type DesktopProjectApiOptions = {
   getWorkspace?: () => DesktopWorkspaceState | undefined
   onMutate?: () => void
-  getReprocessDefaults?: () => { ocr: boolean; ocrModel?: string }
+  getReprocessDefaults?: () => { ocr: boolean; ocrModel?: string } | undefined
 }
 
 function checkAborted(signal?: AbortSignal): void {
@@ -183,9 +184,11 @@ export function createDesktopProjectApi(
     async deleteSourceDocument(projectContextId, sourceDocumentId, signal) {
       checkAborted(signal)
       try {
+        // The Delete Source Document dialog explicitly confirms stopping unfinished extractions.
         await invoke('deleteSourceDocument', {
           projectId: projectContextId,
           sourceDocumentId,
+          stopExtractions: true,
         })
         checkAborted(signal)
         notifyMutated()
@@ -252,7 +255,10 @@ export function createDesktopProjectApi(
     async reprocessSourceDocument(projectId, sourceDocumentId, input, signal) {
       checkAborted(signal)
       try {
-        const defaults = options?.getReprocessDefaults?.() ?? { ocr: false }
+        const defaults = options?.getReprocessDefaults?.() ?? pdfReadingSettings(
+          options?.getWorkspace?.() ?? await invoke<DesktopWorkspaceState>('state', {}),
+        )
+        checkAborted(signal)
         const layout = input.layout === 'spreads' ? 'spread' : 'single'
         const saved = await invoke<{
           id: string
@@ -386,16 +392,18 @@ export function createDesktopProjectApi(
       },
       async upload(projectId, file, versionId, signal) {
         checkAborted(signal)
-        if (!/\.xlsx$/i.test(file.name) || !file.size || file.size > IMPORT_LIMITS.compressed) {
+        if (file.size > IMPORT_LIMITS.compressed) throw new Error(compressedWorkbookLimitMessage(file.size))
+        if (!/\.xlsx$/i.test(file.name) || !file.size) {
           throw new Error('Choose an .xlsx workbook of at most 5 MiB.')
         }
         try {
           const data = await file.arrayBuffer()
           checkAborted(signal)
-          const version = await invoke<ProjectSpreadsheetVersion>('uploadProjectSpreadsheet', {
+          const version = await invoke<ProjectSpreadsheetVersion | { spreadsheetLimit: string }>('uploadProjectSpreadsheet', {
             projectId, versionId, filename: file.name, base64: bytesToBase64(new Uint8Array(data)),
           })
           checkAborted(signal)
+          if ('spreadsheetLimit' in version) throw new Error(version.spreadsheetLimit)
           return version
         } catch (reason) { throw toDesktopProjectError(reason) }
       },

@@ -5,10 +5,10 @@ import {
   projectSpreadsheetVersionSchema,
   type ProjectSpreadsheetVersion,
 } from '../../studio/shared/projectSpreadsheet.contract.ts'
-import { buildSpreadsheetTemplate, columnFieldIds } from '../../studio/shared/spreadsheetTemplate.ts'
-import { assertSchemaDefinitionSize } from './definition.ts'
+import { buildSpreadsheetTemplate, columnFieldIds, fitsSpreadsheetTemplate, reservedSpreadsheetName } from '../../studio/shared/spreadsheetTemplate.ts'
 import type { Queue } from './queue.ts'
-import { IMPORT_LIMITS, readProjectWorksheet } from './schema-import.ts'
+import { PROJECT_SHEET_LIMITS as limits } from '../../studio/shared/schemaImport.ts'
+import { readProjectWorksheet, WorkbookLimitError } from './schema-import.ts'
 
 export const PROJECT_SPREADSHEET_DDL = `
 CREATE TABLE IF NOT EXISTS project_spreadsheet_version(
@@ -20,13 +20,12 @@ CREATE TABLE IF NOT EXISTS project_spreadsheet_version(
 ) STRICT;`
 
 const filename = z.string().min(1).max(500).regex(/^[^/\\\x00-\x1f]+\.xlsx$/i)
-const forbidden = new Set(['__proto__', 'constructor', 'prototype', '_description'])
 const versionParams = { projectId: z.uuid(), versionId: z.uuid() }
 export const uploadSpreadsheetParams = z.strictObject({
   ...versionParams,
   versionId: versionParams.versionId.nullable(),
   filename,
-  base64: z.string().min(1).max(Math.ceil(IMPORT_LIMITS.compressed / 3) * 4),
+  base64: z.string().min(1).max(Math.ceil(limits.compressed / 3) * 4),
 })
 export const spreadsheetSuggestionParams = z.strictObject({
   ...versionParams,
@@ -39,28 +38,30 @@ type Column = ProjectSpreadsheetVersion['columns'][number]
 function invalid(): never { throw Error('invalid_spreadsheet') }
 
 function checkColumns(columns: Column[]) {
-  if (!columns.length || columns.length > IMPORT_LIMITS.columns) invalid()
+  if (!columns.length || columns.length > limits.columns) invalid()
   const names = new Set<string>()
   for (const { columnName } of columns) {
-    if (!columnName || columnName.trim() !== columnName || forbidden.has(columnName) ||
-        Buffer.byteLength(columnName) > IMPORT_LIMITS.cell || names.has(columnName)) invalid()
+    if (!columnName || columnName.trim() !== columnName || reservedSpreadsheetName(columnName) ||
+        Buffer.byteLength(columnName) > limits.cell || names.has(columnName)) invalid()
     names.add(columnName)
   }
   return names
 }
 
 function jsonText(value: unknown) {
-  if (typeof value !== 'string' || Buffer.byteLength(value) > IMPORT_LIMITS.expanded) invalid()
+  if (typeof value !== 'string' || Buffer.byteLength(value) > limits.expanded) invalid()
   return value
 }
 
 function metadata(row: Record<string, unknown>) {
+  const columns: unknown = JSON.parse(jsonText(row.columnsJson))
+  if (!Array.isArray(columns) || columns.length > limits.columns) invalid()
   const version = projectSpreadsheetVersionSchema.parse({
     projectSpreadsheetVersionId: row.id,
     projectContextId: row.projectId,
     revisionNumber: row.revisionNumber,
     originalFilename: filename.parse(row.originalFilename),
-    columns: JSON.parse(jsonText(row.columnsJson)),
+    columns,
     createdAt: row.createdAt,
   })
   checkColumns(version.columns)
@@ -73,12 +74,12 @@ export function validateSpreadsheetVersion(row: Record<string, unknown>): Set<st
     const { columns } = metadata(row)
     const names = new Set(columns.map(column => column.columnName))
     const rows: unknown = JSON.parse(jsonText(row.rowsJson))
-    if (!Array.isArray(rows) || rows.length > IMPORT_LIMITS.rows) invalid()
+    if (!Array.isArray(rows) || rows.length > limits.rows || rows.length * names.size > limits.cells) invalid()
     for (const cells of rows) {
       if (!isRecord(cells) || Object.keys(cells).length !== names.size) invalid()
       let nonempty = false
       for (const [name, text] of Object.entries(cells)) {
-        if (!names.has(name) || typeof text !== 'string' || Buffer.byteLength(text) > IMPORT_LIMITS.cell) invalid()
+        if (!names.has(name) || typeof text !== 'string' || Buffer.byteLength(text) > limits.cell) invalid()
         if (text.trim()) nonempty = true
       }
       if (!nonempty) invalid()
@@ -101,7 +102,12 @@ export function prepareSpreadsheet(input: Upload) {
       rowsJson: jsonText(JSON.stringify(rows)),
       screen: [...screen],
     }
-  } catch { invalid() }
+  } catch (error) {
+    // Limit messages contain numeric measurements only. Never forward a parser
+    // message naming a cell value, ZIP member, or header before secret screening.
+    if (error instanceof WorkbookLimitError) return { spreadsheetLimit: error.message }
+    invalid()
+  }
 }
 
 export function currentSpreadsheet(q: Queue, projectId: string): ProjectSpreadsheetVersion | null {
@@ -117,7 +123,7 @@ export function checkedSpreadsheet(q: Queue, { projectId, versionId }: { project
   return current
 }
 
-export function appendSpreadsheet(q: Queue, input: Upload, sheet: ReturnType<typeof prepareSpreadsheet>) {
+export function appendSpreadsheet(q: Queue, input: Upload, sheet: Extract<ReturnType<typeof prepareSpreadsheet>, { rowsJson: string }>) {
   return q.write(() => {
     const previous = checkedSpreadsheet(q, input)
     const revision = (previous?.revisionNumber ?? 0) + 1
@@ -130,25 +136,20 @@ export function appendSpreadsheet(q: Queue, input: Upload, sheet: ReturnType<typ
 }
 
 export function spreadsheetProposal(current: ProjectSpreadsheetVersion, separator?: string) {
-  // Bound nesting before building the object tree or recursing through its schema.
-  if (separator && current.columns.some(({ columnName }) => columnName.split(separator).filter(Boolean).length > 64))
-    throw Error('spreadsheet_conflict')
   const built = buildSpreadsheetTemplate(current.columns, separator ?? null)
-  if (!built.ok) throw Error('spreadsheet_conflict')
-  const paths = new Set<string>()
-  for (const path of built.columnPaths.values()) {
-    const key = JSON.stringify(path)
-    if (!path.length || path.some(name => forbidden.has(name)) || paths.has(key))
-      throw Error('spreadsheet_conflict')
-    paths.add(key)
+  if (!built.ok) {
+    if (built.issue === 'depth') throw Error('spreadsheet_depth')
+    if (built.issue === 'size') throw Error('schema_too_large')
+    if (built.issue === 'reserved') throw Error('spreadsheet_conflict_reserved')
+    throw Error('spreadsheet_conflict')
   }
-  if (!paths.size) invalid()
+  if (!built.columnPaths.size) throw Error('spreadsheet_no_fields')
   const proposal = parseBatchSuggestionDefinition(templateToSchemaDefinition({
     _description: 'Uploaded from a spreadsheet.',
     ...built.template,
   }))
-  assertSchemaDefinitionSize(proposal)
+  if (!fitsSpreadsheetTemplate(proposal)) throw Error('schema_too_large')
   const columnFieldMapping = columnFieldIds(proposal.schemaNodes, built.columnPaths)
-  if (Object.keys(columnFieldMapping).length !== paths.size) throw Error('spreadsheet_conflict')
+  if (Object.keys(columnFieldMapping).length !== built.columnPaths.size) throw Error('spreadsheet_conflict')
   return { proposal, columnFieldMapping }
 }

@@ -5,7 +5,7 @@ import {
   type ModelCaller,
   type ModelDependencies,
 } from './_model_execution.js'
-import type { ExecutionTarget, GeneralExecutionTarget } from './_provider.js'
+import type { GeneralExecutionTarget } from './_provider.js'
 import { schemaSourceExcerpts } from './_schema.js'
 import { suggestOnRoute, type SchemaModelInput } from './_schema_suggestion.js'
 import { classifyChatMessage } from './_chat_intent.js'
@@ -40,27 +40,13 @@ export {
   type SchemaChatQuestion,
 } from './_schema_chat_core.js'
 
-/**
- * The routes of a schema chat: the Schema Suggestion Route, and the general route that answers questions — the same
- * route, or the Interaction Route when Schema Suggestion is NuExtract, which only generates templates. `answer` is null
- * when NuExtract has no Interaction Route beside it, and the chat then only gives instructions.
+/** Chat always uses the Assistant route, including when a separate general model edits templates.
+ * Resolve only the requested role so its key and availability never depend on the other model.
  */
-export async function schemaChatRoutes(
-  caller: ModelCaller,
-  temperature: number | undefined,
-  dependencies: ModelDependencies = {},
-): Promise<{ suggestion: ExecutionTarget; answer: GeneralExecutionTarget | null }> {
-  const suggestion = await resolveModelTarget('schema-suggestion', temperature, undefined, caller, dependencies)
-  if (suggestion.profile === 'general') return { suggestion, answer: suggestion }
-  try {
-    const answer = await resolveModelTarget('schema-edit', temperature, undefined, caller, dependencies)
-    return { suggestion, answer: answer.profile === 'general' ? answer : null }
-  } catch (error) {
-    // A missing or unusable Assistant model leaves the chat as it was: instructions only.
-    if (error instanceof ApiError && ['invalid_model_config', 'unsupported_temperature'].includes(error.code))
-      return { suggestion, answer: null }
-    throw error
-  }
+export async function answerRoute(caller: ModelCaller, call: SchemaChatCall, dependencies: ModelDependencies) {
+  const assistant = await resolveModelTarget('schema-edit', call.temperature, undefined, caller, dependencies)
+  if (assistant.profile !== 'general') throw new ApiError(409, 'invalid_model_config', 'Choose an Assistant model for chat.')
+  return assistant
 }
 
 async function ask(target: GeneralExecutionTarget, guidance: string, text: string, call: SchemaChatCall): Promise<string> {
@@ -93,8 +79,9 @@ export async function readChatMessage(
   if (intent !== 'question') return { action: intent, focus }
   const text = source ? schemaSourceExcerpts(source.markdown, source.pageSpans).text : NO_SOURCE
   const response = await ask(target, answerPrompt(question), text, call)
-  // A question with no answer is read as it was before it was classified: a change, or an instruction.
-  return answerOf(response)
+  const answer = await answerOf(response)
+  if (answer === null) throw new ApiError(502, 'invalid_model_output', 'The model returned no answer.')
+  return answer
 }
 
 /** What one window of a long source contributes to the answer; empty when it has nothing relevant. */
@@ -124,14 +111,7 @@ export async function combineWindowAnswers(
   return answer
 }
 
-async function answerRoute(caller: ModelCaller, call: SchemaChatCall, dependencies: ModelDependencies) {
-  const { answer } = await schemaChatRoutes(caller, call.temperature, dependencies)
-  if (!answer) throw new ApiError(409, 'invalid_model_config', 'No Assistant model is configured to answer questions.')
-  return answer
-}
-
-/** A message before the first schema: its answer when it asks a question, a request for Studio, or null when it is an
- *  instruction for generation (every message is one with nothing to read it). */
+/** Before the first template, only an intentional edit becomes an instruction for generation. */
 export function answerSchemaChat(
   caller: ModelCaller,
   source: ChatSource,
@@ -140,16 +120,12 @@ export function answerSchemaChat(
   dependencies: ModelDependencies = {},
 ): Promise<string | ChatRequest | null> {
   return traceModelCall('schema-chat', async () => {
-    const { answer } = await schemaChatRoutes(caller, call.temperature, dependencies)
-    return answer ? readChatMessage(answer, source, { ...message, context: null }, call) : null
+    const assistant = await answerRoute(caller, call, dependencies)
+    return readChatMessage(assistant, source, { ...message, context: null }, call)
   })
 }
 
-/**
- * An edit chat message's reply: the answer when it asks a question, a request for Studio, or the revised schema. The
- * general route (the Schema Suggestion Route, or the Interaction Route beside NuExtract) reads the message first; a
- * change then runs on the Schema Suggestion Route. With NuExtract and nothing beside it, every message is a change.
- */
+/** The Assistant classifies a message. The Template model only receives confirmed edit requests. */
 export function respondToSchemaEdit(
   caller: ModelCaller,
   input: SchemaModelInput,
@@ -157,11 +133,13 @@ export function respondToSchemaEdit(
   dependencies: ModelDependencies = {},
 ): Promise<Awaited<ReturnType<typeof suggestOnRoute>> | { readonly answer: string } | ChatRequest> {
   return traceModelCall('schema-chat', async () => {
-    const { suggestion, answer } = await schemaChatRoutes(caller, input.temperature, dependencies)
-    const read = answer && await readChatMessage(answer, input.document.markdown
+    const assistant = await answerRoute(caller, input, dependencies)
+    const read = await readChatMessage(assistant, input.document.markdown
       ? { markdown: input.document.markdown, pageSpans: input.document.pageSpans }
       : null, question, input)
     if (typeof read === 'string') return { answer: read }
-    return read ?? suggestOnRoute(suggestion, input, dependencies)
+    if (read !== null) return read
+    const suggestion = await resolveModelTarget('schema-suggestion', input.temperature, undefined, caller, dependencies)
+    return suggestOnRoute(suggestion, input, dependencies)
   }, (result) => ('answer' in result || 'action' in result ? result : result.template))
 }

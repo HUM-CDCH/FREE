@@ -211,6 +211,22 @@ function renderPanel(
   return { ...setup, rerender: (_setupOptions, props) => rerender(panel(props)) }
 }
 
+it.each(['Keep my note', 'Accept suggestion'])('offers both versions of a regenerated note and honors %s', async decision => {
+  const { schema, edits } = renderPanel()
+  await act(async () => schema.generate(async (_signal, _coverage, declareNotes) => {
+    declareNotes([{ path: ['title'], description: 'Proposed text' }])
+    return { _description: 'A new record.', title: 'string' }
+  }))
+  const review = screen.getByRole('region', { name: 'Suggested field notes' })
+  expect(review).toHaveTextContent('Research rule')
+  expect(review).toHaveTextContent('Proposed text')
+  expect(edits.at(-1)?.schemaNodes[0]?.description).toBe('Research rule')
+  fireEvent.click(within(review).getByRole('button', { name: decision }))
+  expect(screen.queryByRole('region', { name: 'Suggested field notes' })).toBeNull()
+  expect(edits.at(-1)?.schemaNodes[0]?.description).toBe(decision === 'Keep my note' ? 'Research rule' : 'Proposed text')
+  expect(edits).toHaveLength(decision === 'Keep my note' ? 1 : 2)
+})
+
 /** The pointer leaving `from` for `to`, as a browser reports it: React derives every mouseleave and mouseenter from
  *  the `mouseout`'s relatedTarget, so only elements between the two change. (`fireEvent.mouseEnter` alone enters from
  *  outside the window, which re-enters every ancestor.) */
@@ -1906,6 +1922,25 @@ describe('field rows (redesign §6)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Undo' }))
     expect(screen.getByText('Could not restore the field')).toBeInTheDocument()
     expect(screen.queryByRole('listitem', { name: 'depth' })).not.toBeInTheDocument()
+  })
+
+  it('keeps new fields, edits and undo on their own page in a wide spreadsheet template', () => {
+    const panelNodes = Array.from({ length: 201 }, (_, index) => ({ id: 'id' + index, name: 'field_' + index, type: 'string' as const }))
+    const { edits } = renderPanel({ panelNodes })
+    fireEvent.click(screen.getByText('+ Add field'))
+    fireEvent.change(screen.getByPlaceholderText('field_name'), { target: { value: 'Added' } })
+    fireEvent.click(screen.getByText('Save'))
+    expect(screen.getByLabelText('Visible fields')).toHaveValue('1')
+    expect(screen.getByLabelText('Edit added')).toBeEnabled()
+    fireEvent.click(screen.getByLabelText('Edit field_200'))
+    expect(screen.getByLabelText('Previous fields')).toBeDisabled()
+    fireEvent.change(screen.getByPlaceholderText('field_name'), { target: { value: 'Updated' } })
+    fireEvent.click(screen.getByText('Save'))
+    fireEvent.click(screen.getByLabelText('Delete updated'))
+    expect(edits.at(-1)?.schemaNodes[200]?.name).toBe('added')
+    fireEvent.click(screen.getByText('Undo'))
+    expect(edits.at(-1)?.schemaNodes.slice(-2).map(node => node.name)).toEqual(['updated', 'added'])
+    expect(edits.at(-1)?.schemaNodes.slice(0, 200)).toEqual(panelNodes.slice(0, 200))
   })
 
   it('a new field opens an empty edit form whose Save waits for a name', () => {

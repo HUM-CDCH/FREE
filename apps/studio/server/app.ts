@@ -10,7 +10,8 @@ import {
 import { createHash } from 'node:crypto'
 import { Hono, type Context, type MiddlewareHandler } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
-import { IMPORT_LIMITS } from '../shared/schemaImport.js'
+import { IMPORT_LIMITS, PROJECT_SHEET_LIMITS } from '../shared/schemaImport.js'
+import { MAX_SCHEMA_DEFINITION_BYTES } from 'extraction/schema'
 import {
   canonicalStudioBasePath,
   canonicalStudioOrigin,
@@ -216,12 +217,12 @@ function authErrorResponse(error: unknown): Response {
   return noStoreResponse(apiErrorResponse(error))
 }
 
+function sizeRefusal(message: string): Response {
+  return noStoreResponse(apiErrorResponse(new ApiError(413, 'invalid_request', message)))
+}
+
 function bodyTooLarge(): Response {
-  return noStoreResponse(
-    apiErrorResponse(
-      new ApiError(413, 'invalid_request', 'The request body is too large.'),
-    ),
-  )
+  return sizeRefusal('The request body is too large.')
 }
 
 function publicAsset(
@@ -466,10 +467,27 @@ export async function createStudioApp(
     onError: bodyTooLarge,
   })
   const importBodyLimit: MiddlewareHandler<StudioEnvironment> = bodyLimit({ maxSize: IMPORT_LIMITS.compressed, onError: bodyTooLarge })
-  const apiBodyLimit: MiddlewareHandler<StudioEnvironment> = (context, next) =>
-    (isSourceDocumentIngestionPath(new URL(context.req.url).pathname)
-      ? ingestionBodyLimit
-      : new URL(context.req.url).pathname === '/api/schema_import_preview' ? importBodyLimit : generalBodyLimit)(context, next)
+  // Multipart boundaries, file names and the project or revision identity are
+  // outside the payload measured by the owning handler.
+  const envelope = 64 * 1024
+  const projectSheetBodyLimit: MiddlewareHandler<StudioEnvironment> = bodyLimit({
+    maxSize: PROJECT_SHEET_LIMITS.compressed + envelope,
+    onError: () => sizeRefusal('Spreadsheet requests allow a 5 MiB workbook plus 64 KiB of form data.'),
+  })
+  const templateBodyLimit: MiddlewareHandler<StudioEnvironment> = bodyLimit({
+    maxSize: MAX_SCHEMA_DEFINITION_BYTES + envelope,
+    onError: () => sizeRefusal('Template requests allow a 4 MiB definition plus 64 KiB of request data.'),
+  })
+  const apiBodyLimit: MiddlewareHandler<StudioEnvironment> = (context, next) => {
+    const { pathname } = new URL(context.req.url)
+    if (isSourceDocumentIngestionPath(pathname)) return ingestionBodyLimit(context, next)
+    if (context.req.method === 'POST') {
+      if (pathname === '/api/schema_import_preview') return importBodyLimit(context, next)
+      if (pathname === '/api/project-spreadsheets') return projectSheetBodyLimit(context, next)
+      if (pathname === '/api/schema-revisions' || pathname === '/api/extraction-schemas') return templateBodyLimit(context, next)
+    }
+    return generalBodyLimit(context, next)
+  }
   app.use('/api', apiBodyLimit)
   app.use('/api/*', apiBodyLimit)
 

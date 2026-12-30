@@ -104,6 +104,8 @@ export const schemaNodesSchema = z.array(schemaNodeSchema).superRefine((nodes, c
   if (nodes.filter((node) => node.recordIdentity).length > 1)
     context.addIssue({ code: 'custom', message: 'at most one schema field may be marked as recordIdentity' })
 })
+/** UTF-8 bytes of one saved definition, including its record scope. */
+export const MAX_SCHEMA_DEFINITION_BYTES = 4 * 1024 * 1024
 export const recordDescriptionSchema = z.string().trim().min(1).max(1_000)
 export const schemaDefinitionSchema = z
   .object({

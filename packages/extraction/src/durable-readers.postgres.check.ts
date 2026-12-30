@@ -60,6 +60,9 @@ test('durable readers ignore head-less rows, conceal another researcher\'s Extra
   assert.equal(listed?.latestAttempt?.extractionId, id)
   assert.equal(listed?.latestAttempt?.executionStatus, 'QUEUED')
   assert.equal(listed?.latestReviewed, null)
+  const scoped = await owner.readDocumentExtractions({ sourceDocumentId: d1.sourceDocumentId, extractionSchemaId: randomUUID() })
+  assert.equal(scoped?.latestAttempt, null)
+  assert.equal(scoped?.newestAttempt?.extractionId, id)
   assert.equal((await owner.readExtractionAttempt(id))?.finalizedReview, null)
 
   const stranger = randomUUID()

@@ -68,7 +68,7 @@ function targetKeyOf(target: CorrectionTarget | null): string | null {
  * A saved edit guides later Extractions in the project as an edit made in Results does: only the value the researcher
  * saved, never the conversation or the model's reasons.
  */
-export function useResultCorrections({ target, document: activeDocument, say, onSaved, onTemplateChange, transport }: {
+export function useResultCorrections({ target, document: activeDocument, say, onSaved, onTemplateChange, transport, expectedModels }: {
   target: CorrectionTarget | null
   /** Document currently shown in Results so async save/propose messages stay attributed to their origin document. */
   document?: CorrectionDocument | null
@@ -80,6 +80,7 @@ export function useResultCorrections({ target, document: activeDocument, say, on
    *  through the request and an optional Desktop destination pin token. */
   onTemplateChange?: (instruction: string, history: ChatHistory, editToken?: string) => void
   transport?: ResultCorrectionsTransport
+  expectedModels?: string
 }): ResultCorrections {
   const transportRef = useRef(transport)
   const documentRef = useRef(activeDocument)
@@ -143,9 +144,10 @@ export function useResultCorrections({ target, document: activeDocument, say, on
       activeTargetKeyRef.current === expectedTargetKey
     try {
       const activeTransport = transportRef.current
+      const captured = activeTransport ? undefined : correctionToken ?? expectedModels
       const proposal = activeTransport
         ? await activeTransport.propose(target, message, controller.signal, operationId, history, view, correctionToken)
-        : await requestResultCorrections(target, message, controller.signal, operationId, history, view)
+        : await requestResultCorrections(target, message, controller.signal, operationId, history, view, ...(captured ? [captured] : []))
       if (!isCurrent()) return
       if (
         proposal.extractionId !== target.extractionId ||
@@ -165,8 +167,9 @@ export function useResultCorrections({ target, document: activeDocument, say, on
       if (again) setRerun({ request: requests.current += 1, reason: again })
       // What the template cannot hold is proposed as a template change, after any changes to the values themselves.
       if (templateChange) {
-        if (proposal.editToken !== undefined) {
-          onTemplateChange!(templateChange, [...history, { role: 'user', text: message }], proposal.editToken)
+        const editToken = proposal.editToken ?? captured
+        if (editToken !== undefined) {
+          onTemplateChange!(templateChange, [...history, { role: 'user', text: message }], editToken)
         } else {
           onTemplateChange!(templateChange, [...history, { role: 'user', text: message }])
         }
@@ -181,7 +184,7 @@ export function useResultCorrections({ target, document: activeDocument, say, on
         setBusy(null)
       }
     }
-  }, [onTemplateChange, say, target])
+  }, [expectedModels, onTemplateChange, say, target])
 
   const save = useCallback(async () => {
     if (!pending || busy || savingBatchRef.current || !target) return

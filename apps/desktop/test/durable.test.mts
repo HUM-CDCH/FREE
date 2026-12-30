@@ -204,6 +204,39 @@ async function setupWorkspace(t: Parameters<Parameters<typeof test>[1]>[0], opts
   }
 }
 
+test('a later cell edit on an intermediate snapshot does not unreview the live result', async t => {
+  const { ws, q, project, source, schemaInit, admitAndPublish } = await setupWorkspace(t)
+  const projectId = project.id
+  await ws.call('selectProjectTemplate', { projectId, extractionSchemaId: schemaInit.extractionSchemaId })
+  const value = {
+    id: 'items', path: ['records', 0, 'items'], recordId: 'rec-0', fieldId: tableField.id,
+    node: tableField, modelValue: [{ name: 'Gentian', qty: 7 }],
+    processing: 'saved', grounding: 'ungrounded', lineage: [], evidence: [],
+  }
+  const { jobId: id, claimed, selectionId } = admitAndPublish({
+    schemaRevisionId: schemaInit.id, def: articleDef, values: [value],
+  })
+  q.publish({ ...claimed, version: 1 }, 2, { answers: {}, snapshot: {
+    records: [{}], values: [{ ...value, selectionId, schemaRevisionId: schemaInit.id }],
+    coverage: { processingComplete: true, sourceGeneration: source.generation },
+  } }, true)
+  await ws.call('durableSaveCorrection', {
+    id, valueId: 'items', snapshotVersion: 2, expectedRevision: 0, action: 'APPROVED', evidence: [],
+  })
+  await ws.call('durableFinalize', { id, snapshotVersion: 2, feedbackVersion: 1 })
+  await ws.call('durableSaveCellApproval', {
+    id, valueId: 'items', snapshotVersion: 1, expectedRevision: 1,
+    path: ['records', 0, 'items', 0, 'name'], value: 'Gentiana',
+  })
+  const live = await ws.call('durablePage', { id })
+  assert.equal(live.review.changed, false)
+  const state = await ws.call('state', { projectId })
+  assert.equal(state.jobs[0].reviewed, true)
+  assert.equal(state.projects[0].summary.reviewedSourceDocumentCount, 1)
+  assert.deepEqual((await ws.call('listProjectExtractions', { projectId })).latestExtractions[0].review,
+    { snapshotVersion: 2, feedbackVersion: 1 })
+})
+
 test('an optional review assessment stays pinned and never changes the decision revision', async t => {
   const { ws, q, schemaInit, admitAndPublish } = await setupWorkspace(t)
   const path = ['records', 0, 'title']
@@ -681,6 +714,9 @@ test('Open latest reviewed follows the last finalized pair across a reread, not 
   // A deliberately earlier pair can be the most recently finalized one.
   await ws.call('durableFinalize', { id: jobId, snapshotVersion: 1, feedbackVersion: 1 })
   await edit('Newer live decision', 2)
+  // The newer Catalog template has no reviewed run of its own.
+  assert.equal((await state()).sources[0].latestReviewed, undefined)
+  await ws.call('selectProjectTemplate', { projectId: project.id, extractionSchemaId: schemaInit.extractionSchemaId })
   const same = (await state()).sources[0]
   assert.equal(latestReviewedMenuItems(same.latestReviewed, same.id, assert.fail), undefined)
   const next = await lib.reprocess(source.id, false)
@@ -722,6 +758,24 @@ test('the latest reviewed result survives the document history window and decisi
   const history = await ws.call('documentHistory', { projectId: project.id, sourceDocumentId: source.documentId })
   assert.equal(history.truncated, true)
   assert.ok(history.extractions.every(row => row.extractionId !== first.jobId))
+
+  const api = createDesktopDurableApi((method, params) => ws.call(method, params))
+  const before = history.extractions.at(-1).extractionId
+  const values = await api.readValueHistory(project.id, source.documentId, first.jobId, 'title')
+  assert.deepEqual(values.readings, [])
+  assert.equal(values.nextBefore, before)
+  // Another admission between pages cannot duplicate a row or hide the first run.
+  admitAndPublish({ ...input, sourceRev })
+  const older = await api.readDocumentHistory(project.id, source.documentId, undefined, before)
+  assert.equal(older.truncated, false)
+  assert.deepEqual(older.extractions.map(row => row.extractionId), [first.jobId])
+  assert.equal(older.extractions[0].finalizations[0].feedbackVersion, 0)
+  assert.equal(older.extractions[0].schemaRevisions[0].templateName, 'Article Template')
+  const olderValues = await api.readValueHistory(project.id, source.documentId, first.jobId, 'title', undefined, before)
+  assert.equal(olderValues.truncated, false)
+  assert.equal(olderValues.unmatched, 1)
+  await assert.rejects(api.readDocumentHistory(project.id, source.documentId, undefined, 'invalid'))
+  await ws.call('selectProjectTemplate', { projectId: project.id, extractionSchemaId: schemaInit.extractionSchemaId })
   const { latestReviewed } = (await ws.call('state', { projectId: project.id })).sources[0]
   assert.equal(latestReviewed.extractionId, first.jobId)
   let linked
@@ -1004,11 +1058,12 @@ test('real parsedDocument IPC (by sourceRevisionId & extractionId), allowIncompl
         },
       ],
     })
+    const incomplete = bytes.equals(pdfBytes)
     const p2Body = JSON.stringify({
       generation,
       page: 2,
-      complete: false,
-      warnings: ['low contrast'],
+      complete: !incomplete,
+      warnings: incomplete ? ['low contrast'] : [],
       markdown: '',
       size_pt: [612, 792],
       units: [],
@@ -1030,14 +1085,14 @@ test('real parsedDocument IPC (by sourceRevisionId & extractionId), allowIncompl
       generation,
       digest,
       source_name: 'Real Parsed.pdf',
-      status: 'incomplete',
-      incomplete: 'page 2 needs OCR',
+      status: incomplete ? 'incomplete' : 'success',
+      incomplete: incomplete ? 'page 2 needs OCR' : null,
       started: '2026-01-01T00:00:00.000Z',
       seconds: 1.5,
       page_count: 2,
       pages: {
         1: { sha256: hashes[1], complete: true },
-        2: { sha256: hashes[2], complete: false },
+        2: { sha256: hashes[2], complete: !incomplete },
       },
       recipe: { source_sha256: sha(bytes), transcriber: 'native' },
     }
@@ -1045,7 +1100,7 @@ test('real parsedDocument IPC (by sourceRevisionId & extractionId), allowIncompl
     return {
       generation,
       digest,
-      incompletePages: [2],
+      incompletePages: incomplete ? [2] : [],
       layout: { model: 'layout', device: 'cpu' },
       ocr: null,
     }
@@ -1209,16 +1264,23 @@ test('real parsedDocument IPC (by sourceRevisionId & extractionId), allowIncompl
     (err: unknown) => err instanceof Error && (err.name === 'ZodError' || err.message === 'invalid_request'),
   )
 
-  // Engine.admit sets replayKeyVersion: 2 and durableRead surfaces live Catalog plannedUnits at version 0!
+  // A legacy partial result stays visible, but new work requires a complete reading.
   const catalogSchema = (await ws.call('initializeSchemaRevision', {
     projectId: project.id,
     name: 'Live Catalog',
     definition: catalogDef,
   })) as { id: string }
+  await assert.rejects(ws.call('admit', {
+    request: randomUUID(), projectId: project.id, sourceIds: [source.id],
+    schemaId: catalogSchema.id, mode: 'single', target, startPage: 2,
+  }), /source_incomplete/)
+  const fullPdf = join(dir, 'Complete.pdf')
+  writeFileSync(fullPdf, '%PDF-1.6\nreadable\n%%EOF')
+  const complete = await lib.importPDF(project.id, fullPdf)
   const admittedIds = (await ws.call('admit', {
     request: randomUUID(),
     projectId: project.id,
-    sourceIds: [source.id],
+    sourceIds: [complete.id],
     schemaId: catalogSchema.id,
     mode: 'single',
     target,
@@ -1728,7 +1790,7 @@ test('P2 Round 1 fixes #13, #14, #17: advanced extraction method options, model 
   })
   await engine.idle()
 
-  // #13: Unsupported Article option (`context: 'bounded'`) MUST be rejected with selection_invalid (never silently ignored)!
+  // Invalid overlap is rejected even when changing to a supported bounded Article method.
   const artRun = admitAndPublish({
     schemaRevisionId: schemaInit.id,
     def: articleDef,
@@ -1761,7 +1823,7 @@ test('P2 Round 1 fixes #13, #14, #17: advanced extraction method options, model 
             article: {
               context: 'bounded',
               context_tokens: 12288,
-              overlap_passages: 1,
+              overlap_passages: 3,
               grounding: 'semantic',
             },
           },
@@ -2173,7 +2235,7 @@ test('P2 Round 2 fixes #4 (v5 carry-forward), #9 (tainted sourceContext compatib
   const snap2Export = JSON.parse(Buffer.from(snap2ExportB64, 'base64').toString('utf8'))
   assert.deepEqual(snap2Export.records[0].items, [{ code: 'X1' }, { code: 'Y1' }])
 
-  // #18 (Article supported vs unsupported): grounding_overflow: null is supported; rendering: 'structured' is rejected!
+  // Only a bounded source can have overlapping passages. Structured rendering itself is supported.
   const headForArt = (await ws.call('durableRead', { id: runJob.id })) as any
   await assert.rejects(
     () =>
@@ -2181,7 +2243,7 @@ test('P2 Round 2 fixes #4 (v5 carry-forward), #9 (tainted sourceContext compatib
         id: runJob.id,
         expectedVersion: headForArt.controlVersion,
         schemaRevisionId: combinedSch.id,
-        method: { models: null, settings: { article: { context: 'full', grounding: 'semantic', rendering: 'structured' } } },
+        method: { models: null, settings: { article: { context: 'full', overlap_passages: 1, grounding: 'semantic', rendering: 'structured' } } },
       }),
     /selection_invalid/,
   )

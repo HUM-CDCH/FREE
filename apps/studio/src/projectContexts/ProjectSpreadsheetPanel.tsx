@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type RefObject } from 'react'
 import type { ProjectSpreadsheetVersion } from '../../shared/projectSpreadsheet.contract'
+import { compressedWorkbookLimitMessage, PROJECT_SHEET_LIMITS } from '../../shared/schemaImport'
 import type { ProjectSpreadsheetApi } from '../projectApi'
 import { Button, ModalDialog } from '../ui'
 
@@ -181,6 +182,11 @@ export default function ProjectSpreadsheetPanel({
     if (!choosable) return
     setSpreadsheetError(null)
     setSpreadsheetTemplate({ status: 'idle' })
+    if (file.size > PROJECT_SHEET_LIMITS.compressed) {
+      setPendingFile(null)
+      setSpreadsheetError(compressedWorkbookLimitMessage(file.size))
+      return
+    }
     if (api.local) setPendingFile(file)
     else void uploadSpreadsheetFile(file)
   }

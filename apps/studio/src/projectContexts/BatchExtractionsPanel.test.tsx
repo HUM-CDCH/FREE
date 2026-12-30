@@ -360,6 +360,66 @@ describe('BatchExtractionsPanel', () => {
     })
   })
 
+  it.each(['pilot', 'custom'] as const)('starts %s on the active template and stops stale admission after a switch', async kind => {
+    const other = { ...chosenRevision(), extractionSchemaId: '51000000-0000-4000-8003-000000000002',
+      schemaRevisionId: appendedRevisionId, recordDescription: 'Another template.' }
+    const revisions = [other, chosenRevision()]
+    const starts: string[] = []
+    const onSelectTemplate = vi.fn()
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/batch-extractions' && init?.method === 'POST') starts.push(String(init.body))
+      if (url.startsWith('/api/batch-extractions?')) return response({ batchExtractions: [] })
+      if (url.startsWith('/api/batch-schema-suggestions?')) return response({ batchSchemaSuggestions: [] })
+      if (url.startsWith('/api/extraction-schemas?')) return response({ extractionSchemas: revisions.map(revision => ({
+        extractionSchemaId: revision.extractionSchemaId, createdAt: revision.createdAt,
+        name: revision === other ? 'Other' : 'Places',
+        currentRevision: { schemaRevisionId: revision.schemaRevisionId, revisionNumber: revision.revisionNumber,
+          origin: revision.origin, createdAt: revision.createdAt },
+      })) })
+      if (url.startsWith(`/api/schema-revisions/${appendedRevisionId}?`)) return response({ revision: other })
+      return chosenSchemaRead(url) ?? response({})
+    }))
+    const confirmation = Promise.withResolvers<boolean>()
+    const onConfirmBatchAction = vi.fn(() => confirmation.promise)
+    const props = { projectContextId, openBatchExtractionId: null, pilotSchemaRevisionId: null,
+      onNavigate: vi.fn(), sourceDocuments: documents, onSelectTemplate, onConfirmBatchAction }
+    const view = render(<BatchExtractionsPanel {...props} activeTemplateId={batch.extractionSchemaId}
+      summary={pilotSummary({ phase: 'pilot' })} guidedRequest={kind === 'pilot' ? 'pilot' : null} />)
+    if (kind === 'custom') fireEvent.click(screen.getByRole('button', { name: 'Custom Batch Extraction' }))
+    expect(await screen.findByText('One place record.')).toBeVisible()
+    expect(screen.getByLabelText('Extraction Template')).toHaveValue(batch.extractionSchemaId)
+    const start = screen.getByRole('button', { name: 'Run 2 Source Documents' })
+    await waitFor(() => expect(start).toBeEnabled())
+    fireEvent.click(start)
+    await waitFor(() => expect(onConfirmBatchAction).toHaveBeenCalledTimes(1))
+    view.rerender(<BatchExtractionsPanel {...props} activeTemplateId={other.extractionSchemaId}
+      summary={pilotSummary({ currentSchemaRevisionId: appendedRevisionId })} />)
+    if (kind === 'pilot') {
+      // Even returning to the same template cannot revive the old confirmation.
+      view.rerender(<BatchExtractionsPanel {...props} activeTemplateId={batch.extractionSchemaId}
+        summary={pilotSummary({ phase: 'pilot' })} />)
+    }
+    await act(async () => { confirmation.resolve(true) })
+    expect(starts).toEqual([])
+    if (kind === 'pilot') {
+      expect(screen.getByRole('button', { name: 'Run 2 Source Documents' })).toBeEnabled()
+      view.rerender(<BatchExtractionsPanel {...props} activeTemplateId={other.extractionSchemaId}
+        summary={pilotSummary({ currentSchemaRevisionId: appendedRevisionId })} />)
+    }
+    expect(await screen.findByText(/The active template changed/)).toBeVisible()
+    const run = screen.getByRole('button', { name: 'Run 2 Source Documents' })
+    expect(run).toBeDisabled()
+    fireEvent.click(run)
+    expect(starts).toEqual([])
+    if (kind === 'custom') {
+      fireEvent.change(screen.getByLabelText('Extraction Template'), { target: { value: other.extractionSchemaId } })
+      expect(onSelectTemplate).toHaveBeenCalledWith(other.extractionSchemaId)
+      expect(await screen.findByText('Another template.')).toBeVisible()
+      expect(screen.queryByText(/The active template changed/)).not.toBeInTheDocument()
+    }
+  })
+
   it('reads the latest saved revision before reopening a template after switching', async () => {
     const otherSchemaId = '51000000-0000-4000-8003-000000000002'
     const otherRevisionId = '51000000-0000-4000-8004-000000000003'
@@ -677,11 +737,12 @@ describe('BatchExtractionsPanel', () => {
     expect(screen.queryByText(/Skip/)).not.toBeInTheDocument()
   })
 
-  function stubPilotPreparation() {
+  function stubPilotPreparation(open?: () => Promise<Response>) {
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input)
+        if (open && url === '/api/batch-extractions' && init?.method === 'POST') return open()
         if (url.startsWith('/api/batch-extractions?'))
           return response({ batchExtractions: [] })
         if (url.startsWith('/api/batch-schema-suggestions?'))
@@ -708,6 +769,27 @@ describe('BatchExtractionsPanel', () => {
       }),
     )
   }
+
+  it.each(['confirmation', 'admission'])('keeps the new document selection across a pending %s', async phase => {
+    const confirmation = Promise.withResolvers<boolean>()
+    const reply = Promise.withResolvers<Response>()
+    const confirm = vi.fn(() => phase === 'confirmation' ? confirmation.promise : Promise.resolve(true))
+    const open = vi.fn(() => reply.promise)
+    stubPilotPreparation(open)
+    const onNavigate = vi.fn()
+    render(<BatchExtractionsPanel projectContextId={projectContextId} sourceDocuments={documents} onNavigate={onNavigate}
+      openBatchExtractionId={null} pilotSchemaRevisionId={schemaRevisionId} onConfirmBatchAction={confirm} />)
+    fireEvent.click(await enabledRun('Run 2 Source Documents'))
+    await waitFor(() => expect(phase === 'confirmation' ? confirm : open).toHaveBeenCalledTimes(1))
+    fireEvent.click(screen.getByText('Failed.pdf').closest('label')!.querySelector('input')!)
+    await act(async () => {
+      confirmation.resolve(true)
+      reply.resolve(response({ batchExtraction: batch, disposition: 'created' }))
+    })
+    expect(open).toHaveBeenCalledTimes(phase === 'confirmation' ? 0 : 1)
+    expect(await enabledRun('Run 1 Source Document')).toBeVisible()
+    expect(onNavigate).not.toHaveBeenCalled()
+  })
 
   it("an approved template's hand-off opens the pilot preparation once the Source Documents have loaded", async () => {
     stubPilotPreparation()
@@ -2693,6 +2775,48 @@ it('the project status\'s extract ticks only the documents the approved revision
     guidedRequest="batch" onGuidedRequestHandled={() => {}} onNavigate={() => {}} />)
   expect(await screen.findByText(/This template is approved for batch extraction/)).toBeVisible()
   expect(screen.getByText('1 selected')).toBeInTheDocument()
+})
+
+it('selects only the reprocessed PDF and distinguishes the original batch from a fresh run of both PDFs', async () => {
+  const listed = { ...batch, trial: false, members: batch.members.map(member => publishedMember(member, { currentReview: reviewed })) }
+  const sources = documents.map((document, index) => ({
+    ...document, sourceRepresentationRevisionId: index ? batch.members[index]!.sourceRepresentationRevisionId : '51000000-0000-4000-8002-000000000022',
+  }))
+  const starts: unknown[] = []
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.startsWith('/api/batch-extractions?')) return response({ batchExtractions: [listed] })
+    if (url.startsWith('/api/batch-schema-suggestions?')) return response({ batchSchemaSuggestions: [] })
+    if (url.startsWith('/api/extraction-schemas?')) return response({
+      extractionSchemas: [{
+        extractionSchemaId: batch.extractionSchemaId, name: 'Places', createdAt: batch.createdAt,
+        currentRevision: { schemaRevisionId, revisionNumber: 1, origin: 'researcher-edit', createdAt: batch.createdAt },
+      }],
+    })
+    if (url === '/api/batch-extractions' && init?.method === 'POST') {
+      starts.push(JSON.parse(String(init.body)))
+      return response({ batchExtraction: listed, disposition: 'created' })
+    }
+    const chosen = chosenSchemaRead(url, { ...chosenRevision(), stabilisedAt: '2026-08-14T12:00:00.000Z' })
+    if (chosen) return chosen
+    throw new Error(`Unexpected request: ${url}`)
+  }))
+  const common = { projectContextId, sourceDocuments: sources, pilotSchemaRevisionId: null, onNavigate: () => {} }
+  const view = render(<BatchExtractionsPanel {...common} openBatchExtractionId={null} guidedRequest="batch"
+    summary={pilotSummary({ phase: 'batch', schemaStabilised: true, pendingExtractionSourceDocumentCount: 1 })} />)
+  expect(await screen.findByText(/This template is approved for batch extraction/)).toBeVisible()
+  expect(screen.getByRole('checkbox', { name: /Failed.pdf/ })).toBeChecked()
+  expect(screen.getByRole('checkbox', { name: /Cancelled.pdf/ })).not.toBeChecked()
+  expect(screen.getAllByText('Reviewed under this Revision')).toHaveLength(1)
+  view.unmount()
+  render(<BatchExtractionsPanel {...common} openBatchExtractionId={batchExtractionId} />)
+  const notice = await screen.findByText(/This batch uses earlier PDF readings/)
+  expect(notice).toHaveTextContent('earlier PDF readings for Failed.pdf.')
+  expect(notice).toHaveTextContent('Run again processes all 2 documents')
+  expect(starts).toHaveLength(0)
+  fireEvent.click(await enabledRun('Run again'))
+  await waitFor(() => expect(starts).toHaveLength(1))
+  expect(starts[0]).toMatchObject({ force: true, sourceDocumentIds: [failedDocumentId, cancelledDocumentId] })
 })
 
 it('the project status\'s review opens the batch\'s review grid (ADR 0041)', async () => {

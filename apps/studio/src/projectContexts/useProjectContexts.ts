@@ -33,6 +33,7 @@ export type WriteResult = Promise<ProjectContextFailure | null>
 export type ProjectContextsValue = {
   /** Pinned first, then in the listing's own order. */
   projects: ProjectContext[]
+  selectTemplate?: (projectContextId: string, id: string | null) => void
   /** Pinned Project Context IDs, kept in this browser. */
   pinned: ReadonlySet<string>
   togglePin: (projectContextId: string) => void

@@ -7,8 +7,10 @@ import { basename, join, resolve, win32 } from 'node:path'
 import type { ParsedDocument } from 'extraction/parsed-document'
 import { keiExpManifestSchema, keiExpPageSchema, parsedDocumentFromKeiExp } from '../../studio/api/_kei_exp.ts'
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract.ts'
-import { assertSchemaDefinitionSize } from './definition.ts'
+import { assertCalculationScope, assertSchemaDefinitionSize } from './definition.ts'
+import { savedSchemaDefinitionSchema } from 'extraction/schema'
 import type { Inputs, Queue } from './queue.ts'
+import { reindexSurvivingBatches } from './batch-identity.ts'
 import type { OcrModel } from './models.ts'
 import type { PageCounter } from './pdf-page-count.ts'
 
@@ -19,6 +21,10 @@ export type Source = {
   createdAt: string; pageCount: number
   generation: string; digest: string; info: Record<string, unknown>; runDir: string; pdf: string
 }
+export function hasIncompletePages(pages: unknown): boolean {
+  return Array.isArray(pages) && pages.length > 0
+}
+
 export function normalizeSourceLayout(layout?: string | null): SourceLayout {
   if (layout == null || layout === 'single' || layout === 'pages') return 'single'
   if (layout === 'spread' || layout === 'spreads') return 'spread'
@@ -332,19 +338,33 @@ export class Library {
       }
       db.prepare('DELETE FROM job WHERE project=?').run(id)
       if (!db.prepare('DELETE FROM project WHERE id=?').run(id).changes) throw Error('Unknown project')
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'").get())
+        db.prepare('DELETE FROM preference WHERE key=?').run('activeTemplate:' + id)
     })
     this.collect(false)
   }
 
-  deleteSourceDocument(projectId: string, sourceDocumentId: string) {
+  // Check ownership and import activity before interrupting any model calls. Compare the
+  // same set of jobs and source revisions under the write lock after the worker exits.
+  documentDeletionScope(projectId: string, sourceDocumentId: string) {
     const { db } = this.q
-    if (db.isTransaction || [...this.parsing.values()].some(entry => entry.documentId === sourceDocumentId)) {
-      throw Error('document_busy')
-    }
+    if (!db.prepare('SELECT 1 FROM project WHERE id=?').get(projectId)) throw Error('Unknown project')
+    if (!db.prepare('SELECT 1 FROM document WHERE id=? AND projectId=?').get(sourceDocumentId, projectId))
+      throw Error('Invalid source')
+    if ([...this.parsing.values()].some(entry => entry.documentId === sourceDocumentId) ||
+      (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_ingestion'").get() &&
+        db.prepare("SELECT 1 FROM source_ingestion WHERE projectId=? AND sourceDocumentId=? AND status IN ('queued','parsing') LIMIT 1")
+          .get(projectId, sourceDocumentId))) throw Error('document_busy')
+    return JSON.stringify(db.prepare(`SELECT sr.id, j.id AS job FROM source_revision sr
+      LEFT JOIN job j ON j.source=sr.id WHERE sr.documentId=? ORDER BY sr.ordinal, j.id`).all(sourceDocumentId))
+  }
+
+  deleteSourceDocument(projectId: string, sourceDocumentId: string, expectedScope?: string) {
+    const { db } = this.q
+    if (db.isTransaction) throw Error('document_busy')
     this.q.write(() => {
-      if (!db.prepare('SELECT 1 FROM project WHERE id=?').get(projectId)) throw Error('Unknown project')
-      const doc = db.prepare('SELECT id FROM document WHERE id=? AND projectId=?').get(sourceDocumentId, projectId)
-      if (!doc) throw Error('Invalid source')
+      const currentScope = this.documentDeletionScope(projectId, sourceDocumentId)
+      if (expectedScope !== undefined && expectedScope !== currentScope) throw Error('document_busy')
       const busyJob = db.prepare(`
         SELECT 1 FROM job j
         JOIN source_revision sr ON sr.id=j.source
@@ -352,13 +372,8 @@ export class Library {
         LIMIT 1
       `).get(sourceDocumentId)
       if (busyJob) throw Error('document_busy')
-      if (
-        db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_ingestion'").get() &&
-        db.prepare("SELECT 1 FROM source_ingestion WHERE projectId=? AND sourceDocumentId=? AND status IN ('queued','parsing') LIMIT 1")
-          .get(projectId, sourceDocumentId)
-      ) {
-        throw Error('document_busy')
-      }
+      const hasBatches = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='batch_extraction'").get()
+      if (hasBatches) reindexSurvivingBatches(db, projectId, sourceDocumentId)
       db.prepare(`
         DELETE FROM job
         WHERE project=? AND source IN (SELECT id FROM source_revision WHERE documentId=?)
@@ -370,7 +385,7 @@ export class Library {
       if (!db.prepare('DELETE FROM document WHERE id=? AND projectId=?').run(sourceDocumentId, projectId).changes) {
         throw Error('Invalid source')
       }
-      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='batch_extraction'").get()) {
+      if (hasBatches) {
         db.prepare(`
           DELETE FROM batch_extraction
           WHERE projectId=? AND NOT EXISTS (
@@ -454,20 +469,12 @@ export class Library {
     return { page, pageCount: files.manifest.page_count, markdown, complete }
   }
   documentMarkdown(sourceRevisionId: string): DocumentMarkdown {
-    const { files } = this.published(sourceRevisionId)
-    const pageCount = Number(files.manifest.page_count)
-    const parts: string[] = []
-    const pageSpans: SourcePageSpan[] = []
-    let byteOffset = 0
-    for (let pageNumber = 1; pageNumber <= pageCount; pageNumber++) {
-      const { markdown } = files.checkedPage(pageNumber)
-      if (typeof markdown !== 'string' || !markdown.isWellFormed()) throw Error('Invalid page')
-      pageSpans.push({ pageNumber, start: byteOffset })
-      parts.push(markdown)
-      byteOffset += Buffer.byteLength(markdown, 'utf8')
-      if (pageNumber < pageCount) byteOffset += 2 // '\n\n' separator in UTF-8
-    }
-    return { markdown: parts.join('\n\n'), pageSpans, pageCount }
+    // Use the viewer's evidence and UTF-8 byte offsets, including furniture that
+    // Docling omits from its own Markdown. Blank pages have no span.
+    const { document, markdown } = this.parsedDocument(sourceRevisionId)
+    const pageSpans = document.pages.flatMap(({ page_number, markdown_span }) =>
+      markdown_span ? [{ pageNumber: page_number, start: markdown_span.start }] : [])
+    return { markdown, pageSpans, pageCount: document.pages.length }
   }
   parsedDocument(sourceRevisionId: string): { document: ParsedDocument; markdown: string } {
     const { source, files } = this.published(sourceRevisionId)
@@ -581,6 +588,9 @@ export class Library {
       if (concurrent) return this.sourceRow(concurrent, true)
       const { generation, digest } = info
       const { hash: manifest, pageCount } = verifyWithMeta({ pdf: copy, runDir: run, generation, digest, sha256, info }, true)
+      // A first import may expose unread pages for recovery. A reread must not
+      // retire the current revision until every page has been verified.
+      if (prior && info.incompletePages?.length) throw Error('source_incomplete')
       const documentId = prior?.documentId ?? randomUUID()
       const createdAt = prior?.createdAt ?? new Date().toISOString()
       const pdf = join(this.root, 'pdfs', sha256 + '.pdf'), runDir = join(this.root, 'runs', id)
@@ -611,6 +621,8 @@ export class Library {
 
   saveSchema(projectId: string, definition: unknown): Schema {
     assertSchemaDefinitionSize(definition)
+    const parsed = savedSchemaDefinitionSchema.safeParse(definition)
+    if (parsed.success) assertCalculationScope(parsed.data)
     const id = randomUUID()
     const now = new Date().toISOString()
     this.q.write(() => {

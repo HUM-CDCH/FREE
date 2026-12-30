@@ -11,7 +11,7 @@ import {
   extractionSchemaResponseSchema,
   extractionSchemaWriteRequestSchema,
 } from '../shared/schemaRevision.contract.js'
-import { revisionDto } from './schema_revisions.js'
+import { assertDefinitionSize, revisionDto } from './schema_revisions.js'
 import {
   ApiError,
   boundedLimit,
@@ -45,8 +45,11 @@ export function createGetExtractionSchemas(
           'invalid_request',
           'projectContextId must be a canonical lowercase UUID.',
         )
+      const offset = url.searchParams.get('offset')
+      if (offset !== null && (!/^(?:0|[1-9]\d{0,9})$/.test(offset) || Number(offset) > 2_147_483_647))
+        throw new ApiError(422, 'invalid_request', 'offset must be a non-negative integer up to 2147483647.')
       const extractionSchemas = await store
-        .listExtractionSchemas(projectContextId, boundedLimit(url))
+        .listExtractionSchemas(projectContextId, boundedLimit(url), ...(offset ? [Number(offset)] : []))
         .catch((cause) => {
           throw persistenceUnavailable(cause)
         })
@@ -268,6 +271,7 @@ export function createPostExtractionSchema(
       if (!parsed.success)
         throw new ApiError(422, 'invalid_request', 'Extraction Schema request is invalid.')
       const { projectContextId, name, ...definition } = parsed.data
+      assertDefinitionSize({ ...definition, recordScope: null })
       const revision = await store
         .createExtractionSchema(projectContextId, definition, name)
         .catch((cause) => {

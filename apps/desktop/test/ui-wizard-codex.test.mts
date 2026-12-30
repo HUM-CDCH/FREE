@@ -21,7 +21,8 @@ registerHooks({
   },
 })
 
-const { destination, effectiveRoleSource, effectiveRoleTarget, explain, isCodexRuntimeUsable, isCodexTargetUnavailable, roleFallbackSource, Session } = await import('../ui/session.ts')
+const { destination, effectiveRoleSource, effectiveRoleTarget, explain, isCodexRuntimeUsable, isCodexTargetUnavailable, roleFallbackSource, pdfReadingSettings, Session } = await import('../ui/session.ts')
+const { createDesktopProjectApi } = await import('../ui/desktopProjectApi.ts')
 const {
   default: Connections,
   CodexAuthSection,
@@ -71,6 +72,7 @@ const {
 } = await import('../ui/SetupWizard.tsx')
 const {
   default: Models,
+  PdfReadingControls,
   componentStatus,
   downloadButtonLabel,
   ocrEngineOptions,
@@ -81,7 +83,7 @@ const { explainFallback } = await import('../src/hardware.ts')
 const { default: Project } = await import('../ui/Project.tsx')
 const { computeRunAvailability } = await import('../ui/Inspector.tsx')
 
-function makeInventory(overrides: Partial<Record<'layout' | 'surya' | 'ocr' | 'cuda', Partial<ComponentInventory>>> = {}): ComponentInventory[] {
+function makeInventory(overrides: Partial<Record<'layout' | 'surya' | 'ocr' | 'table' | 'cuda', Partial<ComponentInventory>>> = {}): ComponentInventory[] {
   const cuda = overrides.cuda
     ? {
         kind: 'cuda' as const,
@@ -277,7 +279,7 @@ test('Connections: controller helpers preserve selection on refresh, pick defaul
     { method: 'assign', params: { extract: 'conn-123', chat: 'conn-123', schema: 'conn-123', onlyIfUnset: ['chat', 'schema'] } },
   ])
 
-  // When chat is already assigned, saveAndAssignConnection preserves chat and assigns extract + unset schema.
+  // Template already follows Assistant. Adding an extraction connection must not split them.
   const partialCalls: Array<{ method: string; params: unknown }> = []
   await saveAndAssignConnection(
     async <T>(method: string, params: object = {}) => {
@@ -300,7 +302,7 @@ test('Connections: controller helpers preserve selection on refresh, pick defaul
   )
   assert.deepEqual(partialCalls[1], {
     method: 'assign',
-    params: { extract: 'conn-456', schema: 'conn-456', onlyIfUnset: ['schema'] },
+    params: { extract: 'conn-456' },
   })
 
   // fetchHttpModels discovers models from listModels IPC and falls back cleanly on error.
@@ -573,11 +575,10 @@ test('Connections: guided Codex auth states, copy/browser fallback, controllers,
   assert.match(mixedHtml, /System keychain/)
   assert.match(mixedHtml, /Session key missing/)
   assert.match(mixedHtml, /Restore session/)
-  // RoleAssignmentsSection displays effective fallback hints (Follows Extraction / Follows Chat) for unset roles.
-  assert.match(mixedHtml, /Follows Extraction/)
-  assert.equal(effectiveRoleSource(mixedState, 'chat').kind, 'extract')
-  assert.equal(effectiveRoleSource(mixedState, 'schema').kind, 'extract')
-  assert.equal(effectiveRoleTarget(mixedState, 'schema')?.id, '11111111-1111-4111-8111-111111111111')
+  assert.doesNotMatch(mixedHtml, /Follows Extraction/)
+  assert.equal(effectiveRoleSource(mixedState, 'chat').kind, 'none')
+  assert.equal(effectiveRoleSource(mixedState, 'schema').kind, 'none')
+  assert.equal(effectiveRoleTarget(mixedState, 'schema'), undefined)
 
   const chatAssignedState = makeWorkspace({
     connections: mixedState.connections,
@@ -616,6 +617,60 @@ test('Tesseract is an optional download for positioning, independent of the OCR 
   const panel = renderWithSession(React.createElement(Models), data)
   assert.match(panel, /Download Word highlights on scans · Tesseract 5/)
   assert.deepEqual(wizardDownloadItems(selected, [{ ...item, installed: true }]), [])
+})
+
+test('PDF reading uses installed models, keeps manual choices and names missing components', () => {
+  const installed = { installed: true }
+  const ws = makeWorkspace({ modelInventory: makeInventory({ layout: installed, surya: installed, table: installed }) })
+  const render = (reading: ReturnType<typeof pdfReadingSettings>) =>
+    renderToStaticMarkup(React.createElement(PdfReadingControls, {
+      inventory: ws.modelInventory, reading, onModelChange: () => {}, onOcrChange: () => {},
+    }))
+  const enabled = pdfReadingSettings(ws)
+  assert.deepEqual(enabled, { ocr: true, ocrModel: 'surya', missing: [] })
+  assert.match(render(enabled), /type="checkbox"[^>]*checked/)
+  assert.doesNotMatch(render(enabled), /role="status"/)
+  assert.equal(pdfReadingSettings(ws, 'surya', false).ocr, false)
+
+  ws.modelInventory = makeInventory({ layout: installed, ocr: installed })
+  ws.preferences.ocrModelChosen = true
+  const unavailable = pdfReadingSettings(ws)
+  assert.equal(unavailable.ocr, false)
+  assert.equal(unavailable.ocrModel, 'surya')
+  assert.match(render(unavailable), /role="status"[^>]*>[^<]*Surya 2, TableFormer/)
+  assert.doesNotMatch(render(unavailable), /type="checkbox"[^>]*checked/)
+  assert.match(render(unavailable), /Granite Docling v2 2B/)
+  assert.equal(pdfReadingSettings(ws, 'granite_docling_v2_2b').ocr, true)
+  ws.preferences.ocrModel = 'granite_docling_v2_2b'
+  assert.equal(pdfReadingSettings(ws).ocr, true)
+  ws.modelInventory = makeInventory({ ocr: { partialBytes: 123 } })
+  assert.deepEqual(pdfReadingSettings(ws).missing, ['Layout (required)', 'Granite Docling v2 2B', 'TableFormer'])
+  assert.equal(pdfReadingSettings(ws).ocr, false)
+  ws.modelInventory = makeInventory({ layout: installed, ocr: installed, table: installed })
+  assert.equal(pdfReadingSettings(ws).ocr, true)
+  assert.equal(pdfReadingSettings(ws, ws.preferences.ocrModel, false).ocr, false)
+})
+
+test('project rereads use the available saved engine unless the researcher opted out', async () => {
+  const ws = makeWorkspace({ modelInventory: makeInventory({ ocr: { installed: true } }) })
+  ws.preferences.ocrModel = 'granite_docling_v2_2b'
+  const requests: Record<string, unknown>[] = []
+  let optOut = false
+  const api = createDesktopProjectApi(async (method, params) => {
+    assert.equal(method, 'reprocess')
+    requests.push(params)
+    return { documentId: 'd', id: 'next', revisionNumber: 2 } as never
+  }, {
+    getWorkspace: () => ws,
+    getReprocessDefaults: () => optOut ? { ocr: false, ocrModel: 'granite_docling_v2_2b' } : undefined,
+  })
+  const input = { expectedRepresentationId: 'current', requestKey: 'key', layout: 'pages' as const }
+  await api.reprocessSourceDocument('p', 'd', input)
+  optOut = true
+  await api.reprocessSourceDocument('p', 'd', { ...input, requestKey: 'new-key' })
+  assert.deepEqual(requests.map(({ ocr, ocrModel }) => [ocr, ocrModel]), [
+    [true, 'granite_docling_v2_2b'], [false, 'granite_docling_v2_2b'],
+  ])
 })
 
 test('TableFormer and local review models require an explicit choice separate from layout and OCR', () => {
@@ -1133,7 +1188,6 @@ test('App, Template, and session helpers handle wizard auto-open, OCR preference
       activeDocumentId: 'doc-1',
       openDocument: () => {},
       onOpenTemplate: () => {},
-      onRunBatch: async () => {},
       onHome: () => {},
       onImport: () => {},
       onReprocess: () => {},
@@ -2177,7 +2231,7 @@ test('Round 3 LOW #21: in-flight HTTP model discovery never overwrites a model I
 })
 
 test('Round 4 LOW #19 & #20: changing API key invalidates in-flight HTTP discovery and role selectors label fallback accurately instead of None', async () => {
-  // LOW #20: With explicit Chat & Extraction assigned, clearing Chat inherits Extraction ("Follows Extraction"), NEVER "None".
+  // Clearing Chat removes the Assistant assignment.
   const targetA = {
     id: 'conn-chat',
     provider: 'openai' as const,
@@ -2196,13 +2250,12 @@ test('Round 4 LOW #19 & #20: changing API key invalidates in-flight HTTP discove
     connections: [targetA, targetB],
     roles: { chat: targetA, extract: targetB, schema: targetA },
   })
-  assert.equal(roleFallbackSource(wsAssigned, 'chat').kind, 'extract')
+  assert.equal(roleFallbackSource(wsAssigned, 'chat').kind, 'none')
   assert.equal(roleFallbackSource(wsAssigned, 'schema').kind, 'chat')
   assert.equal(roleFallbackSource(wsAssigned, 'extract').kind, 'none')
 
   const rolesMarkup = renderWithSession(React.createElement(RoleAssignmentsSection), wsAssigned)
-  // Chat select empty option MUST say "Follows Extraction", Template suggestions says "Follows Chat", Extraction says "None".
-  assert.match(rolesMarkup, /aria-label="Chat"[^>]*><option value="">Follows Extraction<\/option>/)
+  assert.match(rolesMarkup, /aria-label="Chat"[^>]*><option value="">None<\/option>/)
   assert.match(rolesMarkup, /aria-label="Template suggestions"[^>]*><option value="">Follows Chat<\/option>/)
   assert.match(rolesMarkup, /aria-label="Extraction"[^>]*><option value="">None<\/option>/)
 

@@ -32,9 +32,6 @@ function whereText(where: ChatWhere): string {
 
 export const CHAT_INTENT_INSTRUCTIONS =
   'Classify the researcher\'s chat message. Return only one JSON object, with no Markdown fences or commentary.'
-/** Read when nothing else is: a message is a change to the template, or before it an instruction, as it always was. */
-export const CHAT_INTENT_FALLBACK: ClassifiedMessage = { intent: 'edit', focus: null }
-
 /** The classification request: one fixed list of intents, whatever the state; no document, no schema. */
 export function chatIntentPrompt({ message, history, offer, where }: ChatMessageToClassify): string {
   const conversation = chatHistoryText(history)

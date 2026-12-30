@@ -495,3 +495,111 @@ def test_unrecovered_leaf_after_halving_is_emitted_for_retry(tmp_path: Path):
     assert bad_leaf_key is not None and ok_child_key is not None
     assert bad_leaf_key in state["truncated"]
     assert ok_child_key not in state["truncated"]
+
+
+def test_bounded_article_overlaps_one_passage_and_resumes_only_the_unpaid_window(tmp_path):
+    reader = _load_reader()
+    inputs = _make_fixture(tmp_path, [
+        f"part-{n} " + ("Title: Atlante. " if n == 0 else "") + "." * 900 for n in range(5)
+    ])
+    inputs.update(replayKeyVersion=3, reasoningTarget={**inputs["target"], "model": "reviewer"})
+    inputs["options"]["article"] = {
+        "context": "bounded", "context_tokens": 8192, "overlap_passages": 1, "grouping": "structural",
+        "grounding": "off", "document_overflow": "batches", "object_batches": "split",
+    }
+    first, second = reader.step(inputs, tmp_path, {}, article_concurrency=2)["pending"]
+    for request in (first, second):
+        assert request["stage"] == "record" and request["budget"]["context"] == 8192
+    assert "part-0" in first["user"] and "part-0" not in second["user"]
+    assert "part-2" in first["user"] and "part-2" in second["user"]
+    assert "part-4" not in first["user"] and "part-4" in second["user"]
+
+    paid = {first["key"]: _reply_ok(first)}
+    partial = _load_reader().step(inputs, tmp_path, paid)
+    assert not partial["done"] and partial["pending"] == [second]
+    assert not partial["snapshot"]["coverage"]["processingComplete"]
+    paid[second["key"]] = _reply_ok(second)
+    state = reader.step(inputs, tmp_path, paid)
+    check, = state["pending"]
+    assert check["stage"] == "arbitration" and check["role"] == "reasoning"
+    paid[check["key"]] = _reply_ok(check)
+    complete = _load_reader().step(inputs, tmp_path, {}, prior_answers=paid, article_concurrency=2)
+    assert complete["done"] and not complete["pending"]
+    assert complete["snapshot"]["coverage"]["processingComplete"]
+    assert complete["snapshot"]["records"] == [{"title": "Atlante"}]
+
+
+@pytest.mark.parametrize("method", [
+    {"context": "bounded", "context_tokens": 8192, "overlap_passages": 1,
+     "grouping": "structural", "grounding": "quoted", "evidence_policy": "schema"},
+    {"grounding": "quoted", "grounding_overflow": "windows"},
+    {"grounding": "spans", "evidence_policy": "schema", "grounding_overflow": "windows"},
+    {"grounding": "semantic", "rendering": "structured"},
+    {"grounding": "off"},
+])
+def test_article_standard_methods_keep_evidence_and_resume_without_rebilling(tmp_path, method):
+    reader = _load_reader()
+    inputs = _make_fixture(tmp_path, ["Title: Atlante.", "Edition 1924."])
+    inputs.update(replayKeyVersion=3, reasoningTarget={**inputs["target"], "model": "reviewer"})
+    inputs["options"]["article"] = {"document_overflow": "batches", "object_batches": "split", **method}
+    original = canonical_json(inputs["options"])
+    first, = reader.step(inputs, tmp_path, {})["pending"]
+    assert (first["stage"], first["role"]) == ("record", "fields")
+    assert set(first["schema"]["properties"]) == {"title"}
+    assert ('<block id="p1_s0"' in first["user"]) == (method.get("rendering") == "structured")
+    answers = {first["key"]: _reply_ok(first)}
+    state = reader.step(inputs, tmp_path, answers)
+    if method["grounding"] == "off":
+        assert state["done"] and not state["pending"]
+    else:
+        verify, = state["pending"]
+        assert (verify["stage"], verify["role"]) == ("grounding", "reasoning")
+        # A fresh process reconstructs exactly the outstanding verification from
+        # the committed field response, even if the worker width changes.
+        assert _load_reader().step(inputs, tmp_path, {}, prior_answers=answers,
+                                   article_concurrency=2)["pending"] == [verify]
+        if method["grounding"] == "semantic":
+            answers[verify["key"]] = _reply_ok(verify)
+        else:
+            body = {"label": "E1", "attribution": True}
+            if method["grounding"] == "quoted":
+                body["quote"] = "Atlante"
+            answers[verify["key"]] = {"text": json.dumps({"C1": body}), "inputTokens": 80, "outputTokens": 30}
+        state = reader.step(inputs, tmp_path, answers)
+    assert state["done"] and not state["pending"]
+    snapshot = state["snapshot"]
+    assert snapshot["coverage"]["processingComplete"] and snapshot["records"] == [{"title": "Atlante"}]
+    value, = snapshot["values"]
+    assert value["modelValue"] == "Atlante"
+    if method["grounding"] == "off":
+        assert value["grounding"] == "ungrounded" and value["evidence"] == []
+    else:
+        link, = value["evidence"]
+        assert value["grounding"] == "grounded" and link["anchorId"] == "a_p1_s0"
+        assert link["producer"]["page"] == 1
+        assert link["producer"]["location"] == {
+            "raw": "Atlante", "spans": [{"segment": "p1_s0", "start": 7, "end": 14}],
+        }
+    replay = _load_reader().step(inputs, tmp_path, {}, prior_answers=answers)
+    assert replay["done"] and replay["snapshot"] == snapshot and not replay["pending"]
+    assert canonical_json(inputs["options"]) == original
+    # Method changes invalidate even a byte-identical value prompt.
+    updated = {**inputs["options"]["article"], "grounding": "off" if method["grounding"] != "off" else "quoted"}
+    updated.pop("evidence_policy", None)
+    updated.pop("grounding_overflow", None)
+    inputs["options"]["article"] = updated
+    next_call, = reader.step(inputs, tmp_path, {}, prior_answers=answers)["pending"]
+    assert next_call["stage"] == "record" and next_call["key"] not in answers
+
+
+@pytest.mark.parametrize("invalid", [
+    {"reading": "source_batch"}, {"reading": "source_spans", "rendering": "structured"},
+    {"reading": "source_spans", "context": "bounded"}, {"batches_version": 2},
+    {"row_blocks": "auto"}, {"form_layout": "spatial"}, {"reply_budget": "context"},
+    {"field_localization": "sections"}, {"field_localization": "sections", "allow_partial_localization": True},
+])
+def test_article_standard_methods_reject_mixed_reader_pins_and_experimental_flags(tmp_path, invalid):
+    inputs = _make_fixture(tmp_path, ["Title: Atlante."])
+    inputs["options"]["article"] = {"document_overflow": "batches", **invalid}
+    with pytest.raises(ValueError, match="unsupported_reader"):
+        _load_reader().step(inputs, tmp_path, {})

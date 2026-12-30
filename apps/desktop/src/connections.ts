@@ -7,7 +7,7 @@ import {
   type ProviderKind,
   type Route,
 } from '../../studio/shared/modelConfig.contract.ts'
-import { isCliProvider, PROVIDER_LABELS, type HttpProviderKind } from '../../studio/shared/providerCatalog.ts'
+import { isCliProvider, PROVIDER_LABELS, supportsReasoning, type HttpProviderKind } from '../../studio/shared/providerCatalog.ts'
 import type { Queue } from './queue.ts'
 import {
   PROVIDER_CLI_BASE_URLS,
@@ -317,7 +317,12 @@ CREATE TABLE IF NOT EXISTS route(
   FOREIGN KEY(profile,connectionId) REFERENCES connection(profile,id)
 ) STRICT;`
 
+export function assertReasoningTarget(target: Pick<Target, 'provider' | 'model'>) {
+  if (!supportsReasoning(target.provider, target.model)) throw Error('reasoning_model_required')
+}
+
 const PASSTHROUGH_STORAGE_ERRORS = new Set([
+  'reasoning_model_required',
   'invalid_connection',
   'connection_changed',
   'connection_missing',
@@ -428,7 +433,7 @@ export function httpBaseUrl(input: { providerId: string; baseUrl?: string | null
 
 export function effectiveRolesOf(roles: Partial<Record<Role, Target | undefined>>): Record<Role, string | null> {
   const extract = roles.extract
-  const chat = roles.chat ?? extract
+  const chat = roles.chat
   const schema = roles.schema ?? chat
   return {
     chat: chat?.id ?? null,
@@ -1593,7 +1598,9 @@ export class Connections {
       if ('chat' in parsed.data && (!onlyIfUnsetSet.has('chat') || liveBefore.interaction === null)) {
         setRole('interaction', parsed.data.chat ?? null)
       }
-      if ('schema' in parsed.data && (!onlyIfUnsetSet.has('schema') || liveBefore.schemaSuggestion === null)) {
+      // An unset Template route follows Assistant. Concurrent Setup must preserve that choice too.
+      if ('schema' in parsed.data && (!onlyIfUnsetSet.has('schema') ||
+        (liveBefore.schemaSuggestion === null && liveBefore.interaction === null))) {
         setRole('schemaSuggestion', parsed.data.schema ?? null)
       }
       if (
@@ -1613,6 +1620,8 @@ export class Connections {
         if (!hasSeparateReasoning || options?.replaceSeparateReasoning === true) {
           setRole('reasoning', extractId)
         }
+        const reasoning = this.effectiveRouteTarget('reasoning')
+        if (reasoning) assertReasoningTarget(reasoning)
       }
       if (options?.validatePlannedRoutes) {
         const finalRoutes = this.listRoutes()
@@ -1658,8 +1667,8 @@ export class Connections {
     if (!routeRoleSchema.safeParse(roleName).success) throw Error('invalid_connection')
     if (roleName === 'fields') return this.routeTarget('fields')
     if (roleName === 'reasoning') return this.routeTarget('reasoning') ?? this.routeTarget('fields')
-    if (roleName === 'interaction') return this.routeTarget('interaction') ?? this.routeTarget('fields')
-    return this.routeTarget('schemaSuggestion') ?? this.routeTarget('interaction') ?? this.routeTarget('fields')
+    if (roleName === 'interaction') return this.routeTarget('interaction')
+    return this.routeTarget('schemaSuggestion') ?? this.routeTarget('interaction')
   }
 
   current(name: Role): Target | undefined {
@@ -1979,6 +1988,12 @@ export class Connections {
         }
         plannedRoutes.push(rec)
         plannedRouteByRole[roleName] = rec
+      }
+
+      const reasoning = plannedRouteByRole.reasoning ?? plannedRouteByRole.fields
+      if (reasoning) {
+        const provider = plannedById.get(reasoning.connectionId)!.provider
+        assertReasoningTarget({ provider, model: reasoning.modelId })
       }
 
       // P4R3-7: Freshly screen all submitted names, raw/canonical URLs, and route modelIds against

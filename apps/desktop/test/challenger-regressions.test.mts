@@ -425,7 +425,7 @@ test('Preparation & Workspace: batch validation, read-only/junction removal, ver
   corrVault.close()
 })
 
-test('Surya 2 Python parity & boundary checks: SURYA_FILES parity, 192 vs 144 DPI check_render_size, malformed HTML', async (t) => {
+test('Surya 2 Python parity & boundary checks: SURYA_FILES parity, 250 DPI OCR render guards, malformed HTML', async (t) => {
   if (!existsSync(pythonExe)) {
     t.skip(`Desktop Python venv not found at ${pythonExe}`)
     return
@@ -442,7 +442,7 @@ import pdf
 assert pdf.SURYA_REPO == sys.argv[1]
 assert list(pdf.SURYA_FILES) == json.loads(sys.argv[2])
 
-# 6000x6000 pt fits 144 DPI (144M px) but exceeds MAX_RENDER_PIXELS at 192 DPI (256M px)
+# 6000x6000 pt fits 144 DPI (144M px) but exceeds MAX_RENDER_PIXELS at 250 DPI (434M px)
 with tempfile.TemporaryDirectory() as d:
     base = Path(d)
     p = base / "big.pdf"
@@ -466,18 +466,15 @@ with tempfile.TemporaryDirectory() as d:
     # The blank page follows the scanned path. Stop at crop planning, before
     # decoding the synthetic weights or rendering the large page.
     with patch.object(pdf, "_plan_scanned_crops", side_effect=AssertionError("reached_planner")) as planner:
-        try:
-            pdf.convert(p, base / "r1", ocr=True, local=local, ocr_model="surya")
-            raise AssertionError("expected ConversionError at 192 DPI")
-        except ConversionError:
-            planner.assert_not_called()
-        try:
-            pdf.convert(p, base / "r2", ocr=True, local=local, ocr_model="granite_docling_v2_2b")
-            raise AssertionError("expected reached_planner")
-        except AssertionError as e:
-            assert str(e) == "reached_planner"
-        planner.assert_called_once()
-        assert planner.call_args.args[2] == 144
+        for model in ("surya", "granite_docling_v2_2b"):
+            try:
+                pdf.convert(p, base / model, ocr=True, local=local, ocr_model=model)
+                raise AssertionError("expected ConversionError at 250 DPI")
+            except ConversionError:
+                planner.assert_not_called()
+        with patch.object(pdf, "_convert_scanned", return_value={}) as native:
+            pdf.convert(p, base / "native", ocr=False, local=local)
+            assert native.call_args.kwargs["ocr_dpi"] == 144
 
 nested = pdf._parse_surya_full_page_html(
     '<div data-label="Text" data-bbox="10 10 500 500"><p data-bbox="1 2 3 4" data-label="X">Ok</p></div>'

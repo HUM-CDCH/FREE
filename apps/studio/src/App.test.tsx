@@ -73,8 +73,14 @@ const saved = vi.hoisted(() => ({
   state: {
     status: 'ready',
     config: {
-      connections: [],
-      routes: { schemaSuggestion: null, interaction: null },
+      connections: [{
+        id: '51000000-0000-4000-8009-0000000000c1', name: 'Lab', provider: 'vllm',
+        baseUrl: 'https://example.invalid/v1', hasKey: false,
+      }],
+      routes: {
+        schemaSuggestion: { connectionId: '51000000-0000-4000-8009-0000000000c1', modelId: 'template-model' },
+        interaction: { connectionId: '51000000-0000-4000-8009-0000000000c1', modelId: 'assistant-model' },
+      },
       extractionModels: {},
       ingestionModels: {},
       extractionSettings: {},
@@ -403,13 +409,14 @@ describe('reopened Source Document workspace', () => {
       return { latestExtractions: reviewed, reviewedExtractions: reviewed, newestExtractionIds: members.map((each) => each.extractionId) }
     }
     /** The workspace in its project, with the project's Batch Extractions and every batch it opens recorded. */
-    async function renderInProject(projectSummary: ReturnType<typeof summary>, batches: ReturnType<typeof batch>[], overrides: Partial<DocumentWorkspaceProps> = {}) {
+    async function renderInProject(projectSummary: ReturnType<typeof summary>, batches: ReturnType<typeof batch>[], overrides: Partial<DocumentWorkspaceProps> = {}, replay = false) {
       const opened: Array<Record<string, unknown>> = []
       vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
         const url = String(input)
         if (url === '/api/batch-extractions' && init?.method === 'POST') {
           const body = JSON.parse(String(init.body)) as { sourceDocumentIds: string[] }
           opened.push(body)
+          if (replay) return Promise.resolve(Response.json({ batchExtraction: batch(body.sourceDocumentIds.map(id => member(id))), disposition: 'replayed' }))
           return Promise.resolve(Response.json({ batchExtraction: batch(body.sourceDocumentIds.map((id) => ({ ...member(id), completed: false, executionStatus: 'QUEUED' }))), disposition: 'created' }, { status: 201 }))
         }
         if (url.startsWith('/api/batch-extractions?')) return Promise.resolve(Response.json({ batchExtractions: batches, ...projectRead(batches) }))
@@ -438,6 +445,17 @@ describe('reopened Source Document workspace', () => {
       expect(onNavigate).toHaveBeenCalledWith({ kind: 'document', projectContextId: reopened.projectContextId, sourceDocumentId: here,
         extractionId: member(here).extractionId, fromBatchExtractionId: '51000000-0000-4000-8007-000000000001' })
       expect(refresh).toHaveBeenCalled()
+    })
+
+    it('opens the saved batch on a chat replay so its original readings and Run again remain visible', async () => {
+      const { opened, onNavigate } = await renderInProject(summary(), [], { fromSchemaBuilder: true }, true)
+      const step = await screen.findByRole('region', { name: 'Try template on a few documents' })
+      fireEvent.click(within(step).getByRole('button', { name: 'Try on 3 documents' }))
+      await waitFor(() => expect(onNavigate).toHaveBeenCalledWith({
+        kind: 'project', projectContextId: reopened.projectContextId, tab: 'extractions', batchExtractionId: batch([]).batchExtractionId,
+      }))
+      expect(opened).toHaveLength(1)
+      expect(opened[0]).not.toHaveProperty('force')
     })
 
     it('runs the documents ticked when a chat message asks to extract, as a pilot before the approval', async () => {
@@ -650,6 +668,48 @@ describe('reopened Source Document workspace', () => {
     expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeEnabled()
   }, 6_000)
 
+  it.each(['COMPLETED', 'PAUSED'] as const)('keeps a different template’s %s extraction out of the selected template’s results', async (status) => {
+    const newest = { ...reopened.persistedExtraction!, executionStatus: status,
+      extractionSchema: { ...reopened.persistedExtraction!.extractionSchema, extractionSchemaId: '51000000-0000-4000-8005-000000000022' } }
+    const onOpenExtraction = vi.fn()
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = String(input)
+      return Promise.resolve(durableRead(url, status) ??
+        (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning')))
+    }))
+    render(<DocumentWorkspace {...reopened} onOpenExtraction={onOpenExtraction} persistedExtraction={null} newestExtraction={newest} />)
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    if (status === 'PAUSED') {
+      fireEvent.click(await screen.findByRole('button', { name: 'Open other extraction' }))
+      expect(onOpenExtraction).toHaveBeenCalledWith(newest.extractionId)
+      expect(screen.queryByRole('button', { name: 'Resume extraction' })).not.toBeInTheDocument()
+    } else {
+      expect(screen.getByRole('button', { name: 'Run extraction' })).toBeEnabled()
+    }
+    openRailView('Results')
+    expect(screen.queryByText('Elmbrooke')).not.toBeInTheDocument()
+  })
+
+  it('opens the newest extraction of this template from history while a different one is paused', async () => {
+    const latestA = '51000000-0000-4000-8006-000000000075'
+    const latestB = { ...reopened.persistedExtraction!, executionStatus: 'PAUSED' as const,
+      extractionId: '51000000-0000-4000-8006-000000000076',
+      extractionSchema: { ...reopened.persistedExtraction!.extractionSchema, extractionSchemaId: '51000000-0000-4000-8005-000000000022' } }
+    const onOpenExtraction = vi.fn()
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = String(input)
+      return Promise.resolve(durableRead(url, url.includes(latestB.extractionId) ? 'PAUSED' : 'COMPLETED') ??
+        (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning')))
+    }))
+    render(<DocumentWorkspace {...reopened} onOpenExtraction={onOpenExtraction}
+      newestExtraction={latestB} newestTemplateExtractionId={latestA} />)
+    openRailView('Results')
+    fireEvent.click(await screen.findByRole('button', { name: 'Open latest' }))
+    expect(onOpenExtraction).toHaveBeenLastCalledWith(latestA)
+    fireEvent.click(await screen.findByRole('button', { name: 'Open other extraction' }))
+    expect(onOpenExtraction).toHaveBeenLastCalledWith(latestB.extractionId)
+  })
+
   it.each(['PAUSED', 'FAILED', 'PAUSING', 'STOPPING'] as const)('disables Run while latest is %s and Latest reviewed is inspected', async (status) => {
     const latest = { ...reopened.persistedExtraction!, executionStatus: status }
     const reviewed = { ...reopened.persistedExtraction!, extractionId: '51000000-0000-4000-8006-000000000074',
@@ -661,17 +721,17 @@ describe('reopened Source Document workspace', () => {
       return Promise.resolve(durableRead(url, url.includes(latest.extractionId) ? status : 'COMPLETED') ??
         (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning')))
     }))
-    // The reviewed Extraction is routed; the latest keeps the run controls.
-    render(<DocumentWorkspace {...reopened} persistedExtraction={reviewed} newestExtraction={latest} latestReviewedExtraction={reviewed} />)
+    const onOpenExtraction = vi.fn()
+    render(<DocumentWorkspace {...reopened} persistedExtraction={{ ...reviewed, executionStatus: 'COMPLETED' }} newestExtraction={latest}
+      latestReviewedExtraction={reviewed} onOpenExtraction={onOpenExtraction} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
     openRailView('Results')
     expect(await screen.findByRole('button', { name: 'Open latest' })).toBeVisible()
-    // The latest can still continue: the chat's step stays its control, whatever is inspected.
-    expect(screen.queryByRole('button', { name: RUN_EXTRACTION })).not.toBeInTheDocument()
-    const step = screen.getByRole('region', { name: 'Extraction' })
-    if (status === 'PAUSED' || status === 'FAILED')
-      expect(within(step).getByRole('button', { name: status === 'PAUSED' ? 'Resume extraction' : 'Retry extraction' })).toBeInTheDocument()
-    else expect(within(step).getByRole('status')).toHaveTextContent(status === 'PAUSING' ? 'Pausing…' : 'Stopping…')
+    // Opening the newer extraction is explicit. No controls point to it while another one is displayed.
+    expect(screen.queryByRole('button', { name: /Resume extraction|Retry extraction|Stop extraction/ })).not.toBeInTheDocument()
+    expect(screen.queryAllByRole('button', { name: RUN_EXTRACTION }).every(button => button.hasAttribute('disabled'))).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Open other extraction' }))
+    expect(onOpenExtraction).toHaveBeenCalledWith(latest.extractionId)
     expect(posts).toEqual([])
   })
 
@@ -685,6 +745,30 @@ describe('reopened Source Document workspace', () => {
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
     expect(screen.getByLabelText('Record scope')).toBeDisabled()
     expect(screen.queryByLabelText('Boundaries')).not.toBeInTheDocument()
+  })
+
+  it('pauses the displayed extraction by ID even when a newer one is paused on the same document', async () => {
+    const newest = { ...reopened.persistedExtraction!, executionStatus: 'PAUSED' as const }
+    const older = { ...newest, extractionId: '51000000-0000-4000-8006-000000000075', executionStatus: 'RUNNING' as const }
+    const commands: unknown[] = []
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/durable/control') && init?.method === 'POST') {
+        commands.push({ url, ...JSON.parse(String(init.body)) })
+        return Promise.resolve(Response.json({ controlVersion: 4, status: 'PAUSING', pendingResume: false }))
+      }
+      const shown = url.includes(older.extractionId)
+      return Promise.resolve(durableRead(url, shown ? commands.length ? 'PAUSING' : 'RUNNING' : 'PAUSED', undefined, shown ? 3 + commands.length : 1)
+        ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning')))
+    }))
+    render(<DocumentWorkspace {...reopened} persistedExtraction={older} newestExtraction={newest} />)
+    const pause = await screen.findByRole('button', { name: 'Pause extraction' })
+    expect(screen.queryByRole('button', { name: 'Resume extraction' })).not.toBeInTheDocument()
+    fireEvent.click(pause)
+    await waitFor(() => expect(commands).toEqual([expect.objectContaining({
+      url: `/api/extractions/${older.extractionId}/durable/control`, expectedVersion: 3, action: 'pause',
+    })]))
+    await waitFor(() => expect(within(screen.getByRole('region', { name: 'Extraction' })).getByRole('status')).toHaveTextContent('Pausing…'))
   })
 
   it('pauses the latest Extraction from the chat\'s step and offers Resume once its calls are saved', async () => {
@@ -1636,6 +1720,9 @@ describe('reopened Source Document workspace', () => {
       expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument(),
     )
 
+    const destinations = await screen.findByRole('group', { name: 'Model destinations' })
+    await waitFor(() => expect(destinations).toHaveTextContent('Lab · assistant-model'))
+    expect(destinations).toHaveTextContent('Lab · template-model')
     openRailView('Template')
     generateFirstTemplate()
     // Generating moves the workflow on: the rail returns to the chat, and the template is opened again to see it.
@@ -3712,11 +3799,18 @@ describe('updated latest reviewed extraction', () => {
   /** Every request the workspace made, with durable reads answered at the live cut `results 3 · decisions 4`. */
   function stubLatestReviewed() {
     const requests: string[] = []
-    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
       const url = String(input)
       requests.push(url)
-      return Promise.resolve(durableRead(url, 'PAUSED', { snapshotVersion: 3, feedbackVersion: 4 }) ??
-        (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Source')))
+      const response = durableRead(url, 'PAUSED', { snapshotVersion: 3, feedbackVersion: 4 })
+      if (response && url === finalizedCut(finalizedA.extractionId)) {
+        const page = await response.json()
+        page.finalization = { ...finalizedA.finalizedReview, id: 'named' }
+        page.reviewCounts = { required: 1, toCheck: 0, approved: 1, edited: 0, rejected: 0 }
+        page.values[0].correction = { revision: 1, feedbackVersion: 2, decision: { action: 'APPROVED' } }
+        return Response.json(page)
+      }
+      return response ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Source'))
     }))
     return requests
   }
@@ -3724,17 +3818,33 @@ describe('updated latest reviewed extraction', () => {
     finalizedReview: { snapshotVersion: 1, feedbackVersion: 2, createdAt: '2026-08-08T00:00:00.000Z' } }
   const finalizedCut = (id: string) => `/api/extractions/${id}/durable/values?limit=500&snapshotVersion=1&feedbackVersion=2`
 
+  it('edits the live results of an older extraction independently of the newest one', async () => {
+    stubLatestReviewed()
+    render(<DocumentWorkspace {...reopened} persistedExtraction={finalizedA} newestExtraction={reopened.persistedExtraction} />)
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    openRailView('Results')
+    expect(await screen.findByRole('button', { name: 'Open latest' })).toBeVisible()
+    expect(screen.queryByText('Saved review, view only.')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /To check place/ })).toBeEnabled()
+  })
+
   it('opens a routed same-source finalized review on its result and decision pair, not its later live cut', async () => {
     const requests = stubLatestReviewed()
+    const onOpenExtraction = vi.fn()
     render(<DocumentWorkspace {...reopened} persistedExtraction={finalizedA} newestExtraction={reopened.persistedExtraction}
-      persistedReviewCut={{ snapshotVersion: 1, feedbackVersion: 2 }} latestReviewedExtraction={finalizedA} />)
+      onOpenExtraction={onOpenExtraction} persistedReviewCut={{ snapshotVersion: 1, feedbackVersion: 2 }} latestReviewedExtraction={finalizedA} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
     openRailView('Results')
     expect(await screen.findByText(/Showing saved results 1/)).toBeVisible()
     expect(screen.getByRole('button', { name: 'Open latest' })).toBeVisible()
     expect(requests).toContain(finalizedCut(finalizedA.extractionId))
-    // The later unfinalized work in the same visible Extraction is one click away.
-    expect(screen.getByRole('button', { name: 'Show the latest results' })).toBeVisible()
+    expect(screen.getByText('Saved review, view only.')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'More result actions' }))
+    expect(screen.queryByRole('menuitem', { name: 'Change inputs' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'More result actions' }))
+    expect(onOpenExtraction).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Show the latest results' }))
+    await waitFor(() => expect(onOpenExtraction).toHaveBeenCalledWith(finalizedA.extractionId, undefined))
     expect(requests.some((url) => url.includes(`/api/extractions/${reopened.persistedExtraction!.extractionId}/durable/values?`) && url.includes('feedbackVersion'))).toBe(false)
   })
 
@@ -3754,10 +3864,12 @@ describe('updated latest reviewed extraction', () => {
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
     openRailView('Results')
     expect(await screen.findByText(/Showing saved results 1/)).toBeVisible()
-    fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
+    expect(screen.queryByRole('button', { name: RUN_EXTRACTION })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Show the latest results' }))
+    fireEvent.click(await screen.findByRole('button', { name: RUN_EXTRACTION }))
     expect(await screen.findByText('Your saved settings changed. Run again.')).toBeInTheDocument()
     expect(posts).toHaveLength(2)
-    expect(screen.getByText(/Showing saved results 1/)).toBeVisible()
+    expect(screen.queryByText(/Showing saved results 1/)).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Open latest' })).toBeVisible()
   })
 
