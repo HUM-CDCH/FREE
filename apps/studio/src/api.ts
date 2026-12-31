@@ -148,8 +148,13 @@ export async function listModelOperations(
 }
 
 /** Stops a model operation (a user's Stop, or Discard of a proposal): 204 and 404 both mean it is not running. */
-export async function deleteModelOperation(workflowId: string, discardNoteRewritesFor?: string): Promise<void> {
-  const query = discardNoteRewritesFor ? `?discardNoteRewritesFor=${encodeURIComponent(discardNoteRewritesFor)}` : ''
+export async function deleteModelOperation(
+  workflowId: string,
+  intent?: { discardNoteRewritesFor: string } | { stopOnly: true },
+): Promise<void> {
+  const query = !intent ? '' : 'stopOnly' in intent
+    ? '?stopOnly=1'
+    : `?discardNoteRewritesFor=${encodeURIComponent(intent.discardNoteRewritesFor)}`
   const response = await authenticatedFetch(`${API_BASE}/model-operations/${encodeURIComponent(workflowId)}${query}`, { method: 'DELETE' })
   if (response.ok || response.status === 404) return
   throw new ApiRequestError(

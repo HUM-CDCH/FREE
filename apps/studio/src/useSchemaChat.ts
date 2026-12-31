@@ -815,7 +815,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     if (operationId) {
       const stopRequest = transportRef.current
         ? transportRef.current.cancelOperation(operationId)
-        : deleteModelOperation(`edit:${operationId}`)
+        : deleteModelOperation(`edit:${operationId}`, { stopOnly: true })
       void stopRequest.catch(() =>
         appendMessage('The request could not be stopped on the server; it may still be running and will show as an earlier request after a reload.'),
       )

@@ -85,7 +85,7 @@ export function useSchemaProposalReview(
       workflowId: string | null,
     ) => {
       marker.current?.release()
-      marker.current = schema.markProposal({ draftVersion: originalDraftVersion, schemaRevisionId: originalSchemaRevisionId })
+      marker.current = schema.markProposal({ draftVersion: originalDraftVersion, schemaRevisionId: originalSchemaRevisionId, workflowId })
       setAcceptedChangeIds(new Set(proposal.changes.map(({ id }) => id)))
       setAcceptedRecordDescription(Boolean(proposal.recordDescription))
       setPending({

@@ -353,10 +353,15 @@ user action carries a client-minted ID (*Client IDs*).
   status codes. DBOS revives a recorded error only as a plain `Error`.
 - **Finding work after a reload.** `GET /api/model-operations` returns the
   account's generation and edit operations for a Project Context and an
-  Extraction Schema, newest first, from one `listWorkflows` call (prefixes
-  `suggestion:` and `edit:`, the scope attributes, a limit of 20). A first
-  generation records `extractionSchemaId: null` explicitly, which DBOS's JSONB
-  containment then matches.
+  Extraction Schema, newest first. Studio reserves an admission order shared
+  by edits and generations and records it in the workflow attributes. The
+  single Studio process takes the greater of the order in the scoped history
+  and its last reservation before incrementing. Retries keep the original
+  workflow's position. Older operations without this attribute sort behind
+  them by creation time and workflow ID. Studio reads scoped metadata for
+  `suggestion:` and `edit:` first, then loads inputs and outputs for up to
+  20 selected IDs with the same owner, application and scope. A first
+  generation records `extractionSchemaId: null` explicitly for JSONB matching.
 - **What the schema panel does on load.**
   - It shows a running operation with its instruction, and polls every 2 s
     until the operation settles.
@@ -364,13 +369,20 @@ user action carries a client-minted ID (*Client IDs*).
   - It reopens the review bar for the newest finished proposal whose base is
     the current revision, but only while the draft is clean. The restored
     proposal replays onto the base revision's nodes and keeps the
-    draft-version guard.
+    draft-version guard. During that visit, earlier requests on the same
+    revision remain stoppable but cannot replace a result already offered.
+    A proposal with nothing to review does not hide a prior pending edit.
+    If the first successful listing no longer contains a choice offered in
+    this visit, its order is unknown. The panel leaves other completions on
+    that base for the next visit. Running operations remain visible.
 - **Discard and cancel.** `DELETE /api/model-operations/<workflow ID>`
   (owner-checked) cancels a running operation; the schema panel's cancel and
   `cancelGeneration` call it.
   - For a finished proposal, it deletes that proposal and every older finished
     proposal on the same base, so an older one cannot reappear and a newer
-    one from another tab survives. That is how Discard persists.
+    one from another tab survives. Answers, action requests, failures and
+    generations survive. Stop on a pending edit specifies `stopOnly=1` so
+    a completion that wins the race is never mistaken for a rejection.
   - If a regeneration only rewrites researcher notes, the base can stay
     current. Keeping every original explicitly dismisses that generation.
     The client names the base in `discardNoteRewritesFor` and the server

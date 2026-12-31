@@ -139,7 +139,7 @@ describe('Studio API endpoints', () => {
     expect(client.enqueue).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         workflowName: 'proposeSchemaEdit', workflowID: `edit:${OPERATION}`, authenticatedUser: ACCOUNT,
-        attributes: { projectContextId: PROJECT, extractionSchemaId: SCHEMA, sourceDocumentId: DOCUMENT, sourceRepresentationRevisionId: SOURCE_REVISION },
+        attributes: { admissionOrder: 1, projectContextId: PROJECT, extractionSchemaId: SCHEMA, sourceDocumentId: DOCUMENT, sourceRepresentationRevisionId: SOURCE_REVISION },
       }),
       expect.objectContaining({ owner: ACCOUNT, baseSchemaRevisionId: SCHEMA_REVISION, instruction: 'Add title' }),
     )
@@ -155,7 +155,7 @@ describe('Studio API endpoints', () => {
     expect(response.status).toBe(200)
     expect(store.getSourceRepresentation).not.toHaveBeenCalled()
     expect(client.enqueue).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ attributes: { projectContextId: PROJECT, extractionSchemaId: SCHEMA } }),
+      expect.objectContaining({ attributes: { admissionOrder: 1, projectContextId: PROJECT, extractionSchemaId: SCHEMA } }),
       expect.objectContaining({ sourceRepresentationRevisionId: null }),
     )
   })

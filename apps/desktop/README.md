@@ -186,8 +186,11 @@ Open any PDF to work in the same docked right rail as the web Studio:
 - **Resume template work**. Reopen the same PDF revision and template to
   review the latest pending edit. A finished generation can also be saved
   on reopening if the editor is still on its original, unchanged revision
-  or the first template has yet to be created. **Discard** removes a pending
-  proposal. Clearing the project's chat removes its pending template work.
+  or the first template has yet to be created. **Discard** retires the
+  selected proposal and earlier finished edits on that base. Keeping your
+  notes dismisses just the selected regeneration. **Stop** leaves a request
+  that has already finished intact. Clearing the project's chat removes
+  its pending template work.
   After a restart, unfinished model calls require a new request.
 - **Suggest common fields from PDFs**. Select 1–50 PDFs in the batch panel.
   **Suggest common fields** sends their text directly to the assigned model.

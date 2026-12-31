@@ -222,6 +222,17 @@ describe('GET and DELETE /api/model-operations on PostgreSQL', () => {
       ids.push(`edit:${operationId}`)
     }
     const [p1, p2, p3, q] = ids as [string, string, string, string]
+    // A clock correction during the third admission must not make it disposable with the second.
+    const client = new pg.Client({ connectionString: url })
+    await client.connect()
+    try {
+      await client.query(
+        `UPDATE "${schemas.schema}".workflow_status SET created_at = (SELECT created_at - 60000 FROM "${schemas.schema}".workflow_status WHERE workflow_uuid = $1) WHERE workflow_uuid = $2`,
+        [p1, p3],
+      )
+    } finally {
+      await client.end()
+    }
     expect((await operations(scope.accountId, scope.projectContextId, base.extractionSchemaId)).map((operation) => operation.workflowId)).toEqual([q, p3, p2, p1])
 
     expect((await remove(scope.accountId, p2)).status).toBe(204)
@@ -241,8 +252,8 @@ describe('GET and DELETE /api/model-operations on PostgreSQL', () => {
     const scope = await seed()
     const base = await seedSchemaRevision(scope)
     const ids: string[] = []
-    for (let i = 0; i < 2; i += 1) {
-      const operationId = randomUUID()
+    // UUID ordering is deliberately opposite to the order in which the requests arrive.
+    for (const operationId of [randomUUID(), randomUUID()].sort().reverse()) {
       server.reply({ text: '{"intent":"edit"}' }, { text: ENVELOPE })
       expect((await propose(scope, base, operationId)).status).toBe(200)
       ids.push(`edit:${operationId}`)
@@ -258,13 +269,51 @@ describe('GET and DELETE /api/model-operations on PostgreSQL', () => {
     } finally {
       await client.end()
     }
-    const [older, newer] = [...ids].sort() as [string, string]
+    const [older, newer] = ids as [string, string]
 
     const listed = (await operations(scope.accountId, scope.projectContextId, base.extractionSchemaId)).map((operation) => operation.workflowId)
     expect(listed).toEqual([newer, older])
+    const before = await studioDbos().admission.getWorkflow(older)
+    expect(before?.attributes?.admissionOrder).toBeGreaterThan(0)
+    const calls = server.calls().length
+    expect((await propose(scope, base, older.slice('edit:'.length))).status).toBe(200)
+    expect(server.calls().length).toBe(calls)
+    expect((await studioDbos().admission.getWorkflow(older))?.attributes).toEqual(before?.attributes)
     expect((await remove(scope.accountId, newer)).status).toBe(204)
     expect(await statusOf(older)).toBeUndefined()
     expect(await statusOf(newer)).toBeUndefined()
+  })
+
+  it('reads the newest 20 before loading payloads and discards older edits beyond that page', async () => {
+    const scope = await seed()
+    const base = await seedSchemaRevision(scope)
+    const ids: string[] = []
+    for (let i = 0; i < 23; i++) {
+      const operationId = randomUUID()
+      server.reply({ text: '{"intent":"edit"}' }, { text: ENVELOPE })
+      expect((await propose(scope, base, operationId)).status).toBe(200)
+      ids.unshift(`edit:${operationId}`)
+    }
+    const client = new pg.Client({ connectionString: url })
+    await client.connect()
+    try {
+      // The newest operations are backdated. The oldest has no order, as in an upgraded database.
+      await client.query(
+        `UPDATE "${schemas.schema}".workflow_status SET created_at = 1000 WHERE workflow_uuid = ANY ($1::text[])`,
+        [ids.slice(0, 3)],
+      )
+      await client.query(
+        `UPDATE "${schemas.schema}".workflow_status SET attributes = attributes - 'admissionOrder'
+          WHERE workflow_uuid = $1`, [ids.at(-1)],
+      )
+    } finally {
+      await client.end()
+    }
+    const list = async () => (await operations(scope.accountId, scope.projectContextId, base.extractionSchemaId)).map(item => item.workflowId)
+    expect(await list()).toEqual(ids.slice(0, 20))
+    expect((await remove(scope.accountId, ids[1]!)).status).toBe(204)
+    expect(await list()).toEqual([ids[0]])
+    expect(await statusOf(ids.at(-1)!)).toBeUndefined()
   })
 
   it("a second account can neither list nor cancel nor discard the first account's operations", async () => {

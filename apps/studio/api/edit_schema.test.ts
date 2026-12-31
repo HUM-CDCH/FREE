@@ -77,7 +77,7 @@ describe('POST /api/edit_schema', () => {
     expect(grounded.enqueued).toEqual([{
       options: {
         queueName: 'studio', workflowName: 'proposeSchemaEdit', workflowID: `edit:${OPERATION}`, authenticatedUser: ACCOUNT,
-        attributes: { projectContextId: PROJECT, extractionSchemaId: SCHEMA, sourceDocumentId: DOCUMENT, sourceRepresentationRevisionId: SOURCE_REVISION },
+        attributes: { admissionOrder: 1, projectContextId: PROJECT, extractionSchemaId: SCHEMA, sourceDocumentId: DOCUMENT, sourceRepresentationRevisionId: SOURCE_REVISION },
       },
       input: {
         operationId: OPERATION, owner: ACCOUNT, projectContextId: PROJECT, extractionSchemaId: SCHEMA, baseSchemaRevisionId: SCHEMA_REVISION,
@@ -89,7 +89,7 @@ describe('POST /api/edit_schema', () => {
     const noSource = store()
     expect((await createPostEditSchema(noSource, () => schemaOnly.client)(form(base))).status).toBe(200)
     expect(noSource.getSourceRepresentation).not.toHaveBeenCalled()
-    expect(schemaOnly.enqueued[0]!.options.attributes).toEqual({ projectContextId: PROJECT, extractionSchemaId: SCHEMA })
+    expect(schemaOnly.enqueued[0]!.options.attributes).toEqual({ admissionOrder: 1, projectContextId: PROJECT, extractionSchemaId: SCHEMA })
     expect(schemaOnly.enqueued[0]!.input).toMatchObject({ sourceRepresentationRevisionId: null })
   })
 

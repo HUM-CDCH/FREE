@@ -51,7 +51,8 @@ function fakeClient(rows: WorkflowStatus[]) {
   const client = {
     enqueue: vi.fn(async () => ({}) as never),
     getWorkflow: vi.fn(async (id: string) => rows.find((candidate) => candidate.workflowID === id)),
-    listWorkflows: vi.fn(async () => rows),
+    listWorkflows: vi.fn(async (query: Parameters<ModelOperationClient['listWorkflows']>[0] = {}) =>
+      rows.filter(item => !query.workflowIDs || query.workflowIDs.includes(item.workflowID)).slice(0, query.limit)),
     cancelWorkflow: vi.fn<(workflowId: string) => Promise<void>>(async () => {}),
     deleteWorkflows: vi.fn<(workflowIds: string[]) => Promise<void>>(async () => {}),
   }
@@ -70,13 +71,13 @@ function handlers(rows: WorkflowStatus[], owned: Store = store()) {
 const get = (query: string) => new Request(`http://local.test/api/model-operations${query}`)
 const del = (tail: string) => new Request(`http://local.test/api/model-operations/${tail}`, { method: 'DELETE' })
 const LISTING = {
-  workflow_id_prefix: ['suggestion:', 'edit:'], authenticatedUser: ACCOUNT, loadInput: true, loadOutput: true, sortDesc: true, limit: 20,
+  workflow_id_prefix: ['suggestion:', 'edit:'], authenticatedUser: ACCOUNT, loadInput: false, loadOutput: false,
 }
 
 const EXCERPTED = { complete: false as const, sourceCharacters: 50_040, omitted: [{ page: 1, start: 23_000, end: 27_040 }] }
 
 describe('GET /api/model-operations', () => {
-  it("lists the owner's generations and edits for a scope, newest first, in one listWorkflows call", async () => {
+  it("lists the owner's generations and edits for a scope, newest first, restricting both reads to the same account and scope", async () => {
     const rows = [row('edit', 2, 'PENDING'), row('suggestion', 1, 'SUCCESS', { output: { ok: true, template: TEMPLATE, raw: '{}', pages: null, baseSchemaRevisionId: null } })]
     const { GET, client } = handlers(rows)
 
@@ -86,11 +87,19 @@ describe('GET /api/model-operations', () => {
     expect(response.headers.get('cache-control')).toBe('no-store')
     const body = modelOperationListingSchema.parse(await response.json())
     expect(body.operations.map((operation) => operation.workflowId)).toEqual([`edit:${uuid(2)}`, `suggestion:${uuid(1)}`])
-    expect(client.listWorkflows).toHaveBeenCalledExactlyOnceWith({ ...LISTING, attributes: { projectContextId: PROJECT, extractionSchemaId: null } })
+    expect(client.listWorkflows).toHaveBeenCalledTimes(2)
+    expect(client.listWorkflows).toHaveBeenNthCalledWith(1, { ...LISTING, attributes: { projectContextId: PROJECT, extractionSchemaId: null } })
+    expect(client.listWorkflows).toHaveBeenNthCalledWith(2, {
+      ...LISTING, attributes: { projectContextId: PROJECT, extractionSchemaId: null },
+      applicationName: 'studio', workflowIDs: rows.map(item => item.workflowID), loadInput: true, loadOutput: true,
+    })
 
     const scoped = handlers(rows)
     expect((await scoped.GET(get(`?projectContextId=${PROJECT}&extractionSchemaId=${SCHEMA}`))).status).toBe(200)
-    expect(scoped.client.listWorkflows).toHaveBeenCalledExactlyOnceWith({ ...LISTING, attributes: { projectContextId: PROJECT, extractionSchemaId: SCHEMA } })
+    expect(scoped.client.listWorkflows).toHaveBeenCalledTimes(2)
+    for (const [query] of scoped.client.listWorkflows.mock.calls) {
+      expect(query).toMatchObject({ authenticatedUser: ACCOUNT, attributes: { projectContextId: PROJECT, extractionSchemaId: SCHEMA } })
+    }
     expect(scoped.client.getWorkflow).not.toHaveBeenCalled()
   })
 
@@ -133,7 +142,7 @@ describe('GET /api/model-operations', () => {
     expect(modelOperationOf(rows[9]!)).toBeNull()
   })
 
-  it('orders two operations admitted in the same millisecond newest-first by workflow ID', async () => {
+  it('orders legacy operations from the same millisecond newest-first by workflow ID', async () => {
     const at = 1_700_000_000_500
     const rows = [row('edit', 1, 'PENDING', { createdAt: at }), row('edit', 2, 'PENDING', { createdAt: at }), row('suggestion', 3, 'PENDING', { createdAt: at - 1 })]
     const { GET } = handlers(rows)
@@ -141,6 +150,26 @@ describe('GET /api/model-operations', () => {
     const body = modelOperationListingSchema.parse(await (await GET(get(`?projectContextId=${PROJECT}`))).json())
 
     expect(body.operations.map((operation) => operation.workflowId)).toEqual([`edit:${uuid(2)}`, `edit:${uuid(1)}`, `suggestion:${uuid(3)}`])
+  })
+
+  it('ranks the whole scope before fetching just the newest 20 payloads, even if the clock runs backwards', async () => {
+    const rows = Array.from({ length: 22 }, (_, n) => row(n % 2 ? 'edit' : 'suggestion', n, 'PENDING', {
+      attributes: { projectContextId: PROJECT, extractionSchemaId: SCHEMA, admissionOrder: 22 - n },
+    })).reverse()
+    rows.unshift(row('edit', 23, 'PENDING'))
+    const { GET, client } = handlers(rows)
+    const body = modelOperationListingSchema.parse(await (await GET(get(`?projectContextId=${PROJECT}&extractionSchemaId=${SCHEMA}`))).json())
+    const expected = rows.slice().reverse().slice(0, 20).map(item => item.workflowID)
+    expect(body.operations.map(item => item.workflowId)).toEqual(expected)
+    const payloadReads = client.listWorkflows.mock.calls.filter(([query]) => query?.loadInput || query?.loadOutput)
+    expect(payloadReads).toHaveLength(1)
+    expect(payloadReads[0]![0]?.workflowIDs).toEqual(expected)
+  })
+
+  it('an empty scope does not send an empty ID filter to DBOS', async () => {
+    const { GET, client } = handlers([])
+    expect(await (await GET(get(`?projectContextId=${PROJECT}`))).json()).toEqual({ operations: [] })
+    expect(client.listWorkflows).toHaveBeenCalledTimes(1)
   })
 
   it('an unowned or deleted scope is 404 and lists nothing', async () => {
@@ -223,16 +252,20 @@ describe('DELETE /api/model-operations/<workflow ID>', () => {
 
     expect(response.status).toBe(204)
     expect(owned.modelOperationScopeExists).toHaveBeenCalledExactlyOnceWith(PROJECT, SCHEMA)
-    expect(client.listWorkflows).toHaveBeenCalledExactlyOnceWith({
+    const filter = {
       workflow_id_prefix: 'edit:', attributes: { projectContextId: PROJECT, extractionSchemaId: SCHEMA },
-      authenticatedUser: ACCOUNT, status: 'SUCCESS', loadInput: true, loadOutput: false,
+      authenticatedUser: ACCOUNT, status: 'SUCCESS',
+    }
+    expect(client.listWorkflows).toHaveBeenNthCalledWith(1, { ...filter, loadInput: false, loadOutput: false })
+    expect(client.listWorkflows).toHaveBeenNthCalledWith(2, {
+      ...filter, applicationName: 'studio', workflowIDs: [`edit:${uuid(1)}`], loadInput: true, loadOutput: true,
     })
     expect(client.deleteWorkflows).toHaveBeenCalledOnce()
     expect([...client.deleteWorkflows.mock.calls[0]![0]].sort()).toEqual([`edit:${uuid(1)}`, `edit:${uuid(2)}`])
     expect(client.cancelWorkflow).not.toHaveBeenCalled()
   })
 
-  it('discards two proposals admitted in the same millisecond in the order the listing shows', async () => {
+  it('uses the same ID tie-break for legacy proposals without admission metadata as the listing', async () => {
     const at = 1_700_000_000_500
     const proposal = (n: number) => row('edit', n, 'SUCCESS', { output: { ok: true, baseSchemaRevisionId: R1, response: PROPOSED }, createdAt: at })
     const newestFirst = handlers([proposal(1), proposal(2)])
@@ -242,6 +275,49 @@ describe('DELETE /api/model-operations/<workflow ID>', () => {
     const oldestFirst = handlers([proposal(1), proposal(2)])
     expect((await oldestFirst.DELETE(del(encodeURIComponent(`edit:${uuid(1)}`)))).status).toBe(204)
     expect(oldestFirst.client.deleteWorkflows).toHaveBeenCalledExactlyOnceWith([`edit:${uuid(1)}`])
+  })
+
+  it('discards older proposals across clock changes, preserving replies, failures, and later work', async () => {
+    const proposed = { ok: true, baseSchemaRevisionId: R1, response: PROPOSED }
+    const edit = (n: number, order: number, output: unknown = proposed) => row('edit', n, 'SUCCESS', {
+      attributes: { projectContextId: PROJECT, extractionSchemaId: SCHEMA, admissionOrder: order }, output,
+    })
+    const { DELETE, client } = handlers([
+      edit(1, 5), edit(2, 4), edit(3, 3), edit(4, 2, { ok: true, response: { status: 'answered', answer: 'Yes' } }),
+      edit(5, 1, { ok: false }), row('edit', 6, 'SUCCESS', { output: proposed }),
+    ])
+    expect((await DELETE(del(`edit:${uuid(2)}?stopOnly=1`))).status).toBe(204)
+    expect(client.deleteWorkflows).not.toHaveBeenCalled()
+    expect((await DELETE(del(`edit:${uuid(2)}`))).status).toBe(204)
+    expect(client.deleteWorkflows).toHaveBeenCalledTimes(1)
+    expect(client.deleteWorkflows.mock.calls[0]![0].slice().sort()).toEqual([2, 3, 6].map(n => `edit:${uuid(n)}`))
+  })
+
+  it('does not delete a replacement when another Discard retired this ID during authorization', async () => {
+    const proposal = (admissionOrder: number) => row('edit', 2, 'SUCCESS', {
+      attributes: { projectContextId: PROJECT, extractionSchemaId: SCHEMA, admissionOrder },
+      output: { ok: true, baseSchemaRevisionId: R1, response: PROPOSED },
+    })
+    for (const later of [[], [proposal(3)]]) {
+      const { DELETE, client } = handlers([proposal(2)])
+      client.listWorkflows.mockResolvedValueOnce(later)
+      expect((await DELETE(del(`edit:${uuid(2)}`))).status).toBe(204)
+      expect(client.deleteWorkflows).not.toHaveBeenCalled()
+    }
+  })
+
+  it('rechecks the original generation before removing its rewrites', async () => {
+    const original = row('suggestion', 1, 'SUCCESS', {
+      attributes: { projectContextId: PROJECT, extractionSchemaId: SCHEMA, admissionOrder: 1 },
+      input: { extractionSchemaId: SCHEMA, baseSchemaRevisionId: R1 },
+      output: { ok: true, baseSchemaRevisionId: R1, template: TEMPLATE },
+    })
+    const { DELETE, client } = handlers([original])
+    client.getWorkflow.mockResolvedValueOnce(original).mockResolvedValueOnce({
+      ...original, status: 'PENDING', attributes: { ...original.attributes, admissionOrder: 2 },
+    })
+    expect((await DELETE(del(`suggestion:${uuid(1)}?discardNoteRewritesFor=${R1}`))).status).toBe(204)
+    expect(client.deleteWorkflows).not.toHaveBeenCalled()
   })
 
   it('only retires the explicitly rejected generation on its named base', async () => {
@@ -256,6 +332,7 @@ describe('DELETE /api/model-operations/<workflow ID>', () => {
     ])
     const target = encodeURIComponent(`suggestion:${uuid(1)}`)
     expect((await DELETE(del(target))).status).toBe(204)
+    expect((await DELETE(del(`${target}?discardNoteRewritesFor=${R1}&stopOnly=1`))).status).toBe(422)
     expect((await DELETE(del(`${target}?discardNoteRewritesFor=${R2}`))).status).toBe(422)
     expect((await DELETE(del(`suggestion:${uuid(3)}?discardNoteRewritesFor=${R1}`))).status).toBe(422)
     expect((await DELETE(del(`edit:${uuid(4)}?discardNoteRewritesFor=${R1}`))).status).toBe(422)
@@ -271,6 +348,8 @@ describe('DELETE /api/model-operations/<workflow ID>', () => {
       row('suggestion', 1, 'SUCCESS', { output: { ok: true, template: TEMPLATE, raw: '{}', pages: null, baseSchemaRevisionId: null } }),
       row('edit', 2, 'SUCCESS', { output: { ok: false, status: 502, code: 'model_operation_failed', message: 'Failed.' } }),
       row('edit', 3, 'CANCELLED'),
+      row('edit', 4, 'SUCCESS', { output: { ok: true, response: { status: 'answered', answer: 'Answer' } } }),
+      row('edit', 5, 'SUCCESS', { output: { ok: true, response: { status: 'requested', action: 'generate' } } }),
     ]
     for (const recorded of settled) {
       const { DELETE, client } = handlers([recorded])

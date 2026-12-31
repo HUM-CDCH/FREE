@@ -179,7 +179,7 @@ describe('proposeSchemaEdit on PostgreSQL', () => {
     const recorded = await studioDbos().admission.getWorkflow(`edit:${operationId}`)
     expect(recorded).toMatchObject({ status: 'SUCCESS', authenticatedUser: scope.accountId, workflowName: 'proposeSchemaEdit', queueName: 'studio' })
     expect(recorded?.attributes).toEqual({
-      projectContextId: scope.projectContextId, extractionSchemaId: base.extractionSchemaId,
+      admissionOrder: expect.any(Number), projectContextId: scope.projectContextId, extractionSchemaId: base.extractionSchemaId,
       sourceDocumentId: scope.sourceDocumentId, sourceRepresentationRevisionId: scope.sourceRepresentationRevisionId,
     })
     expect(recorded?.output).toEqual({ ok: true, baseSchemaRevisionId: base.schemaRevisionId, response: PROPOSED })
@@ -241,7 +241,7 @@ describe('proposeSchemaEdit on PostgreSQL', () => {
 
     expect(response.status).toBe(200)
     const recorded = await studioDbos().admission.getWorkflow(`edit:${operationId}`)
-    expect(recorded?.attributes).toEqual({ projectContextId: scope.projectContextId, extractionSchemaId: base.extractionSchemaId })
+    expect(recorded?.attributes).toEqual({ admissionOrder: expect.any(Number), projectContextId: scope.projectContextId, extractionSchemaId: base.extractionSchemaId })
     expect(recorded?.input?.[0]).toMatchObject({ sourceRepresentationRevisionId: null, baseSchemaRevisionId: base.schemaRevisionId })
   })
 })

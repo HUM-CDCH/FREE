@@ -226,7 +226,7 @@ describe('suggestSchema on PostgreSQL', () => {
     expect(bySchema).toEqual([])
     const recorded = await admission.getWorkflow(`suggestion:${operationId}`)
     expect(recorded?.attributes).toEqual({
-      projectContextId: scope.projectContextId, sourceDocumentId: scope.sourceDocumentId,
+      admissionOrder: expect.any(Number), projectContextId: scope.projectContextId, sourceDocumentId: scope.sourceDocumentId,
       sourceRepresentationRevisionId: scope.sourceRepresentationRevisionId, extractionSchemaId: null,
     })
   })

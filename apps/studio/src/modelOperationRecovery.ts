@@ -1,3 +1,4 @@
+import type { ProposedSchemaEdit } from '../shared/schemaEdit.contract'
 import type { ModelOperation } from '../shared/modelOperation.contract'
 import type { SchemaEditorSnapshot } from './currentSchemaRevision'
 
@@ -35,12 +36,18 @@ const live = (operation: ModelOperation) => operation.status === 'QUEUED' || ope
  * generation without a base acts only while no Extraction Schema exists; a proposal only onto a clean draft. Everything
  * else is dropped, as a reload drops a conflicted save today.
  */
-export function planRecovery(operations: readonly ModelOperation[], view: RecoveryView): RecoveryPlan {
+export function planRecovery(
+  operations: readonly ModelOperation[],
+  view: RecoveryView,
+  reviewable: (response: ProposedSchemaEdit) => boolean = () => true,
+): RecoveryPlan {
   const onBase = (operation: ModelOperation) =>
     operation.baseSchemaRevisionId === null ? view.noSchemaYet : operation.baseSchemaRevisionId === view.cleanCurrentRevisionId
   const actionable = (operation: ModelOperation) =>
     operation.status === 'SUCCEEDED' && onBase(operation)
-    && (operation.kind === 'generation' ? operation.template !== null : operation.response?.status === 'proposed')
+    && (operation.kind === 'generation'
+      ? operation.template !== null
+      : operation.response?.status === 'proposed' && reviewable(operation.response))
   const newest = view.busy ? undefined : operations.find(actionable)
   return {
     running: operations.filter(live),

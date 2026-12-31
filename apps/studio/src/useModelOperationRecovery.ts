@@ -70,6 +70,27 @@ export function useModelOperationRecovery({
     const abort = new AbortController()
     const watched = new Set<string>() // running at load; this tab acts on them when they settle
     const resent = new Set<string>()
+    const superseded = new Set<string>()
+    let order: Pick<ModelOperation, 'workflowId' | 'baseSchemaRevisionId'>[] = []
+    // Listings are newest first. An earlier operation that is still running remains visible and
+    // stoppable, but finishing late must not replace a choice already offered on the same base.
+    function rememberChoice(chosen: Pick<ModelOperation, 'workflowId' | 'baseSchemaRevisionId'>) {
+      superseded.add(chosen.workflowId)
+      const index = order.findIndex(item => item.workflowId === chosen.workflowId)
+      // A new local request might not have appeared in any listing yet.
+      for (const older of order.slice(index + 1)) {
+        if (older.baseSchemaRevisionId === chosen.baseSchemaRevisionId) superseded.add(older.workflowId)
+      }
+    }
+    const atStart = schema.snapshot().presentedOperation
+    let presented = atStart
+    const unsubscribe = schema.subscribe(() => {
+      const next = schema.snapshot().presentedOperation
+      if (next && next !== presented) {
+        presented = next
+        rememberChoice(next)
+      }
+    })
     let deferred: ModelOperation[] = [] // finished while busy; acted on once idle
     let timer: ReturnType<typeof setTimeout> | undefined
     let first = true
@@ -78,34 +99,41 @@ export function useModelOperationRecovery({
     /** Plans over `found` with the panel's current state and acts, or defers the finished ones while busy. */
     const consider = async (found: readonly ModelOperation[]): Promise<RecoveryPlan> => {
       const { proposalReview, busy, appendMessage, onReopened } = latest.current
-      const view = recoveryView(schema.snapshot(), busy)
-      const plan = planRecovery(found, view)
+      const snapshot = schema.snapshot()
+      const view = recoveryView(snapshot, busy)
+      const eligible = found.filter(operation => operation.status !== 'SUCCEEDED' || !superseded.has(operation.workflowId))
+      const original = snapshot.draft?.schemaNodes ?? []
+      let proposal: DerivedProposal | undefined
+      const plan = planRecovery(eligible, view, response => {
+        // An answer that changes nothing must not hide another edit still waiting for review.
+        const candidate = deriveSchemaProposal(original, response, snapshot.draft?.recordDescription)
+        if (!candidate.changes.length && !candidate.issues.length && !candidate.recordDescription) return false
+        proposal = candidate
+        return true
+      })
       for (const workflowId of plan.keyMissing) {
         if (resent.has(workflowId)) continue
         resent.add(workflowId)
         requestModelKeyResend() // a 200 listing never reaches authenticatedFetch's 409 hook
       }
       if (view.busy) {
-        deferred = found.filter((operation) => operation.status === 'SUCCEEDED')
+        deferred = eligible.filter((operation) => operation.status === 'SUCCEEDED')
         return plan
       }
       deferred = []
       if (plan.saveGeneration) {
         const generation = plan.saveGeneration
-        await schema.restoreGeneration(
+        const adopted = await schema.restoreGeneration(
           generation.template, generation.baseSchemaRevisionId, generation.sourceCoverage, generation.fieldDescriptions,
-          generation.recordScope, base => transport.remove(generation.workflowId, base), generation.workflowId,
+          generation.recordScope, base => transport.remove(generation.workflowId, { discardNoteRewritesFor: base }), generation.workflowId,
         )
-      } else if (plan.reopenProposal?.response?.status === 'proposed') {
-        const snapshot = schema.snapshot()
-        const original = snapshot.draft?.schemaNodes ?? []
-        const proposal = deriveSchemaProposal(original, plan.reopenProposal.response, snapshot.draft?.recordDescription)
-        if (proposal.changes.length > 0 || proposal.issues.length > 0 || proposal.recordDescription) {
-          // The draft is clean on the base, so its nodes are the base revision's; the draft-version guard still holds.
-          proposalReview.start(proposal, original, snapshot.draftVersion, plan.reopenProposal.baseSchemaRevisionId, plan.reopenProposal.workflowId)
-          onReopened?.(proposal)
-          appendMessage(`Reopened the proposal for “${plan.reopenProposal.instruction}”.`)
-        }
+        if (adopted) rememberChoice(generation)
+      } else if (plan.reopenProposal && proposal) {
+        // The draft is clean on the acknowledged base, so the draft-version guard still holds.
+        proposalReview.start(proposal, original, snapshot.draftVersion, plan.reopenProposal.baseSchemaRevisionId, plan.reopenProposal.workflowId)
+        rememberChoice(plan.reopenProposal)
+        onReopened?.(proposal)
+        appendMessage(`Reopened the proposal for “${plan.reopenProposal.instruction}”.`)
       }
       return plan
     }
@@ -139,6 +167,14 @@ export function useModelOperationRecovery({
         return
       }
       if (abort.signal.aborted) return
+      order = listed.map(({ workflowId, baseSchemaRevisionId }) => ({ workflowId, baseSchemaRevisionId }))
+      // A slow or retried first listing may no longer include a local choice already dismissed.
+      // Without its position, do not automatically apply results on that base during this visit.
+      if (first && presented && presented !== atStart) rememberChoice(presented)
+      const pendingId = latest.current.proposalReview.pending?.workflowId
+      for (const item of order) {
+        if (item.workflowId === pendingId || superseded.has(item.workflowId)) rememberChoice(item)
+      }
       // Keep deferred completions in listing order while other operations run.
       // A missing operation goes away. Once acted on, it cannot be restored by a later poll.
       const found = first ? listed : listed.filter(operation =>
@@ -157,6 +193,7 @@ export function useModelOperationRecovery({
     }
     void act()
     return () => {
+      unsubscribe()
       abort.abort()
       clearTimeout(timer)
       reconsider.current = null
@@ -166,7 +203,7 @@ export function useModelOperationRecovery({
   const stop = useCallback((workflowId: string) => {
     // The next poll sees a stopped operation and drops its row; a cancel Studio did not confirm is said, and the row
     // stays for another Stop.
-    void transport.remove(workflowId).catch(() =>
+    void transport.remove(workflowId, { stopOnly: true }).catch(() =>
       latest.current.appendMessage('The request could not be stopped. It may still be running.'),
     )
   }, [transport])

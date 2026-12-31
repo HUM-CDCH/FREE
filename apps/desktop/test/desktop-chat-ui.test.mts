@@ -1292,7 +1292,7 @@ test('Keep my note retires only the regeneration for the displayed PDF', async (
   assert.equal(rewrite?.proposed, 'New rule')
   assert.deepEqual(removed, [])
   schema.resolveNoteRewrite(rewrite!, 'discard')
-  assert.deepEqual(removed, [{ projectId: PROJECT_ID, sourceRevisionId: SRC_REV_1, workflowId: `suggestion:${operationId}` }])
+  assert.deepEqual(removed, [{ projectId: PROJECT_ID, sourceRevisionId: SRC_REV_1, workflowId: `suggestion:${operationId}`, discardNoteRewritesFor: REV_1 }])
   assert.equal(schema.snapshot().draft?.schemaNodes[0]?.description, 'My rule')
   schema.dispose()
 })

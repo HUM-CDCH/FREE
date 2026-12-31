@@ -214,8 +214,8 @@ export async function runDesktopSchemaGeneration(options: {
     {
       cancel: () => invoke<void>('cancelOperation', { operationId }).catch(() => {}),
       workflowId: `suggestion:${operationId}`,
-      discardRewrites: () => invoke<void>('deleteModelOperation', {
-        projectId, sourceRevisionId, workflowId: `suggestion:${operationId}`,
+      discardRewrites: base => invoke<void>('deleteModelOperation', {
+        projectId, sourceRevisionId, workflowId: `suggestion:${operationId}`, discardNoteRewritesFor: base,
       }),
     },
   )

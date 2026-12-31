@@ -110,7 +110,7 @@ it.each(['cancel', 'unmount'] as const)('aborts a model request on %s, with serv
   })
   expect(signal.aborted).toBe(true)
   if (action === 'cancel') {
-    expect(deleteModelOperation).toHaveBeenCalledWith(`edit:${requestSchemaEdit.mock.calls[0][3]}`)
+    expect(deleteModelOperation).toHaveBeenCalledWith(`edit:${requestSchemaEdit.mock.calls[0][3]}`, { stopOnly: true })
     expect(hook.result.current.input).toBe('Rename title')
   } else expect(deleteModelOperation).not.toHaveBeenCalled()
 })

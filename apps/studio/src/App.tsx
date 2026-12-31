@@ -504,7 +504,7 @@ export function DocumentWorkspace({
       {
         cancel: () => deleteModelOperation(`suggestion:${operationId}`),
         workflowId: `suggestion:${operationId}`,
-        discardRewrites: base => deleteModelOperation(`suggestion:${operationId}`, base),
+        discardRewrites: base => deleteModelOperation(`suggestion:${operationId}`, { discardNoteRewritesFor: base }),
       },
     )
     // The first successful generation initializes the Extraction Schema; it is named after its Source Document (§5).

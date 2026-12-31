@@ -1147,6 +1147,48 @@ test('recovered generation keeps notes, coverage and scope through v9 upgrade, b
   assert.deepEqual((await call('listModelOperations', scope)).operations, [])
 })
 
+test('Discard and a late Stop distinguish proposals from note rewrites on the same base', async t => {
+  const { call, id, q, projectId, schemaId, extractionSchemaId } = await project(t, {
+    send: async () => ({
+      text: JSON.stringify({ template: { _description: 'Article', title: 'string', year: 'integer' } }),
+      inputTokens: 10, outputTokens: 10,
+    }),
+  })
+  const { desktopSchemaChatTransport } = await import('../ui/desktopChat.ts')
+  const transport = desktopSchemaChatTransport({
+    projectId, recoverySourceRevisionId: id, getCurrentSchema: () => definition, hasExtraction: () => false, invoke: call,
+  })
+  const scope = { projectContextId: projectId, extractionSchemaId }
+  const context = { ...scope, schemaRevisionId: schemaId, sourceRepresentationRevisionId: id }
+  const edit = async () => {
+    const op = randomUUID()
+    const result = await transport.edit(context, 'Add year', new AbortController().signal, op, [], null, true, null)
+    assert.equal(result.status, 'proposed')
+    return 'edit:' + op
+  }
+  const generate = async () => {
+    const operationId = randomUUID()
+    await call('generateSchema', { projectId, sourceRevisionIds: [id], operationId, extractionSchemaId, baseRevisionId: schemaId })
+    return 'suggestion:' + operationId
+  }
+  const { list, remove } = transport.modelOperations!
+  const ids = async () => (await list(scope)).map(item => item.workflowId)
+  const p1 = await edit(), g1 = await generate(), p2 = await edit(), g2 = await generate(), p3 = await edit()
+  q.db.prepare('UPDATE schema_operation SET createdAt=? WHERE id=?').run('2020-01-01T00:00:00.000Z', p3.slice(5))
+  assert.deepEqual(await ids(), [p3, g2, p2, g1, p1])
+  await remove(g2)
+  await remove(p3, { stopOnly: true })
+  await assert.rejects(remove(g2, { discardNoteRewritesFor: randomUUID() }), /invalid_request/)
+  await assert.rejects(remove(p2, { discardNoteRewritesFor: schemaId }), /invalid_request/)
+  assert.deepEqual(await ids(), [p3, g2, p2, g1, p1])
+  await remove(p2)
+  assert.deepEqual(await ids(), [p3, g2, g1])
+  await remove(g2, { discardNoteRewritesFor: schemaId })
+  assert.deepEqual(await ids(), [p3, g1])
+  await remove(p3)
+  assert.deepEqual(await ids(), [g1])
+})
+
 test('Stop retires a running generation, and a late provider response cannot restore it', async t => {
   const entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
   const { call, projectId, id } = await project(t, {

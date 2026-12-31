@@ -155,7 +155,7 @@ describe('useModelOperationRecovery', () => {
     expect(review.start.mock.calls[0]?.[4]).toBe('edit:' + uuid(3))
     expect(hook.result.current.running).toEqual([running])
     act(() => hook.result.current.stop(running.workflowId))
-    expect(next.remove).toHaveBeenCalledExactlyOnceWith(running.workflowId)
+    expect(next.remove).toHaveBeenCalledExactlyOnceWith(running.workflowId, { stopOnly: true })
     expect(old.remove).not.toHaveBeenCalled()
     hook.rerender({ enabled: false, source: 2 })
     expect(hook.result.current.running).toEqual([])
@@ -241,6 +241,164 @@ describe('useModelOperationRecovery', () => {
     expect(workflowId).toBe(reopened.workflowId)
     expect(onReopened).toHaveBeenCalledExactlyOnceWith(derived)
     expect(messages).toEqual(['Reopened the proposal for “Instruction 1”.'])
+  })
+
+  it.each(['proposal', 'generation'])('never restores an older %s after the newer proposal is dismissed', async kind => {
+    const current = proposal(1, 'SUCCEEDED')
+    const older = kind === 'generation' ? generation : proposal
+    const { listings } = stubFetch([
+      [current, older(2, 'RUNNING')], [current, older(2, 'SUCCEEDED')],
+    ])
+    const { schema, appends } = durableSchema(revision(1, 'title'))
+    const { hook, proposalReview } = renderRecovery(schema)
+    await tick(0)
+    expect(proposalReview.start).toHaveBeenCalledTimes(1)
+    expect(hook.result.current.running).toEqual([older(2, 'RUNNING')])
+    hook.rerender({ busy: true })
+    await tick(2_000)
+    expect(hook.result.current.running).toEqual([])
+    hook.rerender({ busy: false })
+    await tick(10_000)
+    expect(listings()).toBe(2)
+    expect(proposalReview.start).toHaveBeenCalledTimes(1)
+    expect(appends).toEqual([])
+  })
+
+  it('keeps the original order when the recovered choice was deferred but the earlier request is still live', async () => {
+    const newest = proposal(1, 'SUCCEEDED')
+    const older = generation(2, 'RUNNING')
+    stubFetch([[newest, older], [newest, generation(2, 'SUCCEEDED')]])
+    const { schema, appends } = durableSchema(revision(1, 'title'))
+    const { hook, proposalReview } = renderRecovery(schema, { busy: true })
+    await tick(0)
+    expect(proposalReview.start).not.toHaveBeenCalled()
+    hook.rerender({ busy: false })
+    await tick(0)
+    expect(proposalReview.start).toHaveBeenCalledTimes(1)
+    expect(hook.result.current.running).toEqual([older])
+    await tick(2_000)
+    expect(appends).toEqual([])
+    expect(hook.result.current.running).toEqual([])
+  })
+
+  it.each(['absent', 'running', 'finished'])('remembers a live proposal even when it was %s at the last poll', async state => {
+    const current = proposal(1, 'SUCCEEDED')
+    const older = proposal(2, 'RUNNING')
+    const second = state === 'finished' ? [current] : state === 'running' ? [proposal(1, 'RUNNING')] : []
+    stubFetch([[older], [...second, proposal(2, 'SUCCEEDED')]])
+    const { schema } = durableSchema(revision(1, 'title'))
+    const { hook, proposalReview } = renderRecovery(schema)
+    await tick(0)
+    hook.rerender({ busy: true })
+    await tick(2_000)
+    act(() => {
+      const shown = schema.markProposal({
+        draftVersion: schema.snapshot().draftVersion, schemaRevisionId: R1, workflowId: current.workflowId,
+      })
+      shown.release()
+    })
+    hook.rerender({ busy: false })
+    await tick(0)
+    expect(proposalReview.start).not.toHaveBeenCalled()
+  })
+
+  it('does not reopen the proposal already on screen when the first listing is retried', async () => {
+    const current = proposal(1, 'SUCCEEDED')
+    stubFetch([503, [current, proposal(2, 'SUCCEEDED')]])
+    const { schema } = durableSchema(revision(1, 'title'))
+    const { hook, proposalReview } = renderRecovery(schema, { busy: true })
+    await tick(0)
+    act(() => {
+      schema.markProposal({ draftVersion: schema.snapshot().draftVersion, schemaRevisionId: R1, workflowId: current.workflowId }).release()
+    })
+    await tick(2_000)
+    hook.rerender({ busy: false })
+    await tick(0)
+    expect(proposalReview.start).not.toHaveBeenCalled()
+  })
+
+  it.each(['finished', 'running'])('protects the local choice when it disappeared before the first successful listing (%s)', async state => {
+    const current = proposal(1, 'SUCCEEDED')
+    const older = generation(2, 'SUCCEEDED')
+    stubFetch([503, [state === 'finished' ? older : generation(2, 'RUNNING')], [older]])
+    const { schema, appends } = durableSchema(revision(1, 'title'))
+    const { hook } = renderRecovery(schema)
+    await tick(0)
+    act(() => {
+      schema.markProposal({ draftVersion: schema.snapshot().draftVersion, schemaRevisionId: R1, workflowId: current.workflowId }).release()
+    })
+    await tick(2_000)
+    if (state === 'running') expect(hook.result.current.running).toHaveLength(1)
+    await tick(2_000)
+    expect(hook.result.current.running).toEqual([])
+    expect(appends).toEqual([])
+  })
+
+  it('reopens a reviewable proposal when the same listing has a newer edit with no changes', async () => {
+    const unchanged = proposal(1, 'SUCCEEDED', { response: { status: 'proposed', fields: {}, additions: [], issues: [] } })
+    const older = proposal(2, 'SUCCEEDED')
+    stubFetch([[unchanged, older]])
+    const { proposalReview } = renderRecovery(durableSchema(revision(1, 'title')).schema)
+    await tick(0)
+    expect(proposalReview.start.mock.calls.map(args => args[4])).toEqual([older.workflowId])
+  })
+
+  it('a regeneration requested in this tab keeps its note even when an older generation finishes later', async () => {
+    const initial = revision(1, 'title')
+    initial.schemaNodes[0]!.description = 'Original'
+    const { schema, appends } = durableSchema(initial)
+    const current = generation(1, 'SUCCEEDED')
+    stubFetch([[generation(2, 'RUNNING')], [current, generation(2, 'SUCCEEDED')]])
+    renderRecovery(schema)
+    await tick(0)
+    await act(async () => schema.generate(async (_signal, _source, notes) => {
+      notes([{ path: ['title'], description: 'Live suggestion' }])
+      return { _description: initial.recordDescription, title: 'string' }
+    }, { workflowId: current.workflowId }))
+    expect(schema.snapshot().noteRewrites[0]?.proposed).toBe('Live suggestion')
+    await tick(2_000)
+    expect(schema.snapshot().noteRewrites[0]?.proposed).toBe('Live suggestion')
+    expect(appends).toEqual([])
+  })
+
+  it('a no-change result does not suppress a later completion that has something to review', async () => {
+    const unchanged = proposal(1, 'SUCCEEDED', { response: { status: 'proposed', fields: {}, additions: [], issues: [] } })
+    stubFetch([[unchanged, proposal(2, 'RUNNING')], [unchanged, proposal(2, 'SUCCEEDED')]])
+    const { proposalReview } = renderRecovery(durableSchema(revision(1, 'title')).schema)
+    await tick(0)
+    expect(proposalReview.start).not.toHaveBeenCalled()
+    await tick(2_000)
+    expect(proposalReview.start).toHaveBeenCalledTimes(1)
+    expect(proposalReview.start.mock.calls[0]?.[4]).toEqual(`edit:${uuid(2)}`)
+  })
+
+  it('a later admission can still take over when the first review closes', async () => {
+    const previous = proposal(2, 'SUCCEEDED')
+    stubFetch([[proposal(1, 'RUNNING'), previous], [proposal(1, 'SUCCEEDED'), previous]])
+    const { hook, proposalReview } = renderRecovery(durableSchema(revision(1, 'title')).schema)
+    await tick(0)
+    hook.rerender({ busy: true })
+    await tick(2_000)
+    hook.rerender({ busy: false })
+    await tick(0)
+    expect(proposalReview.start.mock.calls.map(args => args[4])).toEqual([previous.workflowId, `edit:${uuid(1)}`])
+  })
+
+  it('a late generation cannot replace the rewrite already offered on the same base', async () => {
+    const initial = revision(1, 'title')
+    initial.schemaNodes[0]!.description = 'Original'
+    const newest = generation(1, 'SUCCEEDED', {
+      template: { _description: initial.recordDescription, title: 'string' },
+      fieldDescriptions: [{ path: ['title'], description: 'Latest suggestion' }],
+    })
+    stubFetch([[newest, generation(2, 'RUNNING')], [newest, generation(2, 'SUCCEEDED')]])
+    const { schema, appends } = durableSchema(initial)
+    renderRecovery(schema)
+    await tick(0)
+    expect(schema.snapshot().noteRewrites[0]?.proposed).toBe('Latest suggestion')
+    await tick(2_000)
+    expect(appends).toEqual([])
+    expect(schema.snapshot().noteRewrites[0]?.proposed).toBe('Latest suggestion')
   })
 
   it('a restored model_key_required failure resends the keys once', async () => {
@@ -416,6 +574,6 @@ describe('useModelOperationRecovery', () => {
     await tick(0)
     act(() => hook.result.current.stop(`suggestion:${uuid(1)}`))
     await tick(0)
-    expect(stub.requests).toContain(`DELETE /api/model-operations/${encodeURIComponent(`suggestion:${uuid(1)}`)}`)
+    expect(stub.requests).toContain(`DELETE /api/model-operations/${encodeURIComponent(`suggestion:${uuid(1)}`)}?stopOnly=1`)
   })
 })

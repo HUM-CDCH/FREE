@@ -487,6 +487,8 @@ export type SchemaEditorSnapshot = {
   cancellationError: string | null
   /** Proposed rewrites of existing field notes are kept outside the extractable draft. */
   noteRewrites: readonly NoteRewrite[]
+  /** Identifies an offer made between recovery polls, even if it has already been dismissed. */
+  presentedOperation?: Readonly<{ workflowId: string; baseSchemaRevisionId: string | null }>
   /** Editor payload; null until the first generation or adoption. */
   draft: SchemaDefinition | null
   /** Increments for every whole-draft mutation, including description edits. */
@@ -553,7 +555,7 @@ export type SchemaEditorController = {
   inputHandle(): SchemaInputHandle | null
   beginInput(kind: SchemaLocalInput['kind'], value: string, commit: (value: string) => SchemaDefinition): SchemaInputHandle
   prepareUse(): Promise<PreparedSchema>
-  markProposal(base?: { draftVersion: number; schemaRevisionId: string | null }): SchemaProposalHandle
+  markProposal(base?: { draftVersion: number; schemaRevisionId: string | null; workflowId?: string | null }): SchemaProposalHandle
   snapshot(): SchemaEditorSnapshot
   subscribe(listener: () => void): () => void
 
@@ -774,6 +776,7 @@ export function createSchemaEditorController(
   let preparing = false
   let proposal: symbol | null = null
   let noteRewrites: readonly NoteRewrite[] = []
+  let presentedOperation: SchemaEditorSnapshot['presentedOperation']
   let noteEpoch = 0
 
   // Only an unchanged revision can recover an already rejected generation.
@@ -873,6 +876,7 @@ export function createSchemaEditorController(
       generationError,
       cancellationError,
       noteRewrites,
+      ...(presentedOperation && { presentedOperation }),
       draft,
       draftVersion,
       replacementVersion,
@@ -1469,6 +1473,7 @@ export function createSchemaEditorController(
       const baseScope = currentScope()
       const baseEpoch = replacementVersion
       const token = Symbol('proposal')
+      if (base?.workflowId) presentedOperation = { workflowId: base.workflowId, baseSchemaRevisionId: baseRevision }
       proposal = token; publish()
       function validity(): SchemaProposalValidity {
         if (proposal !== token || !draft || baseVersion !== draftVersion || baseRevision !== currentExtractableRevisionId() || baseEpoch !== replacementVersion || baseScope !== currentScope() || disposed)
@@ -1566,6 +1571,7 @@ export function createSchemaEditorController(
           return
         }
         generatedVersion = replacementVersion
+        if (options.workflowId) presentedOperation = { workflowId: options.workflowId, baseSchemaRevisionId: baseRevisionId }
         offerRewrites(rewrites, baseRevisionId, options.discardRewrites, options.workflowId)
         generating = false
         publish()

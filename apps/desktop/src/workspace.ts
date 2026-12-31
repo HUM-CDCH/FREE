@@ -1904,7 +1904,11 @@ export class Workspace {
         return this.schemaOperations.list(p)
       }
       case 'deleteModelOperation': {
-        const p = operationScopeParams.extend({ workflowId: z.string().regex(MODEL_OPERATION_WORKFLOW_ID) }).parse(params)
+        const p = operationScopeParams.extend({
+          workflowId: z.string().regex(MODEL_OPERATION_WORKFLOW_ID),
+          stopOnly: z.literal(true).optional(),
+          discardNoteRewritesFor: uuid.optional(),
+        }).parse(params)
         this.assertProjectSource(p.projectId, p.sourceRevisionId)
         const running = this.schemaOperations.remove(p, p.workflowId)
         if (running) this.activeOps.get(running)?.abort()

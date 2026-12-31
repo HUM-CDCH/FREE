@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { Error as DBOSErrors, type DBOSClient } from '@dbos-inc/dbos-sdk'
+import { Error as DBOSErrors, type DBOSClient, type WorkflowStatus } from '@dbos-inc/dbos-sdk'
 import { INTERRUPTED_FAILURE } from 'db'
 import { STUDIO_QUEUE } from '../server/dbos.js'
 import { awaitWorkflowOutcome } from '../server/workflowOutcome.js'
+import { MODEL_OPERATION_WORKFLOW_ID } from '../shared/modelOperation.contract.js'
 import { ApiError, persistenceUnavailable } from './_http.js'
 
 /** Only a digest of the displayed, non-secret destinations enters workflow history. */
@@ -35,6 +36,48 @@ export type OperationStart<I> = Readonly<{
   input: I
 }>
 
+/** DBOS stamps createdAt with wall time. Older releases had no admission order. */
+export function admissionOrder(status: Pick<WorkflowStatus, 'attributes'>): number {
+  const order = status.attributes?.admissionOrder
+  return typeof order === 'number' && Number.isSafeInteger(order) && order > 0 ? order : 0
+}
+
+export function operationHistory(owner: string, projectContextId: string, extractionSchemaId: string | null) {
+  return {
+    workflow_id_prefix: ['suggestion:', 'edit:'],
+    authenticatedUser: owner,
+    // DBOS JSONB containment matches an explicit null only for first generations.
+    attributes: { projectContextId, extractionSchemaId },
+    loadInput: false,
+    loadOutput: false,
+  }
+}
+
+// Studio has a single admission client shared by overlapping Vite hosts. DBOS deletes by ID alone.
+// Serialize a project's admissions with the final checks and deletion of finished proposals. No
+// model call or wait for a workflow runs in this section. Independent projects never wait on it.
+type Admissions = { lastOrder: number; pending: Map<string, Promise<void>> }
+const clients = ((globalThis as { [key: symbol]: WeakMap<ModelOperationClient, Admissions> | undefined })[
+  Symbol.for('free.studio.templateAdmissions')
+] ??= new WeakMap<ModelOperationClient, Admissions>())
+
+export async function withTemplateWrite<T>(
+  client: ModelOperationClient, projectContextId: string, write: (state: Admissions) => Promise<T>,
+): Promise<T> {
+  const state = clients.get(client) ?? { lastOrder: 0, pending: new Map<string, Promise<void>>() }
+  clients.set(client, state)
+  const previous = state.pending.get(projectContextId)
+  const done = Promise.withResolvers<void>()
+  state.pending.set(projectContextId, done.promise)
+  try {
+    await previous
+    return await write(state)
+  } finally {
+    if (state.pending.get(projectContextId) === done.promise) state.pending.delete(projectContextId)
+    done.resolve()
+  }
+}
+
 /** What a model step returns instead of throwing (spec, *Typed results*): an ApiError's own status, code and copy —
  *  FREE's words — and nothing else. A step that rethrew would hand a provider error's cause to DBOS's serializer. */
 export function operationFailureOf(error: unknown): OperationFailure {
@@ -53,15 +96,30 @@ const conflict = () =>
  */
 export async function startOrJoinOperation<I>(client: ModelOperationClient, start: OperationStart<I>): Promise<void> {
   let recorded: Awaited<ReturnType<ModelOperationClient['getWorkflow']>>
-  try {
+  async function enqueue(attributes: Record<string, unknown>) {
     await client.enqueue({
       queueName: STUDIO_QUEUE,
       workflowName: start.workflowName,
       workflowID: start.workflowID,
       authenticatedUser: start.owner,
-      attributes: { ...start.attributes },
+      attributes,
     }, start.input)
-    recorded = await client.getWorkflow(start.workflowID)
+    return client.getWorkflow(start.workflowID)
+  }
+  try {
+    const { projectContextId, extractionSchemaId } = start.attributes
+    if (projectContextId && extractionSchemaId !== undefined && MODEL_OPERATION_WORKFLOW_ID.test(start.workflowID)) {
+      recorded = await withTemplateWrite(client, projectContextId, async state => {
+        // Read the persisted maximum after restart or restore. A replay keeps its original attributes.
+        const prior = await client.listWorkflows(operationHistory(start.owner, projectContextId, extractionSchemaId))
+        const next = prior.reduce((max, status) => Math.max(max, admissionOrder(status)), state.lastOrder) + 1
+        if (!Number.isSafeInteger(next)) throw new Error('Template operation order exhausted.')
+        state.lastOrder = next
+        return enqueue({ ...start.attributes, admissionOrder: next })
+      })
+    } else {
+      recorded = await enqueue({ ...start.attributes })
+    }
   } catch (cause) {
     // DBOS refuses the enqueue itself when the ID already names another workflow: a conflict, not an outage.
     if (cause instanceof DBOSErrors.DBOSConflictingWorkflowError) throw conflict()

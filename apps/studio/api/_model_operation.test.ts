@@ -10,6 +10,7 @@ import {
   expectedModelRoutes,
   operationFailureOf,
   startOrJoinOperation,
+  withTemplateWrite,
   type ModelOperationClient,
   type OperationStart,
 } from './_model_operation.js'
@@ -56,8 +57,41 @@ describe('startOrJoinOperation', () => {
       workflowName: 'suggestSchema',
       workflowID: `suggestion:${OPERATION}`,
       authenticatedUser: OWNER,
-      attributes: { projectContextId: 'p', extractionSchemaId: null },
+      attributes: { projectContextId: 'p', extractionSchemaId: null, admissionOrder: 1 },
     }, input)
+  })
+
+  it('reserves different positions for overlapping admissions, starting above restored metadata', async () => {
+    const client = fakeClient({ workflowName: 'suggestSchema', input: [input] })
+    client.listWorkflows.mockResolvedValue([{ attributes: { admissionOrder: 41 } }] as never)
+    const second = { ...start, workflowID: 'edit:51000000-0000-4000-8009-0000000000f0' }
+    await Promise.all([startOrJoinOperation(client, start), startOrJoinOperation(client, second)])
+    expect(client.listWorkflows).toHaveBeenCalledWith({
+      workflow_id_prefix: ['suggestion:', 'edit:'], authenticatedUser: OWNER, attributes: start.attributes,
+      loadInput: false, loadOutput: false,
+    })
+    expect(client.enqueue).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      attributes: { ...start.attributes, admissionOrder: 42 },
+    }), input)
+    expect(client.enqueue).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      attributes: { ...start.attributes, admissionOrder: 43 },
+    }), input)
+  })
+
+  it('waits for the final Discard check before re-enqueuing, even if deletion fails, without blocking another project', async () => {
+    const client = fakeClient({ workflowName: 'suggestSchema', input: [input] })
+    const gate = Promise.withResolvers<void>()
+    const removing = withTemplateWrite(client, 'p', () => gate.promise)
+    const retry = startOrJoinOperation(client, start)
+    const another = { ...start, workflowID: 'suggestion:51000000-0000-4000-8009-0000000000f0',
+      attributes: { ...start.attributes, projectContextId: 'other' } }
+    await startOrJoinOperation(client, another)
+    expect(client.enqueue).toHaveBeenCalledOnce()
+    expect(client.enqueue).toHaveBeenCalledWith(expect.objectContaining({ workflowID: another.workflowID }), input)
+    gate.reject(new Error('Discard failed'))
+    await expect(removing).rejects.toThrow('Discard failed')
+    await retry
+    expect(client.enqueue).toHaveBeenLastCalledWith(expect.objectContaining({ workflowID: start.workflowID }), input)
   })
 
   it('a reused operation ID with the same input joins it; any other input or workflow name is 409 operation_conflict', async () => {

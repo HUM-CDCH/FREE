@@ -71,7 +71,7 @@ describe('POST /api/generate_schema', () => {
     expect(enqueued).toEqual([{
       options: {
         queueName: 'studio', workflowName: 'suggestSchema', workflowID: `suggestion:${OPERATION}`, authenticatedUser: ACCOUNT,
-        attributes: { projectContextId: PROJECT, sourceDocumentId: DOCUMENT, sourceRepresentationRevisionId: SOURCE_REVISION, extractionSchemaId: null },
+        attributes: { admissionOrder: 1, projectContextId: PROJECT, sourceDocumentId: DOCUMENT, sourceRepresentationRevisionId: SOURCE_REVISION, extractionSchemaId: null },
       },
       input: {
         operationId: OPERATION, owner: ACCOUNT, projectContextId: PROJECT, sourceRepresentationRevisionId: SOURCE_REVISION,

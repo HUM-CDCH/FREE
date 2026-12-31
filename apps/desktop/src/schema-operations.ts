@@ -95,12 +95,32 @@ export class SchemaOperations {
     return { operations: operations.map(projectOperation) }
   }
 
-  remove(scope: Scope, workflowId: string) {
+  remove(scope: Scope & { stopOnly?: boolean; discardNoteRewritesFor?: string }, workflowId: string) {
     const [prefix, id] = workflowId.split(':')
-    const row = this.q.write(() => this.q.db.prepare(`DELETE FROM schema_operation
-      WHERE projectId=? AND sourceRevisionId=? AND id=? AND kind=? RETURNING result`)
-      .get(scope.projectId, scope.sourceRevisionId, id, prefix === 'edit' ? 'proposal' : 'generation'))
-    return row?.result === null ? id : null
+    const { projectId, sourceRevisionId, stopOnly, discardNoteRewritesFor } = scope
+    const db = this.q.db
+    return this.q.write(() => {
+      const row = db.prepare(`SELECT ordinal, baseRevisionId, result IS NOT NULL AS finished FROM schema_operation
+        WHERE projectId=? AND sourceRevisionId=? AND id=? AND kind=?`)
+        .get(projectId, sourceRevisionId, id, prefix === 'edit' ? 'proposal' : 'generation')
+      if (!row) return null
+      if (discardNoteRewritesFor !== undefined) {
+        if (stopOnly || prefix !== 'suggestion' || !row.finished || row.baseRevisionId !== discardNoteRewritesFor) {
+          throw Error('invalid_request')
+        }
+      } else if (row.finished) {
+        // A late Stop never discards a completed request. Discard addresses only finished edits
+        // through the selected proposal on this base, including when a later one is still running.
+        if (!stopOnly && prefix === 'edit') {
+          db.prepare(`DELETE FROM schema_operation WHERE projectId=? AND sourceRevisionId=? AND baseRevisionId=?
+            AND kind='proposal' AND result IS NOT NULL AND ordinal<=?`)
+            .run(projectId, sourceRevisionId, row.baseRevisionId, row.ordinal)
+        }
+        return null
+      }
+      db.prepare('DELETE FROM schema_operation WHERE ordinal=?').run(row.ordinal)
+      return row.finished ? null : id
+    })
   }
 
   async track<T>(start: Start | null, signal: AbortSignal, run: () => Promise<T>, select: (output: T) => Result | null): Promise<T> {
@@ -124,10 +144,6 @@ export class SchemaOperations {
       this.q.write(() => {
         // Discard, Clear or a new saved revision may have retired this operation during the model call.
         db.prepare('UPDATE schema_operation SET result=? WHERE id=? AND result IS NULL').run(JSON.stringify(result), operationId)
-        db.prepare(`DELETE FROM schema_operation WHERE projectId=? AND sourceRevisionId=? AND baseRevisionId IS ?
-          AND result IS NOT NULL AND ordinal < (SELECT max(ordinal) FROM schema_operation
-            WHERE projectId=? AND sourceRevisionId=? AND baseRevisionId IS ? AND result IS NOT NULL)`)
-          .run(projectId, sourceRevisionId, baseRevisionId, projectId, sourceRevisionId, baseRevisionId)
       })
       stored = true
       return output

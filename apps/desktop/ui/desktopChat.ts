@@ -192,9 +192,9 @@ export function desktopSchemaChatTransport(options: {
           })
           return modelOperationListingSchema.parse(result).operations
         },
-        async remove(workflowId) {
+        async remove(workflowId, intent) {
           await invoke('deleteModelOperation', {
-            projectId: options.projectId, sourceRevisionId: options.recoverySourceRevisionId, workflowId,
+            projectId: options.projectId, sourceRevisionId: options.recoverySourceRevisionId, workflowId, ...intent,
           })
         },
       },
