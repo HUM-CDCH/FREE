@@ -91,8 +91,14 @@ type StudioComposition = {
 export function apiFunctions(configuredBasePath: string): Plugin {
   const basePath = canonicalStudioBasePath(configuredBasePath)
   const generatedSessionSecret = randomBytes(32)
+  // Vite awaits closeBundle during shutdown. HTTP close listeners alone
+  // cannot delay process exit. Keep each environment tied to its own host.
+  const closeHost = new WeakMap<object, () => Promise<void>>()
   return {
     name: 'free-api-functions',
+    closeBundle() {
+      return closeHost.get(this.environment)?.()
+    },
     async configureServer(server) {
       const composeStudio = async (): Promise<StudioComposition> => {
         const studio = (await server.ssrLoadModule(
@@ -155,7 +161,23 @@ export function apiFunctions(configuredBasePath: string): Plugin {
         return { studio, app, studioOrigin }
       }
 
-      const developmentHost = await createDevelopmentHost(server, composeStudio)
+      // Recovery can open a provider while the first composition is still
+      // loading. Register shutdown before waiting for that composition.
+      const pending = createDevelopmentHost(server, composeStudio)
+      const close = () => pending.then((host) => host.close(), () => undefined)
+      for (const environment of Object.values(server.environments))
+        closeHost.set(environment, close)
+
+      const developmentHost = await pending.catch(async (error) => {
+        // Vite installed its exit listeners before configureServer. A failed
+        // replacement must release its listeners without closing the live host.
+        try {
+          await server.close()
+        } catch (closeError) {
+          server.config.logger.error(String(closeError))
+        }
+        throw error
+      })
 
       server.middlewares.use(async (request, response, next) => {
         try {

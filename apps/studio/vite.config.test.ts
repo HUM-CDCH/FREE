@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer, loadEnv, type Plugin } from 'vite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { currentDevelopmentProviders } from './server/developmentProviders.js'
 import studioConfig, {
   apiFunctions,
   developmentStudioOrigin,
@@ -12,6 +13,7 @@ import studioConfig, {
 } from './vite.config.js'
 
 const temporaryDirectories: string[] = []
+const closeTestServers: Array<() => void> = []
 
 vi.mock('vite', async (importOriginal) => {
   const vite = await importOriginal<typeof import('vite')>()
@@ -127,7 +129,7 @@ describe('PDF.js assets', () => {
 function prepareDecoderAssets(root: string) {
   const hook = pdfjsWasmAssets('serve', root).config
   if (typeof hook !== 'function') throw new Error('Expected config hook')
-  return hook({}, { command: 'serve', mode: 'development' })
+  return hook.call({} as never, {}, { command: 'serve', mode: 'development' })
 }
 
 function temporaryDirectory(): string {
@@ -159,11 +161,16 @@ beforeEach(() => {
   vi.stubEnv('FREE_KEI_QUEUE_DATABASE_URL', DEVELOPMENT_QUEUE_URL)
 })
 
-afterEach(() => {
+afterEach(async () => {
   vi.useRealTimers()
-  vi.unstubAllEnvs()
-  for (const directory of temporaryDirectories.splice(0))
-    rmSync(directory, { recursive: true, force: true })
+  try {
+    for (const close of closeTestServers.splice(0)) close()
+    await vi.waitFor(() => expect(currentDevelopmentProviders()).toBeUndefined(), { interval: 5 })
+  } finally {
+    vi.unstubAllEnvs()
+    for (const directory of temporaryDirectories.splice(0))
+      rmSync(directory, { recursive: true, force: true })
+  }
 })
 
 type StudioDbosModule = {
@@ -191,6 +198,9 @@ function developmentServer(options: {
 }) {
   const watched = new Map<string, (file: string) => void>()
   const httpServerListeners = new Map<string, () => void>()
+  const closeHttpServer = () => httpServerListeners.get('close')?.()
+  closeTestServers.push(closeHttpServer)
+  const close = vi.fn(async () => undefined)
   const serverModules = new Set<string>()
   const onFileChange = vi.fn()
   const use = vi.fn()
@@ -212,7 +222,8 @@ function developmentServer(options: {
     loaded: (path: string) =>
       ssrLoadModule.mock.calls.filter(([loaded]) => loaded === path).length,
     change: (file: string) => watched.get('change')?.(file),
-    closeHttpServer: () => httpServerListeners.get('close')?.(),
+    close,
+    closeHttpServer,
     middleware: () =>
       use.mock.calls[0]![0] as (
         request: IncomingMessage,
@@ -220,6 +231,7 @@ function developmentServer(options: {
         next: (error?: Error) => void,
       ) => Promise<void>,
     server: {
+      close,
       config: {
         mode: options.mode ?? 'development',
         root: temporaryDirectory(),
@@ -269,10 +281,62 @@ function studioModules(parts: {
 function configureServerHook(plugin: Plugin) {
   if (typeof plugin.configureServer !== 'function')
     throw new Error('Expected a Vite configureServer hook.')
-  return plugin.configureServer
+  return plugin.configureServer.bind({} as never)
 }
 
 describe('Vite Hono integration', () => {
+  it('awaits the real SSR Codex provider when Vite closes, even before listen', async () => {
+    const dbos = studioDbosModule()
+    const stub = developmentServer({
+      dbos,
+      ssrLoadModule: studioModules({ createStudioApp: vi.fn(async () => ({})) }),
+    })
+    // Exercise Vite's own closeBundle and SSR loader. No database or model call.
+    const server = await createServer({
+      configFile: false, publicDir: false, envFile: false,
+      root: import.meta.dirname, cacheDir: temporaryDirectory(),
+      server: { host: '127.0.0.1', watch: null, ws: false, hmr: false },
+      optimizeDeps: { noDiscovery: true, include: [] },
+      plugins: [{
+        name: 'stub-studio-composition', enforce: 'pre',
+        configureServer(vite) {
+          const load = vite.ssrLoadModule.bind(vite)
+          vite.ssrLoadModule = (path, ...args) => path.startsWith('/server/')
+            ? stub.ssrLoadModule(path)
+            : load(path, ...args)
+        },
+      }, apiFunctions('/')],
+    })
+    const gate = Promise.withResolvers<void>()
+    let provider: typeof import('./api/_provider.js') | undefined
+    try {
+      provider = await server.ssrLoadModule('/api/_provider.ts') as typeof import('./api/_provider.js')
+      const close = provider.closeProviderRuntime
+      const closing = vi.spyOn(provider.providerRuntime, 'close').mockImplementation(async () => {
+        await gate.promise
+        await close()
+      })
+      const resolveTarget = () => provider!.providerTable['codex-cli'].createModel({
+        id: 'test', name: 'Codex', provider: 'codex-cli', baseUrl: null, hasKey: false,
+      }, 'manual/model')
+      resolveTarget()
+      let done = false
+      const stopped = server.close().then(() => { done = true })
+      await vi.waitFor(() => expect(closing).toHaveBeenCalledOnce())
+      expect(dbos.shutdownStudioDbos).toHaveBeenCalledOnce()
+      expect(done).toBe(false)
+      expect(resolveTarget).toThrow(/shutting down/)
+      gate.resolve()
+      await stopped
+      expect(resolveTarget).toThrow(/shutting down/)
+      expect(closing).toHaveBeenCalledOnce()
+    } finally {
+      gate.resolve()
+      await server.close()
+      await provider?.closeProviderRuntime()
+    }
+  }, 20_000)
+
   it.each([
     {
       reason: 'noncanonical base64',
@@ -359,7 +423,7 @@ describe('Vite Hono integration', () => {
   it('loads one shared application root and delegates every request to it', async () => {
     const app = {}
     const clientFallback = vi.fn(() => new Response(null))
-    const createStudioApp = vi.fn(async () => app)
+    const createStudioApp = vi.fn<(options: Record<string, unknown>) => Promise<unknown>>(async () => app)
     const handleStudioNodeRequest = vi.fn(async () => true)
     const development = developmentServer({
       ssrLoadModule: studioModules({
@@ -529,20 +593,29 @@ describe('Vite Hono integration', () => {
       ssrLoadModule: studioModules({ createStudioApp: vi.fn(async () => ({})) }),
     })
     await configureServerHook(apiFunctions('/free'))(replaced.server)
+    const previous = { close: vi.fn(async () => undefined) }
+    const providers = currentDevelopmentProviders()!
+    providers.active.add(previous)
     const restarted = developmentServer({
       dbos,
       ssrLoadModule: studioModules({ createStudioApp: vi.fn(async () => ({})) }),
     })
     await configureServerHook(apiFunctions('/free'))(restarted.server)
+    expect(currentDevelopmentProviders()).toBe(providers)
+    const latest = { close: vi.fn(async () => undefined) }
+    providers.active.add(latest)
 
     replaced.closeHttpServer()
     await new Promise((resolve) => setImmediate(resolve))
     expect(dbos.shutdownStudioDbos).not.toHaveBeenCalled()
 
+    expect(previous.close).not.toHaveBeenCalled()
+    expect(latest.close).not.toHaveBeenCalled()
     restarted.closeHttpServer()
-    await vi.waitFor(() =>
-      expect(dbos.shutdownStudioDbos).toHaveBeenCalledOnce(),
-    )
+    await vi.waitFor(() => expect(currentDevelopmentProviders()).toBeUndefined())
+    expect(dbos.shutdownStudioDbos).toHaveBeenCalledOnce()
+    expect(previous.close).toHaveBeenCalledOnce()
+    expect(latest.close).toHaveBeenCalledOnce()
   })
 
   it('a restart that fails to configure leaves DBOS to the server that keeps running', async () => {
@@ -552,6 +625,8 @@ describe('Vite Hono integration', () => {
       ssrLoadModule: studioModules({ createStudioApp: vi.fn(async () => ({})) }),
     })
     await configureServerHook(apiFunctions('/free'))(running.server)
+    const retained = { close: vi.fn(async () => undefined) }
+    currentDevelopmentProviders()!.active.add(retained)
     const failed = developmentServer({
       dbos,
       ssrLoadModule: studioModules({
@@ -564,10 +639,125 @@ describe('Vite Hono integration', () => {
       configureServerHook(apiFunctions('/free'))(failed.server),
     ).rejects.toThrow('Unexpected token')
 
+    expect(failed.close).toHaveBeenCalledOnce()
+    expect(running.close).not.toHaveBeenCalled()
+    expect(retained.close).not.toHaveBeenCalled()
     running.closeHttpServer()
-    await vi.waitFor(() =>
-      expect(dbos.shutdownStudioDbos).toHaveBeenCalledOnce(),
+    await vi.waitFor(() => expect(retained.close).toHaveBeenCalledOnce())
+    expect(dbos.shutdownStudioDbos).toHaveBeenCalledOnce()
+  })
+
+  it.each([true, false])('both hosts await the same shutdown during restart (composition succeeds: %s)', async (succeeds) => {
+    const dbos = studioDbosModule()
+    const original = developmentServer({
+      dbos, ssrLoadModule: studioModules({ createStudioApp: async () => ({}) }),
+    })
+    await configureServerHook(apiFunctions('/free'))(original.server)
+    const stopping = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const provider = { close: vi.fn(async () => {
+      stopping.resolve()
+      await release.promise
+    }) }
+    currentDevelopmentProviders()!.active.add(provider)
+    const composing = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const replacement = developmentServer({
+      dbos, ssrLoadModule: studioModules({ createStudioApp: async () => {
+        composing.resolve()
+        await resume.promise
+        if (!succeeds) throw new Error('incomplete restart')
+        return {}
+      } }),
+    })
+    const plugin = apiFunctions('/free')
+    const started = Promise.resolve(configureServerHook(plugin)(replacement.server)).then(
+      () => true,
+      (error: Error) => { expect(error.message).toBe('incomplete restart'); return false },
     )
+    await composing.promise
+    original.closeHttpServer()
+    await stopping.promise
+    const { environments } = replacement.server as { environments: { ssr: object } }
+    if (typeof plugin.closeBundle !== 'function') throw new Error('Expected a closeBundle hook.')
+    let finished = false
+    const closed = Promise.resolve(plugin.closeBundle.call({ environment: environments.ssr } as never))
+      .then(() => { finished = true })
+    resume.resolve()
+    try {
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(finished).toBe(false)
+    } finally {
+      release.resolve()
+      await closed
+    }
+    expect(await started).toBe(succeeds)
+    expect(dbos.shutdownStudioDbos).toHaveBeenCalledOnce()
+    expect(provider.close).toHaveBeenCalledOnce()
+  })
+
+  it('cleans up a provider acquired before the first composition fails', async () => {
+    expect(currentDevelopmentProviders()).toBeUndefined()
+    const provider = { close: vi.fn(async () => undefined) }
+    const failed = developmentServer({
+      ssrLoadModule: studioModules({ createStudioApp: async () => {
+        currentDevelopmentProviders()!.active.add(provider)
+        throw new Error('incomplete startup')
+      } }),
+    })
+    await expect(configureServerHook(apiFunctions('/free'))(failed.server)).rejects.toThrow('incomplete startup')
+    expect(failed.dbos.shutdownStudioDbos).toHaveBeenCalledOnce()
+    expect(provider.close).toHaveBeenCalledOnce()
+    expect(failed.close).toHaveBeenCalledOnce()
+    expect(currentDevelopmentProviders()).toBeUndefined()
+  })
+
+  it('awaits shutdown requested while the first composition is still loading', async () => {
+    const composing = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const provider = { close: vi.fn(async () => undefined) }
+    const development = developmentServer({
+      ssrLoadModule: studioModules({ createStudioApp: async () => {
+        currentDevelopmentProviders()!.active.add(provider)
+        composing.resolve()
+        await resume.promise
+        return {}
+      } }),
+    })
+    const plugin = apiFunctions('/free')
+    const pending = configureServerHook(plugin)(development.server)
+    await composing.promise
+    const { environments } = development.server as { environments: { ssr: object } }
+    if (typeof plugin.closeBundle !== 'function') throw new Error('Expected a closeBundle hook.')
+    const closing = plugin.closeBundle.call({ environment: environments.ssr } as never)
+    resume.resolve()
+    await pending
+    await closing
+    expect(development.dbos.shutdownStudioDbos).toHaveBeenCalledOnce()
+    expect(provider.close).toHaveBeenCalledOnce()
+  })
+
+  it('closes providers acquired during recovery and recomposition even if another shutdown fails', async () => {
+    const dbos = studioDbosModule()
+    const first = { close: vi.fn(async () => { throw new Error('first provider failed') }) }
+    const second = { close: vi.fn(async () => undefined) }
+    dbos.launchStudioDbos.mockImplementation(async () => currentDevelopmentProviders()!.active.add(first))
+    dbos.shutdownStudioDbos.mockRejectedValueOnce(new Error('DBOS shutdown failed'))
+    const compose = vi.fn(async () => ({}))
+    const server = developmentServer({ dbos, ssrLoadModule: studioModules({ createStudioApp: compose }) })
+    await configureServerHook(apiFunctions('/free'))(server.server)
+    const path = '/workspace/apps/studio/server/app.ts'
+    server.serverModules.add(path)
+    server.change(path)
+    await vi.waitFor(() => expect(compose).toHaveBeenCalledTimes(2))
+    expect(first.close).not.toHaveBeenCalled()
+    currentDevelopmentProviders()!.active.add(second)
+    server.closeHttpServer()
+    await vi.waitFor(() => expect(currentDevelopmentProviders()).toBeUndefined())
+    expect(first.close).toHaveBeenCalledOnce()
+    expect(second.close).toHaveBeenCalledOnce()
+    expect(server.logger.error).toHaveBeenCalledWith(expect.stringContaining('first provider failed'))
+    expect(server.logger.error).toHaveBeenCalledWith(expect.stringContaining('DBOS shutdown failed'))
   })
 
   it('shuts DBOS down when the HTTP server closes', async () => {
@@ -701,7 +891,7 @@ describe('Vite Hono integration', () => {
   it('drives development sign-in through the mock OIDC issuer when configured', async () => {
     vi.stubEnv('FREE_ENTRA_MOCK_ISSUER', 'http://mock-oidc:8080/dev')
     vi.stubEnv('FREE_ENTRA_MOCK_BROWSER_ISSUER', 'http://localhost:8444/dev')
-    const createStudioApp = vi.fn(async () => ({}))
+    const createStudioApp = vi.fn<(options: Record<string, unknown>) => Promise<unknown>>(async () => ({}))
     const development = developmentServer({
       ssrLoadModule: studioModules({ createStudioApp }),
     })

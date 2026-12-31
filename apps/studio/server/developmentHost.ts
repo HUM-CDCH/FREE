@@ -1,6 +1,7 @@
 import { normalizePath, type ViteDevServer } from 'vite'
 import { relative } from 'node:path'
 import { studioDatabaseUrls } from './config.js'
+import { adoptDevelopmentProviders, detachDevelopmentProviders } from './developmentProviders.js'
 
 const RELOAD_COALESCE_MS = 50
 
@@ -24,6 +25,7 @@ type StudioWorkflowsModule = typeof import('./workflows.js')
 
 export type DevelopmentHost<T> = {
   composition(): Promise<T>
+  close(): Promise<void>
 }
 
 // Owns process-wide development state: DBOS, launched once per process, the
@@ -121,16 +123,50 @@ export async function createDevelopmentHost<T>(
   server.watcher.on('change', recompose)
   server.watcher.on('unlink', recompose)
   const host = {}
-  server.httpServer?.once('close', () => {
+  // DBOS recovery can resolve a model before the first request. A replacement
+  // server adopts the same providers, including those held by old workflows.
+  const providers = server.httpServer ? adoptDevelopmentProviders() : undefined
+  if (providers?.stopping) {
+    await providers.stopping
+    throw new Error('The development server is shutting down.')
+  }
+  if (providers) developmentProcess[DBOS_OWNER] ??= host
+  const stop = async () => {
+    if (!providers) return
+    try {
+      await stopDbos()
+      await Promise.all([...providers.active].map(async (provider) => {
+        try {
+          await provider.close()
+        } catch (error) {
+          reportError(error)
+        }
+      }))
+    } finally {
+      providers.active.clear()
+      detachDevelopmentProviders(providers)
+    }
+  }
+  const close = () => {
     if (reload) clearTimeout(reload)
-    if (developmentProcess[DBOS_OWNER] !== host) return
+    if (!providers) return Promise.resolve()
+    // SIGTERM may reach both Vite servers during restart. Either one's
+    // listener can exit the process, so both must wait for the same cleanup.
+    if (providers.stopping) return providers.stopping
+    if (developmentProcess[DBOS_OWNER] !== host) return Promise.resolve()
     delete developmentProcess[DBOS_OWNER]
-    void stopDbos()
-  })
+    providers.stopping = Promise.resolve().then(stop)
+    return providers.stopping
+  }
+  server.httpServer?.once('close', () => { void close() })
 
-  // Fail configuration before the server listens rather than on first use.
-  await composition()
-  // A restart that fails to configure leaves DBOS to the server that keeps running.
-  if (server.httpServer) developmentProcess[DBOS_OWNER] = host
-  return { composition }
+  // A failed restart leaves DBOS and the providers with the running server.
+  try {
+    await composition()
+  } catch (error) {
+    await close()
+    throw error
+  }
+  if (providers && !providers.stopping) developmentProcess[DBOS_OWNER] = host
+  return { composition, close }
 }

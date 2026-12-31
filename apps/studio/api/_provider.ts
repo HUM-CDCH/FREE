@@ -32,6 +32,7 @@ import {
 } from '../shared/providerDiscovery.js'
 import { withThinkingOff } from '../shared/providerTransport.js'
 import { CLAUDE_STATIC_MODELS, isCliProvider, providerDescriptors } from '../shared/providerCatalog.js'
+import { currentDevelopmentProviders } from '../server/developmentProviders.js'
 import { deploymentModels } from './_deployment_models.js'
 import { ApiError } from './_http.js'
 import { requireModelKey, studioProcess, withStepCancellation, type ModelKeyCache } from './_model_keys.js'
@@ -129,14 +130,20 @@ export function createRestrictedCodexProvider(
 }
 
 // The app server owns a process and intentionally survives requests. Models are not cached.
+// Bind this SSR generation to the host that loaded it, including after a
+// reload. A late workflow must not reopen a provider on a stopped host.
+const developmentProviders = currentDevelopmentProviders()
 let codexAppServer: CodexAppServerProvider | null = null
 let codexSandboxDirectory: string | null = null
 function codexProvider(): CodexAppServerProvider {
+  if (developmentProviders?.stopping)
+    throw new ApiError(503, 'unexpected_failure', 'The development server is shutting down.')
   if (codexAppServer) return codexAppServer
   const workingDirectory = isolatedCodexWorkingDirectory()
   try {
     codexAppServer = createRestrictedCodexProvider(workingDirectory)
     codexSandboxDirectory = workingDirectory
+    developmentProviders?.active.add(providerRuntime)
   } catch (cause) {
     try {
       rmSync(workingDirectory, { recursive: true, force: true })
@@ -149,6 +156,7 @@ function codexProvider(): CodexAppServerProvider {
 }
 
 export async function closeProviderRuntime(): Promise<void> {
+  developmentProviders?.active.delete(providerRuntime)
   const provider = codexAppServer
   const workingDirectory = codexSandboxDirectory
   codexAppServer = null
