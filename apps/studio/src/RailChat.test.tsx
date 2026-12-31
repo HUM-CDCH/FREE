@@ -226,6 +226,34 @@ describe('RailChat', () => {
     expect(screen.queryByRole('region', { name: 'Generate template, set aside' })).not.toBeInTheDocument()
   })
 
+  it('blocks Clear if an earlier template request becomes visible while the confirmation is open', async () => {
+    const schema = createSchemaEditorController(testSchemaPersistence())
+    const clear = vi.fn()
+    function Recovering({ running }: { running: boolean }) {
+      const chat = useSchemaChat({ schema })
+      const recovery = { ...chat.recovery, running: running ? [{
+        kind: 'generation' as const, status: 'RUNNING' as const, operationId: 'earlier', workflowId: 'suggestion:earlier',
+        instruction: 'Earlier', createdAt: new Date().toISOString(), failure: null,
+        baseSchemaRevisionId: null, template: null, sourceCoverage: null,
+      }] : [] }
+      return <RailChat schema={schema} sourceDocumentName="letters.pdf" latest={null} onShowView={vi.fn()} onGenerate={vi.fn()}
+        chat={{ ...chat, clearConversation: clear, recovery }} />
+    }
+    const page = render(<Recovering running={false} />)
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: 'Keep titles' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    const trigger = screen.getByRole('button', { name: 'Clear conversation' })
+    fireEvent.click(trigger)
+    const dialog = screen.getByRole('dialog', { name: 'Clear the conversation?' })
+    expect(dialog).toHaveTextContent('template proposals')
+    page.rerender(<Recovering running />)
+    expect(trigger).toBeDisabled()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Clear conversation' }))
+    await waitFor(() => expect(dialog).toHaveTextContent('Wait for the pending'))
+    expect(clear).not.toHaveBeenCalled()
+  })
+
   it('clears the whole conversation once confirmed, and the Generate template step asks afresh', async () => {
     const onGenerate = vi.fn()
     renderChat({ schema: createSchemaEditorController(testSchemaPersistence()), onGenerate })

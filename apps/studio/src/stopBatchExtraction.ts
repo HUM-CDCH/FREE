@@ -4,7 +4,11 @@ import { getDefaultDurableApi, type DurableApi } from './durableApi'
 /** A member still reading its source with the model, or held to: Stop ends it. A failed member waits for a retry. */
 const WORKING: ReadonlySet<string> = new Set(['QUEUED', 'RUNNING', 'PAUSING', 'PAUSED'])
 
-/** The Batch Extraction still has members at work: it can be stopped. */
+/** Open batches also include held members. Prefer actual work when no batch is pinned. */
+export const batchWorking = (batch: BatchExtraction) =>
+  batch.members.some(member => member.executionStatus === 'QUEUED' || member.executionStatus === 'RUNNING')
+
+/** Stop affects both working and held members. */
 export const batchStoppable = (batch: BatchExtraction) =>
   batch.members.some((member) => WORKING.has(member.executionStatus))
 

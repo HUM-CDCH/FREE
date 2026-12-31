@@ -71,6 +71,7 @@ const {
   pushRoute,
   rememberComparison,
   retainDocumentOrigin,
+  guideBatchId,
   routeProjectResource,
 } = await import('../ui/navigation.ts')
 const {
@@ -1253,6 +1254,18 @@ test('a panel visit keeps the batch, inspected review and comparison through Bac
   const route = { ...inspected, fromBatchExtractionId: BATCH_1,
     fromBatchCompare: { baselineBatchId: BATCH_1, targetBatchId: BATCH_2 } }
   assert.deepEqual(retainDocumentOrigin(route, inspected), route)
+  const changed = retainDocumentOrigin(route, { ...inspected, extractionId: JOB_2 })
+  assert.equal(changed.kind === 'document' && changed.fromBatchExtractionId, BATCH_1)
+  const otherJob = makeJob({ id: JOB_2, inputs: { ...makeJob().inputs, batchId: BATCH_2 } })
+  // A just-admitted result can be routed before the refreshed local state arrives.
+  assert.equal(guideBatchId(changed, undefined), undefined)
+  assert.equal(guideBatchId(changed, makeJob({ id: JOB_1 })), undefined)
+  assert.equal(guideBatchId(changed, otherJob), BATCH_2)
+  assert.equal(guideBatchId(changed, makeJob({ id: JOB_2,
+    inputs: { ...otherJob.inputs, mode: 'single', batchId: undefined } })), null)
+  assert.equal(guideBatchId(changed, makeJob({ id: JOB_2,
+    inputs: { ...otherJob.inputs, mode: 'sample', batchId: undefined } })), JOB_2)
+  assert.equal(guideBatchId({ kind: 'document', projectContextId: PROJECT_ID, sourceDocumentId: DOC_1 }, otherJob), null)
   const elsewhere = { ...inspected, sourceDocumentId: DOC_2 }
   assert.equal(retainDocumentOrigin(route, elsewhere), elsewhere)
   const opened = createRouteHistory({ route })
@@ -1958,7 +1971,8 @@ test('chat reopens a pilot through the batch API, preserving selection order, re
   assert.equal(calls.length, 1)
 })
 
-test('the project opens an editable selection with a time estimate of up to 50 pending PDFs and waits for Run', async () => {
+for (const state of [null, 'running', 'paused'] as const) {
+test(`the project can select up to 50 pending PDFs and waits for Run (${state ?? 'no batch'})`, async () => {
   const dom = setupJsdom()
   const sources55 = Array.from({ length: 55 }, (_, i) => ({
     id: `33333333-3333-4333-8333-${String(i + 1).padStart(12, '0')}`,
@@ -1972,7 +1986,10 @@ test('the project opens an editable selection with a time estimate of up to 50 p
   const ws55 = makeWorkspace({
     sources: sources55,
     projectSources: sources55.map(s => ({ ...s, projectId: PROJECT_ID })),
-    jobs: [],
+    jobs: state ? [makeJob({
+      state, intent: state === 'running' ? 'RUN' : 'PAUSE', reviewed: false, version: 0, saved: 0,
+      documentId: sources55[0]!.documentId, inputs: { ...makeJob().inputs, sourceRevisionId: sources55[0]!.id },
+    })] : [],
     projects: [
       {
         id: PROJECT_ID,
@@ -2032,6 +2049,7 @@ test('the project opens an editable selection with a time estimate of up to 50 p
     })
     await flushTicks()
     const button = (label: string) => Array.from(dom.container.querySelectorAll('button')).find(b => b.textContent === label)
+    if (state) assert.match(dom.container.textContent ?? '', new RegExp(`Extraction ${state} · 0/1`))
     const prepare = button('Select first 50 of 55 pending PDFs')
     assert.ok(prepare)
     await act(async () => { prepare.click() })
@@ -2057,6 +2075,7 @@ test('the project opens an editable selection with a time estimate of up to 50 p
     dom.cleanup()
   }
 })
+}
 
 test('Codex P3 R1 #8 & #9: queueTicketsInChunks and listSourceIngestionsChunked split >50 PDFs cleanly into <=50 batches', async () => {
   const tickets = Array.from({ length: 105 }, (_, i) => ({ ticket: i + 1, name: `scan-${i + 1}.pdf` }))

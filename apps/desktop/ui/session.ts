@@ -8,6 +8,7 @@ import type { Role, Target } from '../src/connections.ts'
 import type { HardwareReport } from '../src/hardware.ts'
 import { OCR_MODEL_LABELS, ocrModelKind, type OcrModel } from '../src/models.ts'
 import { sameCompatBaseUrl } from '../src/provider-url.ts'
+import { batchMemberState } from '../src/template-progress.ts'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 
 // Keep the familiar spelling in existing Desktop connection and history labels.
@@ -512,7 +513,7 @@ export function jobTargetsMatchLive(
 }
 
 /**
- * Pick the same running batch as the directory unless the action names one.
+ * Prefer the newest working batch, then the newest paused one, as in the directory.
  * Once selected, Stop also ends its paused members (including interrupted
  * jobs, exposed as PAUSED in the shared grid). Failed jobs keep Retry.
  */
@@ -522,7 +523,7 @@ export function stoppableActiveBatchJobs(jobs: readonly DesktopJobSummary[], bat
     && jobControls(j).canStop && j.state !== 'failed',
   )
   const lead = batchId === undefined
-    ? members.find(j => j.intent === 'RUN' && (j.state === 'running' || j.state === 'queued'))
+    ? members.find(j => batchMemberState(j.state, j.intent) === 'working') ?? members[0]
     : undefined
   const selected = batchId ?? lead?.inputs.batchId ?? lead?.id
   return selected ? members.filter(j => (j.inputs.batchId ?? j.id) === selected) : []

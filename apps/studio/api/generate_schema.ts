@@ -8,7 +8,7 @@ import {
 } from './_http.js'
 import { parseInstruction } from './_document.js'
 import { json, parseTemperature } from './_http.js'
-import { awaitOperation, expectedModelRoutes, startOrJoinOperation, type ModelOperationClient } from './_model_operation.js'
+import { expectedModelRoutes, runProjectOperation, type ModelOperationClient } from './_model_operation.js'
 import {
   formContextIdentity,
   loadOwnedSchemaRevision,
@@ -40,7 +40,7 @@ const FIELDS = [
 
 type GenerateSchemaStore = Pick<
   ResearcherProjectStore,
-  'researcherAccountId' | 'getSourceRepresentation' | 'getSchemaRevision'
+  'researcherAccountId' | 'getSourceRepresentation' | 'getSchemaRevision' | 'getTemplateRecoveryScope'
 >
 
 /**
@@ -78,16 +78,16 @@ export function createPostGenerateSchema(
         ...(recordScope ? { recordScope } : {}),
       }
       const workflowID = `suggestion:${operationId}`
-      await startOrJoinOperation(operations(), {
+      const result = await runProjectOperation<SchemaGenerated>(operations(), store, request.signal, {
         workflowName: SUGGEST_SCHEMA,
         workflowID,
-        owner: input.owner,
         input,
         // extractionSchemaId is recorded even when null, so the listing finds a first generation (JSONB containment).
         attributes: { projectContextId, sourceDocumentId, sourceRepresentationRevisionId, extractionSchemaId: input.extractionSchemaId },
+      }, async () => {
+        if (base) await loadOwnedSchemaRevision(store, projectContextId, base.extractionSchemaId, base.schemaRevisionId)
+        await ownedSourceScope(store, projectContextId, sourceRepresentationRevisionId)
       })
-      const result = await awaitOperation<SchemaGenerated>(operations(), workflowID, request.signal)
-      if (!result.ok) throw new ApiError(result.status, result.code, result.message)
       return json({ template: result.template, fieldDescriptions: result.fieldDescriptions ?? [], raw: result.raw, pages: result.pages, sourceCoverage: result.sourceCoverage ?? null })
     } catch (error) {
       return apiErrorResponse(error)

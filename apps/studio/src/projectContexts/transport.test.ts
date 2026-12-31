@@ -5,6 +5,7 @@ import {
   dismissSourceIngestion,
   getDocumentReopenSnapshot,
   ingestSourceDocument,
+  listProjectContexts,
   listSourceIngestions,
   ProjectContextRequestError,
   reprocessSourceDocument,
@@ -23,6 +24,13 @@ const ingested = {
   revisionNumber: 1,
   pageCount: 12,
 }
+
+it('asks for the active batch id when listing the project and template summaries', async () => {
+  const fetcher = vi.fn().mockResolvedValue(Response.json({ projectContexts: [], recentActivity: [] }))
+  vi.stubGlobal('fetch', fetcher)
+  await listProjectContexts(new AbortController().signal)
+  expect(new Headers(fetcher.mock.calls[0]?.[1]?.headers).get('X-FREE-Running-Batch-Id')).toBe('1')
+})
 
 describe('ingestSourceDocument', () => {
   it('posts one PDF and its layout to the Project Context route, and no key', async () => {

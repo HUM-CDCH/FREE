@@ -10,6 +10,7 @@ import { loadBatchComparison, type BatchComparePair } from './loadBatchCompariso
 export type BatchCompareScreenProps = {
   projectContextId: string
   batches: readonly BatchExtraction[]
+  linkedBatchIds?: readonly string[]
   initialBaselineId?: string | null
   initialTargetId?: string | null
   documentName: (id: string) => string
@@ -26,7 +27,7 @@ export type BatchCompareScreenProps = {
 
 /** Connect the router's ordered pair and the single compare operation to the view. */
 export default function BatchCompareScreen({
-  projectContextId, batches, initialBaselineId, initialTargetId, documentName,
+  projectContextId, batches, linkedBatchIds, initialBaselineId, initialTargetId, documentName,
   onBack, onCompareChange, onCompareDocument, load,
 }: BatchCompareScreenProps) {
   const batchApi = useBatchApi()
@@ -69,6 +70,7 @@ export default function BatchCompareScreen({
   return (
     <BatchCompareView
       batches={batches}
+      linkedBatchIds={linkedBatchIds}
       baseline={baseline}
       target={target}
       capturedPair={ready?.pair}

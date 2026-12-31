@@ -131,12 +131,15 @@ test('a poll returns live within its window while kei works, then the finished o
   const submission = convertSubmission(ingestChild())
   await handoff.submitConversion(submission)
   await heldFor(submission.workflowId)
-  const started = performance.now()
-  assert.deepEqual(await handoff.poll(submission.workflowId), { state: 'live' })
-  const waited = performance.now() - started
-  assert.ok(waited >= 2_900 && waited < 6_000, `the poll waited ${Math.round(waited)} ms`)
-
-  await standIn.answer(submission.workflowId, { convert: 'auto' })
+  try {
+    const started = performance.now()
+    assert.deepEqual(await handoff.poll(submission.workflowId), { state: 'live' })
+    const waited = performance.now() - started
+    assert.ok(waited >= 2_900 && waited < 6_000, `the poll waited ${Math.round(waited)} ms`)
+  } finally {
+    // The test owns the only conversion slot. Release it even if the timing assertion fails.
+    await standIn.answer(submission.workflowId, { convert: 'auto' })
+  }
   const poll = await settled(submission.workflowId)
   assert.equal(poll.state, 'SUCCESS')
   const outcome = settleKei(poll, keiConvertOkSchema)

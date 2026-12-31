@@ -697,7 +697,7 @@ test('durableCommand idempotency & safety gates, durableSaveSelection, durableAd
 })
 
 test('Open latest reviewed follows the last finalized pair across a reread, not the live decisions or newest run', async t => {
-  const { ws, lib, project, source, schemaInit, admitAndPublish } = await setupWorkspace(t)
+  const { ws, q, lib, project, source, schemaInit, admitAndPublish } = await setupWorkspace(t)
   const api = createDesktopDurableApi((method, params) => ws.call(method, params))
   const state = () => ws.call('state', { projectId: project.id })
   const { jobId } = admitAndPublish({
@@ -713,6 +713,9 @@ test('Open latest reviewed follows the last finalized pair across a reread, not 
   await ws.call('durableFinalize', { id: jobId, snapshotVersion: 1, feedbackVersion: 2 })
   // A deliberately earlier pair can be the most recently finalized one.
   await ws.call('durableFinalize', { id: jobId, snapshotVersion: 1, feedbackVersion: 1 })
+  const stamp = q.db.prepare('UPDATE finalization SET createdAt=? WHERE job=? AND revision=?')
+  stamp.run('2026-03-01T11:10:00.000Z', jobId, 2)
+  stamp.run('2026-03-01T11:00:00.000Z', jobId, 1)
   await edit('Newer live decision', 2)
   // The newer Catalog template has no reviewed run of its own.
   assert.equal((await state()).sources[0].latestReviewed, undefined)
@@ -743,18 +746,22 @@ test('Open latest reviewed follows the last finalized pair across a reread, not 
   const history = await api.readDocumentHistory(project.id, source.documentId)
   assert.deepEqual(history.extractions.find(e => e.extractionId === jobId).finalizations.map(f => f.feedbackVersion), [1, 2])
   await ws.call('durableFinalize', { id: newer.jobId, snapshotVersion: 1, feedbackVersion: 3 })
+  stamp.run('2026-03-01T11:00:00.000Z', newer.jobId, 3)
   const now = (await state()).sources[0]
   assert.equal(now.latestReviewed.extractionId, newer.jobId)
   assert.equal(latestReviewedMenuItems(now.latestReviewed, now.id, assert.fail), undefined)
 })
 
 test('the latest reviewed result survives the document history window and decision version zero', async t => {
-  const { ws, lib, project, source, schemaInit, admitAndPublish } = await setupWorkspace(t)
+  const { ws, q, lib, project, source, schemaInit, admitAndPublish } = await setupWorkspace(t)
   const input = { schemaRevisionId: schemaInit.id, def: articleDef, values: [], final: true }
   const first = admitAndPublish(input)
   await ws.call('durableFinalize', { id: first.jobId, snapshotVersion: 1, feedbackVersion: 0 })
   const sourceRev = await lib.reprocess(source.id, false)
-  for (let i = 0; i < 100; i++) admitAndPublish({ ...input, sourceRev })
+  // A clock correction cannot move the first job into the first 100 or split tied jobs inconsistently.
+  const stamp = q.db.prepare('UPDATE job SET createdAt=? WHERE id=?')
+  stamp.run('2026-03-01T11:10:00.000Z', first.jobId)
+  for (let i = 0; i < 100; i++) stamp.run('2026-03-01T11:00:00.000Z', admitAndPublish({ ...input, sourceRev }).jobId)
   const history = await ws.call('documentHistory', { projectId: project.id, sourceDocumentId: source.documentId })
   assert.equal(history.truncated, true)
   assert.ok(history.extractions.every(row => row.extractionId !== first.jobId))
@@ -765,7 +772,7 @@ test('the latest reviewed result survives the document history window and decisi
   assert.deepEqual(values.readings, [])
   assert.equal(values.nextBefore, before)
   // Another admission between pages cannot duplicate a row or hide the first run.
-  admitAndPublish({ ...input, sourceRev })
+  stamp.run('2026-03-01T10:50:00.000Z', admitAndPublish({ ...input, sourceRev }).jobId)
   const older = await api.readDocumentHistory(project.id, source.documentId, undefined, before)
   assert.equal(older.truncated, false)
   assert.deepEqual(older.extractions.map(row => row.extractionId), [first.jobId])

@@ -5,6 +5,9 @@ import { schemaEditResponseSchema } from './schemaEdit.contract'
 import { sourceCoverageSchema } from './schemaSuggestionSource.contract'
 import { recordScopeSchema } from 'extraction/schema'
 
+/** Both Clear and the 24-hour history sweep must see all four kinds of project conversation. */
+export const INTERACTIVE_PREFIXES = ['edit:', 'suggestion:', 'chat:', 'correct:'] as const
+
 /** A generation or edit operation's workflow ID (spec, *Workflows*); full match, no `m` flag. */
 export const MODEL_OPERATION_WORKFLOW_ID = new RegExp(`^(suggestion|edit):(${CANONICAL_UUID_PATTERN})$`)
 /** A chat question's, or a chat's result correction's (ADR 0035), workflow ID: never listed or recovered, only stopped
@@ -44,5 +47,6 @@ export const modelOperationSchema = z.discriminatedUnion('kind', [
     response: schemaEditResponseSchema.nullable(),
   }).strict(),
 ])
-export const modelOperationListingSchema = z.object({ operations: z.array(modelOperationSchema).max(20) }).strict()
+export const MODEL_OPERATION_PAGE_SIZE = 20
+export const modelOperationListingSchema = z.object({ operations: z.array(modelOperationSchema).max(MODEL_OPERATION_PAGE_SIZE) }).strict()
 export type ModelOperation = z.infer<typeof modelOperationSchema>

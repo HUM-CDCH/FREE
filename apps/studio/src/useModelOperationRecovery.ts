@@ -4,7 +4,7 @@ import { deriveSchemaProposal, type DerivedProposal } from '../shared/schemaChan
 import { ApiRequestError, deleteModelOperation, listModelOperations } from './api'
 import { requestModelKeyResend } from './auth/authenticatedFetch'
 import type { SchemaEditorController } from './currentSchemaRevision'
-import { planRecovery, recoveryView, type RecoveryPlan } from './modelOperationRecovery'
+import { createRecoveryChoices, planRecovery, recoveryView, type RecoveryPlan } from './modelOperationRecovery'
 import type { SchemaProposalReview } from './useSchemaProposalReview'
 
 const POLL_MS = 2_000
@@ -47,7 +47,34 @@ export function useModelOperationRecovery({
   // Closing a field or historical preview leaves both the chat and the template ID unchanged.
   const readBusy = () => recoveryView(schema.snapshot(), busy).busy
   const blocked = useSyncExternalStore(schema.subscribe, readBusy, readBusy)
-  const visit = useMemo(() => ({ schema, extractionSchemaId, transport }), [schema, extractionSchemaId, transport])
+  const [reload, setReload] = useState({ conversation: 0 })
+  const { conversation } = reload
+  const clearing = useRef(false)
+  const active = useRef<AbortController | null>(null)
+  const whileClearing = useCallback(async (clear: () => Promise<void>) => {
+    if (clearing.current) throw new Error('The conversation is already being cleared.')
+    const snap = schema.snapshot()
+    if (snap.restoringGeneration || snap.generating || snap.committingGeneration || snap.noteRewrites?.length)
+      throw new Error('Wait for the pending request or review to finish before clearing the conversation.')
+    clearing.current = true
+    active.current?.abort()
+    let cleared = false
+    try {
+      await clear()
+      cleared = true
+    } finally {
+      // Request a new listing in either case. Only a successful Clear begins a new conversation.
+      clearing.current = false
+      setReload(previous => ({ conversation: previous.conversation + (cleared ? 1 : 0) }))
+    }
+  }, [schema])
+  // A new reading (Desktop) and an unsuccessful Clear both restart the request. They do
+  // not reopen an opportunity to apply a result already superseded during this template visit.
+  const choices = useMemo(() => ({
+    extractionSchemaId, conversation, atStart: schema.snapshot().presentedOperation,
+    resent: new Set<string>(), ...createRecoveryChoices(),
+  }), [schema, extractionSchemaId, conversation])
+  const visit = useMemo(() => ({ choices, transport, reload }), [choices, transport, reload])
   const [listing, setListing] = useState<{
     visit: typeof visit
     running: readonly ModelOperation[]
@@ -64,26 +91,14 @@ export function useModelOperationRecovery({
   }, [blocked])
 
   useEffect(() => {
-    if (!enabled) return
+    if (!enabled || clearing.current) return
     const scope = schema.operationScope() // fixed at load: the operations this page found live in it
-    if (!scope || scope.extractionSchemaId !== visit.extractionSchemaId) return
+    if (!scope || scope.extractionSchemaId !== visit.choices.extractionSchemaId) return
     const abort = new AbortController()
+    active.current = abort
     const watched = new Set<string>() // running at load; this tab acts on them when they settle
-    const resent = new Set<string>()
-    const superseded = new Set<string>()
-    let order: Pick<ModelOperation, 'workflowId' | 'baseSchemaRevisionId'>[] = []
-    // Listings are newest first. An earlier operation that is still running remains visible and
-    // stoppable, but finishing late must not replace a choice already offered on the same base.
-    function rememberChoice(chosen: Pick<ModelOperation, 'workflowId' | 'baseSchemaRevisionId'>) {
-      superseded.add(chosen.workflowId)
-      const index = order.findIndex(item => item.workflowId === chosen.workflowId)
-      // A new local request might not have appeared in any listing yet.
-      for (const older of order.slice(index + 1)) {
-        if (older.baseSchemaRevisionId === chosen.baseSchemaRevisionId) superseded.add(older.workflowId)
-      }
-    }
-    const atStart = schema.snapshot().presentedOperation
-    let presented = atStart
+    const { resent, atStart, observe, rememberChoice, canRestore } = visit.choices
+    let presented = schema.snapshot().presentedOperation
     const unsubscribe = schema.subscribe(() => {
       const next = schema.snapshot().presentedOperation
       if (next && next !== presented) {
@@ -101,7 +116,7 @@ export function useModelOperationRecovery({
       const { proposalReview, busy, appendMessage, onReopened } = latest.current
       const snapshot = schema.snapshot()
       const view = recoveryView(snapshot, busy)
-      const eligible = found.filter(operation => operation.status !== 'SUCCEEDED' || !superseded.has(operation.workflowId))
+      const eligible = found.filter(operation => operation.status !== 'SUCCEEDED' || canRestore(operation))
       const original = snapshot.draft?.schemaNodes ?? []
       let proposal: DerivedProposal | undefined
       const plan = planRecovery(eligible, view, response => {
@@ -137,14 +152,23 @@ export function useModelOperationRecovery({
       }
       return plan
     }
+    let checking = false
+    async function act() {
+      if (abort.signal.aborted || checking) return
+      checking = true
+      clearTimeout(timer)
+      try {
+        await refresh()
+      } finally {
+        checking = false
+      }
+    }
     reconsider.current = async () => {
-      if (abort.signal.aborted || deferred.length === 0) return
-      const candidates = deferred
-      deferred = []
-      await consider(candidates)
+      // The PDF or its conversation may have gone away while this panel was busy.
+      if (deferred.length) await act()
     }
 
-    const act = async () => {
+    const refresh = async () => {
       let listed: ModelOperation[]
       try {
         listed = await transport.list(scope, abort.signal)
@@ -161,24 +185,22 @@ export function useModelOperationRecovery({
           const delay = FIRST_LISTING_RETRIES_MS[firstFailures]
           firstFailures += 1
           if (delay !== undefined) timer = setTimeout(() => void act(), delay)
-        } else if (watched.size > 0) {
+        } else if (watched.size > 0 || deferred.length > 0) {
           timer = setTimeout(() => void act(), POLL_MS)
         }
         return
       }
       if (abort.signal.aborted) return
-      order = listed.map(({ workflowId, baseSchemaRevisionId }) => ({ workflowId, baseSchemaRevisionId }))
-      // A slow or retried first listing may no longer include a local choice already dismissed.
-      // Without its position, do not automatically apply results on that base during this visit.
+      observe(listed)
       if (first && presented && presented !== atStart) rememberChoice(presented)
       const pendingId = latest.current.proposalReview.pending?.workflowId
-      for (const item of order) {
-        if (item.workflowId === pendingId || superseded.has(item.workflowId)) rememberChoice(item)
-      }
+      const pending = listed.find(operation => operation.workflowId === pendingId)
+      if (pending) rememberChoice(pending)
       // Keep deferred completions in listing order while other operations run.
       // A missing operation goes away. Once acted on, it cannot be restored by a later poll.
       const found = first ? listed : listed.filter(operation =>
-        watched.has(operation.workflowId) || deferred.some(item => item.workflowId === operation.workflowId))
+        watched.has(operation.workflowId) || deferred.some(item => item.workflowId === operation.workflowId
+          && item.createdAt === operation.createdAt && item.baseSchemaRevisionId === operation.baseSchemaRevisionId))
       if (first) {
         for (const operation of listed) if (live(operation)) watched.add(operation.workflowId)
       } else {
@@ -195,6 +217,7 @@ export function useModelOperationRecovery({
     return () => {
       unsubscribe()
       abort.abort()
+      if (active.current === abort) active.current = null
       clearTimeout(timer)
       reconsider.current = null
     }
@@ -207,5 +230,5 @@ export function useModelOperationRecovery({
       latest.current.appendMessage('The request could not be stopped. It may still be running.'),
     )
   }, [transport])
-  return { running, stop }
+  return { running, stop, whileClearing }
 }

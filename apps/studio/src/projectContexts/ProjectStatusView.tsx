@@ -43,7 +43,8 @@ export default function ProjectStatusView({
       : next.step === 'upload'
         ? 'Next: upload documents below.'
         : here ? `Next: ${next.label}` : `Next in the chat: ${next.label}`)
-  const lead = !here || workflow.waiting ? null : !next ? 'export' : next.step === 'batch' ? 'extract' : 'review'
+  // A pending document can also be admitted in a separate batch.
+  const lead = !here ? null : next?.step === 'batch' ? 'extract' : workflow.waiting ? null : !next ? 'export' : 'review'
   return (
     <section aria-label="Project status"
       className="mb-5 flex flex-col gap-3 rounded-card border border-line bg-surface px-4 py-3.5">

@@ -130,5 +130,14 @@ sidecar (as a NuExtract template-generation reply may be) has no scalar notes. E
 templates keep their existing form. In the document workspace the chat
 is docked under every rail tab and offers the next step (Generate schema, a
 proposal, the Record Scope, Run extraction, Results) as a card that Studio
-works out from the workspace's state; actions happen only through those cards
-(ADR 0024).
+works out from the workspace's state (ADR 0024).
+
+Reopen the template on any PDF in the project to review its latest pending
+proposal. Studio keeps the original reading until its PDF is deleted.
+A finished generation may be saved automatically on its unchanged base,
+or in the empty editor for a first template. **Discard** retires the
+chosen proposal and earlier finished proposals on that base. After active
+requests have finished or stopped, **Clear conversation** removes messages,
+instructions and pending template work for the project. Saved templates,
+extractions and reviews stay available. The [history retention rules](../../docs/design/unified-durable-execution.md)
+allow up to 24 hours for ordinary recovery, subject to scheduled cleanup.

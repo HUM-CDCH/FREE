@@ -1064,7 +1064,16 @@ export function DocumentWorkspace({
   // The chat is the project's: kept with it, each turn to a document said in it.
   const chatScope = useMemo(() => sourceDocumentId ? { projectContextId, sourceDocumentId, name: filename } : null,
     [projectContextId, sourceDocumentId, filename])
-  const { batches: projectBatches, latest: projectLatestRead } = useProjectBatches(project && sourceDocumentId ? projectContextId : null, project?.summary ?? null, project?.refresh)
+  // Back still returns to the originating batch. The chat acts on the
+  // inspected result. A standalone result has no batch pin.
+  const guideRoundId = (routeExtractionId || project?.roundId) && inspectedAttempt
+    ? inspectedAttempt.batchExtractionId : project?.roundId ?? null
+  const runningBatchId = project?.summary.runningBatch?.batchExtractionId
+  const stopBatchId = guideRoundId ?? runningBatchId
+  const { batches: projectBatches, latest: projectLatestRead } = useProjectBatches(
+    project && sourceDocumentId ? projectContextId : null, project?.summary ?? null, project?.refresh,
+    guideRoundId, schemaSnap.extractionSchemaId,
+  )
   const [projectBusy, setProjectBusy] = useState(false)
   const [approvingSchema, setApprovingSchema] = useState<PinnedApprovalTarget | null>(null)
   // A revision saved here can move the project's phase (schema -> pilot): read its summary again.
@@ -1142,7 +1151,7 @@ export function DocumentWorkspace({
    *  would; finished members keep their results. */
   async function stopProjectBatch(batchExtractionId: string) {
     const target = projectBatches?.find(batch => batch.batchExtractionId === batchExtractionId)
-    if (projectBusy || !project || !target || !batchStoppable(target)) return
+    if (projectBusy || !project || !target || !batchStoppable(target) || (stopBatchId && stopBatchId !== batchExtractionId)) return
     setProjectBusy(true)
     setProjectError(null)
     try {
@@ -1299,7 +1308,7 @@ export function DocumentWorkspace({
       control={fromSchemaBuilder ? null : { command: (action) => void controlExtraction(action), busy: controlling }}
       project={project && sourceDocumentId && !switchingTemplate ? {
         guide: { summary: project.summary, documents: project.documents, currentDocumentId: sourceDocumentId, batches: projectBatches, latest: projectLatestRead,
-          roundId: project.roundId, extractionSchemaId: schemaSnap.extractionSchemaId,
+          roundId: guideRoundId, runningBatchId, extractionSchemaId: schemaSnap.extractionSchemaId,
           busy: projectBusy || approvingSchema !== null, error: projectError, uploading: project.uploading },
         start: (kind, ids) => void startProjectBatch(kind, ids),
         approve: () => setApprovingSchema(createPinnedApprovalTarget({

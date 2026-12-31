@@ -816,6 +816,18 @@ test('directory selects active RUN batch and exposes batchId while ignoring newe
     batchId: batchA,
   })
 
+  // With no work advancing, keep Stop for the newest paused round.
+  db.prepare("UPDATE job SET state='paused', intent='PAUSE' WHERE id IN (?, ?)").run(a2.id, b1.id)
+  assert.deepEqual(directory(db).projects[0].summary.runningBatch, {
+    completedMemberCount: 0, memberCount: 1, batchId: batchB, estimateBasis: 'paused', estimatedCompletionAt: null,
+  })
+  db.prepare("UPDATE job SET state='running', intent='STOP' WHERE id=?").run(b1.id)
+  for (const [state, intent] of [['failed', 'RUN'], ['stopped', 'STOP']]) {
+    db.prepare('UPDATE job SET state=?, intent=? WHERE id=?').run(state, intent, a1.id)
+    assert.deepEqual(directory(db).projects[0].summary.runningBatch, {
+      completedMemberCount: 1, memberCount: 2, batchId: batchA, estimateBasis: 'paused', estimatedCompletionAt: null,
+    })
+  }
   // If pilot B resumes with intent RUN (newer active job), directory picks pilot B.
   db.prepare("UPDATE job SET intent='RUN' WHERE id=?").run(b1.id)
   dir = directory(db)

@@ -531,6 +531,13 @@ function twoAccountStoreFixture(): TwoAccountStores {
           return storedRevision(relationship)
         },
       ),
+      getTemplateRecoveryScope: vi.fn(async projectContextId =>
+        owned(accountId, projectContextId) ? { templateRecoveryId: null } : null),
+      findSourceDocumentIdsByRevision: vi.fn(async (projectContextId, revisionIds: readonly string[]) => {
+        const relationship = owned(accountId, projectContextId)
+        return new Map(relationship?.documentPresent && revisionIds.includes(relationship.representationId)
+          ? [[relationship.representationId, relationship.documentId]] : [])
+      }),
       modelOperationScopeExists: vi.fn(
         async (projectContextId, extractionSchemaId) => {
           const relationship = owned(accountId, projectContextId)
@@ -1069,7 +1076,8 @@ describe('two-account project and source API isolation', () => {
     expect(aliceStore.listProjectChatEntries).toHaveBeenCalledWith(ids.projectB, 1000)
     expect(aliceStore.appendProjectChatEntries).toHaveBeenCalledWith(ids.projectB, [entry])
     expect(aliceStore.deleteProjectChatEntry).toHaveBeenCalledWith(ids.projectB, ids.operationB)
-    expect(aliceStore.clearProjectChatEntries).toHaveBeenCalledWith(ids.projectB)
+    expect(aliceStore.getTemplateRecoveryScope).toHaveBeenCalledWith(ids.projectB)
+    expect(aliceStore.clearProjectChatEntries).not.toHaveBeenCalled()
   })
 
   it('rejects cross-owner ingest and deletion before staging, a workflow, or mutation', async () => {
@@ -1256,7 +1264,9 @@ describe('two-account schema, revision, suggestion, and editing isolation', () =
     } finally {
       error.mockRestore()
     }
-    expect(fixture.stores.get(ids.accountB)!.modelOperationScopeExists).toHaveBeenCalledExactlyOnceWith(ids.projectB, ids.schemaB)
+    // The second check protects the actual cancellation after waiting for any concurrent Discard.
+    const scope = vi.mocked(fixture.stores.get(ids.accountB)!.modelOperationScopeExists)
+    expect(scope.mock.calls).toEqual([[ids.projectB, ids.schemaB], [ids.projectB, ids.schemaB]])
     expect(spies.cancelWorkflow).toHaveBeenCalledExactlyOnceWith(`edit:${ids.operationB}`)
   })
 

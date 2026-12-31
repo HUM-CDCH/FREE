@@ -96,6 +96,8 @@ namespace extraction_runtime {
     snapshotVersion Int
     feedbackVersion Int
     decisionDigest  String
+    // Independent of the selected cut and of the system clock. Zero denotes a legacy row.
+    finalizationOrder BigInt   @default(autoincrement())
     createdAt       Timestamptz6 @default(now())
     head            Head         @relation(fields:[extractionId], references:[id], onDelete: Cascade)
 
@@ -355,6 +357,8 @@ enum EvaluationRoundStatus {
 
 model ProjectContext {
   researcherAccountId        Uuid
+  // Rotated with Clear conversation. A null value includes workflows admitted before this field existed.
+  templateRecoveryId         Uuid?
   id                         Uuid                        @id @default(uuid())
   name                       String
   createdAt                  Timestamptz6                @default(now())
@@ -472,6 +476,7 @@ model SourceRepresentationRevision {
 
 model ExtractionSchema {
   id               Uuid             @id @default(uuid())
+  creationOrder    BigInt           @default(autoincrement())
   projectContextId Uuid
   name             String
   createdAt        Timestamptz6     @default(now())
@@ -522,6 +527,9 @@ model SchemaIssueFlag {
 // Extractions, admitted with it, are the intended selection.
 model BatchExtraction {
   id                Uuid           @id @default(uuid())
+  admissionOrder    BigInt         @default(autoincrement())
+  // Null only for inserts from older clients during an upgrade.
+  trial             Boolean?
   projectContextId  Uuid
   schemaRevisionId  Uuid
   strategy          String
@@ -603,7 +611,9 @@ model Extraction {
   // records. Not part of the admission identity; null for Batch Extractions and for rows admitted before it existed.
   startPage                      Int?
   batchExtractionId              Uuid?
-  // Admission time: attempts are ordered by it.
+  // A new admission follows the database sequence. Only legacy rows share order zero
+  // and use the recorded time and ID to establish a stable order.
+  admissionOrder                 BigInt                       @default(autoincrement())
   createdAt                      Timestamptz6                 @default(now())
   schemaRevision                 SchemaRevision               @relation(fields:[schemaRevisionId], references:[id], onDelete: Cascade)
   // The composite pin makes agreement a database guarantee: an Extraction can

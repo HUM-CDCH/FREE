@@ -36,7 +36,7 @@ const revision: SchemaRevisionRecord = {
 
 type ContextStore = Pick<
   ResearcherProjectStore,
-  'researcherAccountId' | 'getSourceRepresentation' | 'getSchemaRevision'
+  'researcherAccountId' | 'getSourceRepresentation' | 'getSchemaRevision' | 'getTemplateRecoveryScope'
 >
 
 function contextStore(
@@ -46,6 +46,7 @@ function contextStore(
     researcherAccountId: ACCOUNT,
     getSourceRepresentation: vi.fn(async () => descriptor),
     getSchemaRevision: vi.fn(async () => revision),
+    getTemplateRecoveryScope: vi.fn(async () => ({ templateRecoveryId: null })),
     ...overrides,
   }
 }
@@ -66,11 +67,11 @@ function generateForm(): FormData {
 
 /** A model-operation client that finds its enqueued workflow again and reports it finished with `output`. */
 function operations(output: unknown = { ok: true, template: { title: 'verbatim-string' }, raw: '{"title":"verbatim-string"}', pages: null, baseSchemaRevisionId: null }) {
-  let enqueued: { workflowName: string; input: unknown } | undefined
+  let enqueued: { options: Record<string, unknown>; input: unknown } | undefined
   const client = {
-    enqueue: vi.fn(async (options: { workflowName: string }, input: unknown) => { enqueued = { workflowName: options.workflowName, input }; return {} as never }),
-    getWorkflow: vi.fn(async () => (enqueued ? { workflowName: enqueued.workflowName, input: [enqueued.input] } : undefined)),
-    listWorkflows: vi.fn(async () => [{ workflowID: `suggestion:${OPERATION}`, status: 'SUCCESS', output }]),
+    enqueue: vi.fn(async (options: Record<string, unknown>, input: unknown) => { enqueued = { options, input }; return {} as never }),
+    getWorkflow: vi.fn(async () => (enqueued ? { ...enqueued.options, createdAt: 1, input: [enqueued.input] } : undefined)),
+    listWorkflows: vi.fn(async () => enqueued ? [{ ...enqueued.options, createdAt: 1, status: 'SUCCESS', output }] : []),
     cancelWorkflow: vi.fn(async () => {}),
     deleteWorkflows: vi.fn(async () => {}),
   }

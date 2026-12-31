@@ -53,7 +53,7 @@ export class IngestionEstimates {
     // Claim order includes retries in their original position, behind the job already parsing.
     const rows = db.prepare(`SELECT i.id, i.status, i.updatedAt, d.pageCount FROM source_ingestion i
       LEFT JOIN document d ON i.sourceDocumentId=d.id AND i.projectId=d.projectId
-      WHERE i.status IN ('queued','parsing') ORDER BY i.status='parsing' DESC, i.createdAt, i.rowid`).all()
+      WHERE i.status IN ('queued','parsing') ORDER BY i.status='parsing' DESC, i.rowid`).all()
     const jobs = rows.map(row => {
       const conversionId = String(row.id)
       const started = Date.parse(String(row.updatedAt))

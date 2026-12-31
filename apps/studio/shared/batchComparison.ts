@@ -216,13 +216,11 @@ export function collectBatchReferencedRevisions(options: {
   return { revisionIds: [...revisionIds], selectionIdsByRevisionId }
 }
 
+/** The history APIs return admissions newest first, independently of wall time. */
 export function defaultBatchComparePair(
-  batches: readonly BatchExtraction[],
+  newestFirst: readonly BatchExtraction[],
   preferredTargetId?: string | null,
 ): { baseline: BatchExtraction | null; target: BatchExtraction | null } {
-  const newestFirst = [...batches].sort(
-    (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.batchExtractionId.localeCompare(a.batchExtractionId),
-  )
   const eligible = newestFirst.filter(
     (batch) =>
       batch.executionStatus !== 'FAILED' &&

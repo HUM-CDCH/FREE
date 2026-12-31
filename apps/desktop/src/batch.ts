@@ -261,7 +261,7 @@ export class BatchStore {
         JOIN checkpoint c ON c.job=f.job AND c.version=f.version
         JOIN selection s ON s.job=f.job AND s.id=c.selection
         WHERE f.job IN (${placeholders})
-        ORDER BY f.createdAt DESC, f.rowid DESC`,
+        ORDER BY f.rowid DESC`,
       )
       .all(...unique)
     const out: Array<FinalizedCut & { jobId: string }> = []
@@ -451,10 +451,10 @@ export class BatchStore {
         JOIN schema_revision sr ON sr.id=b.schemaRevisionId
         JOIN extraction_schema es ON es.id=sr.extractionSchemaId
         WHERE b.projectId=?
-          AND (? IS NULL OR (b.createdAt, b.rowid) < (
-            SELECT createdAt, rowid FROM batch_extraction WHERE projectId=? AND id=?
+          AND (? IS NULL OR b.rowid < (
+            SELECT rowid FROM batch_extraction WHERE projectId=? AND id=?
           ))
-        ORDER BY b.createdAt DESC, b.rowid DESC
+        ORDER BY b.rowid DESC
         LIMIT ?`,
       )
       .all(projectId, beforeBatchExtractionId ?? null, projectId, beforeBatchExtractionId ?? null, boundedLimit) as unknown as BatchRow[]
@@ -757,7 +757,7 @@ export class BatchStore {
       const candidates = this.q.db.prepare(`SELECT b.id, b.selectionDigest FROM batch_extraction b
         WHERE b.projectId=? AND b.schemaRevisionId=? AND b.strategy=?
           AND EXISTS (SELECT 1 FROM batch_extraction_member m WHERE m.batchId=b.id AND m.sourceDocumentId=?)
-        ORDER BY b.createdAt DESC, b.rowid DESC LIMIT ? OFFSET ?`)
+        ORDER BY b.rowid DESC LIMIT ? OFFSET ?`)
       const pageSize = 50
       for (let offset = 0; ; offset += pageSize) {
         const page = candidates.all(input.projectId, input.schemaRevisionId, input.strategy,

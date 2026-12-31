@@ -18,6 +18,7 @@ import {
   type CanonicalPackageDescriptor,
 } from '../../../packages/db/src/artifact-store.js'
 import {
+  RUNNING_BATCH_ID_HEADER,
   canonicalUuidSchema,
   projectContextNameLimit,
   projectContextWriteRequestSchema,
@@ -146,16 +147,19 @@ export function createGetProjectContexts(
           rawProjectContexts.some((project) => project.summary.runningBatch !== null)
             ? await enrichRunningBatches(rawProjectContexts).catch(() => null)
             : null
+        const includeBatchId = request.headers.get(RUNNING_BATCH_ID_HEADER) === '1'
         const projectContexts = rawProjectContexts.map((project) => {
-          // Keep the internal batch id in the store. A duration estimate is valid only
-          // for the batch it was computed for, even when another template is running.
+          // New clients bind Stop to the same batch used for progress. Older
+          // clients still expect only counts and an optional estimate.
           const visible = (summary: ProjectContextActivitySummary) => {
             const running = summary.runningBatch
             if (!running) return summary
             const eta = running.batchExtractionId === project.summary.runningBatch?.batchExtractionId
               ? enrichment?.get(project.projectContextId) : undefined
             return { ...summary, runningBatch: {
-              completedMemberCount: running.completedMemberCount, memberCount: running.memberCount, ...eta,
+              ...(includeBatchId && { batchExtractionId: running.batchExtractionId }),
+              completedMemberCount: running.completedMemberCount, memberCount: running.memberCount,
+              ...(running.paused ? { estimatedCompletionAt: null, estimateBasis: 'paused' } : eta),
             } }
           }
           return {

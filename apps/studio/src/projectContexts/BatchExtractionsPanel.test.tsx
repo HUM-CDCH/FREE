@@ -404,13 +404,25 @@ describe('batch history beyond the first page', () => {
     }
   })
 
-  it('loads both routed comparison sides by ID without replacing either with a recent batch', async () => {
-    const { direct, comparisons } = serveHistory()
-    render(<BatchExtractionsPanel projectContextId={projectContextId} sourceDocuments={documents}
-      openBatchExtractionId={null} pilotSchemaRevisionId={null} onNavigate={vi.fn()}
-      openBatchCompare={{ baselineBatchId: batchExtractionId, targetBatchId: other.batchExtractionId }} />)
+  it('keeps both linked rounds separate from the loaded pages when swapping the comparison', async () => {
+    const { direct, comparisons, pages } = serveHistory()
+    const pair = (baselineBatchId: string, targetBatchId: string) =>
+      <BatchExtractionsPanel projectContextId={projectContextId} sourceDocuments={documents}
+        openBatchExtractionId={null} pilotSchemaRevisionId={null} onNavigate={vi.fn()}
+        openBatchCompare={{ baselineBatchId, targetBatchId }} />
+    const { rerender } = render(pair(batchExtractionId, other.batchExtractionId))
     await waitFor(() => expect(comparisons).toEqual([[batchExtractionId, other.batchExtractionId]]))
     expect(direct).toEqual([batchExtractionId, other.batchExtractionId])
+    const options = () => Array.from((screen.getByRole('combobox', { name: 'Earlier round' }) as HTMLSelectElement).options)
+    const linked = () => options().filter(option => option.label.startsWith('Linked round')).map(option => option.value)
+    const ids = linked()
+    expect(ids.toSorted()).toEqual([batchExtractionId, other.batchExtractionId].toSorted())
+    rerender(pair(other.batchExtractionId, batchExtractionId))
+    await waitFor(() => expect(comparisons.at(-1)).toEqual([other.batchExtractionId, batchExtractionId]))
+    await waitFor(() => expect(direct).toHaveLength(4))
+    expect(linked()).toEqual(ids)
+    expect(screen.getByRole('combobox', { name: 'Earlier round' })).toHaveValue(other.batchExtractionId)
+    expect(pages).toEqual([])
   })
 })
 
@@ -1914,11 +1926,12 @@ describe('BatchExtractionsPanel', () => {
       ...batch,
       members: [publishedMember(batch.members[0], { reviewable: false })],
     }
+    let admitted = false
     const fetch = vi.fn(
       async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input)
         if (url.startsWith('/api/batch-extractions?'))
-          return response({ batchExtractions: [] })
+          return response({ batchExtractions: admitted ? [completedBatch] : [] })
         if (url.startsWith('/api/extraction-schemas?'))
           return response({
             extractionSchemas: [
@@ -1935,11 +1948,13 @@ describe('BatchExtractionsPanel', () => {
               },
             ],
           })
-        if (url === '/api/batch-extractions' && init?.method === 'POST')
+        if (url === '/api/batch-extractions' && init?.method === 'POST') {
+          admitted = true
           return response({
             batchExtraction: completedBatch,
             disposition: 'created',
           })
+        }
         const chosen = chosenSchemaRead(url)
         if (chosen) return chosen
         throw new Error(`Unexpected request: ${url}`)
@@ -2169,7 +2184,8 @@ describe('BatchExtractionsPanel', () => {
     const newer = {
       ...batch,
       batchExtractionId: '51000000-0000-4000-8007-000000000009',
-      createdAt: '2026-08-14T11:42:00.000Z',
+      // Even if clocks disagree, replaying the older entry must leave it below this one.
+      createdAt: '2026-08-13T11:42:00.000Z',
     }
     const fetch = vi.fn(
       async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -2849,12 +2865,16 @@ describe('BatchExtractionsPanel', () => {
     })
   })
 
-  it('a Run answered after Back records the Batch Extraction and leaves the history on screen', async () => {
+  it('reconciles a replay admitted in another tab after Back without reopening the preparation', async () => {
     const opened = Promise.withResolvers<Response>()
     const onNavigate = vi.fn()
+    const first = { ...batch, batchExtractionId: '51000000-0000-4000-8007-000000000009',
+      extractionSchemaName: 'Earlier selection', createdAt: '2026-08-15T10:42:00.000Z' }
+    const refreshed = Promise.withResolvers<Response>()
+    let admittedElsewhere = false
     const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
-      if (url.startsWith('/api/batch-extractions?')) return response({ batchExtractions: [] })
+      if (url.startsWith('/api/batch-extractions?')) return admittedElsewhere ? refreshed.promise : response({ batchExtractions: [first] })
       if (url.startsWith('/api/batch-schema-suggestions?')) return response({ batchSchemaSuggestions: [] })
       if (url.startsWith('/api/extraction-schemas?'))
         return response({
@@ -2878,7 +2898,16 @@ describe('BatchExtractionsPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: /Back to history/ }))
     onNavigate.mockClear()
 
+    admittedElsewhere = true
     await act(async () => opened.resolve(response({ batchExtraction: batch, disposition: 'replayed' })))
+    const compare = screen.getByRole('button', { name: 'Compare batches' })
+    expect(compare).toBeDisabled()
+    fireEvent.click(compare)
+    expect(onNavigate).not.toHaveBeenCalled()
+    await act(async () => refreshed.resolve(response({ batchExtractions: [batch, first] })))
+    expect(compare).toBeEnabled()
+    await waitFor(() => expect(Array.from(document.querySelectorAll('time'), time => time.dateTime))
+      .toEqual([batch.createdAt, first.createdAt]))
     // The history lists it; nothing navigated to it, and no notice speaks for a screen no longer shown.
     expect(await screen.findByRole('button', { name: /Places/ })).toBeVisible()
     expect(onNavigate).not.toHaveBeenCalled()

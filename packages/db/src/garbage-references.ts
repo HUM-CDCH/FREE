@@ -6,6 +6,7 @@ export type ScopeIds = Readonly<{
   sourceDocumentIds: readonly string[]
   sourceRepresentationRevisionIds: readonly string[]
   extractionSchemaIds: readonly string[]
+  extractionIds: readonly string[]
   batchSchemaSuggestionIds: readonly string[]
 }>
 
@@ -15,6 +16,7 @@ export type ScopeSnapshot = Readonly<{
   sourceDocuments: ReadonlySet<string>
   sourceRepresentationRevisions: ReadonlySet<string>
   extractionSchemas: ReadonlySet<string>
+  extractions: ReadonlySet<string>
   /** settled: the current attempt has an outcome. */
   suggestions: ReadonlyMap<string, Readonly<{ attempt: number; settled: boolean }>>
 }>
@@ -41,6 +43,7 @@ export const EMPTY_SCOPE_IDS: ScopeIds = {
   sourceDocumentIds: [],
   sourceRepresentationRevisionIds: [],
   extractionSchemaIds: [],
+  extractionIds: [],
   batchSchemaSuggestionIds: [],
 }
 
@@ -59,9 +62,10 @@ export function createGarbageReferences(database: Database = db): GarbageReferen
         documents: ids(input.sourceDocumentIds),
         revisions: ids(input.sourceRepresentationRevisionIds),
         schemas: ids(input.extractionSchemaIds),
+        extractions: ids(input.extractionIds),
         suggestions: ids(input.batchSchemaSuggestionIds),
       }
-      const [projects, documents, revisions, schemas, suggestions] = await Promise.all([
+      const [projects, documents, revisions, schemas, extractions, suggestions] = await Promise.all([
         wanted.projects.length
           ? orm.ProjectContext.where((row) => row.id.in(wanted.projects)).select('id').all()
           : [],
@@ -73,6 +77,9 @@ export function createGarbageReferences(database: Database = db): GarbageReferen
           : [],
         wanted.schemas.length
           ? orm.ExtractionSchema.where((row) => row.id.in(wanted.schemas)).select('id').all()
+          : [],
+        wanted.extractions.length
+          ? orm.Extraction.where((row) => row.id.in(wanted.extractions)).select('id').all()
           : [],
         wanted.suggestions.length
           ? orm.BatchSchemaSuggestion.where((row) => row.id.in(wanted.suggestions))
@@ -86,6 +93,7 @@ export function createGarbageReferences(database: Database = db): GarbageReferen
         sourceDocuments: idSet(documents),
         sourceRepresentationRevisions: idSet(revisions),
         extractionSchemas: idSet(schemas),
+        extractions: idSet(extractions),
         suggestions: new Map(
           suggestions.map((row) => [row.id, { attempt: row.attempt, settled: row.outcome !== null }]),
         ),

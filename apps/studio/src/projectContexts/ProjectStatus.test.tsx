@@ -83,6 +83,14 @@ describe('ProjectStatus', () => {
     expect(screen.getByRole('button', { name: /Continue in chat/ })).toBeInTheDocument()
   })
 
+  it.each(['paused', 'progress'] as const)('leaves another batch available when the current estimate is %s', estimateBasis => {
+    const batch = actions()
+    render(<ProjectStatus summary={approved({ runningBatch: { memberCount: 2, completedMemberCount: 0, estimateBasis } })}
+      onContinue={null} batch={batch} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Extract 2 documents' }))
+    expect(batch.extract).toHaveBeenCalledOnce()
+  })
+
   it('appends live running-batch ETA on one line, ticks down, and omits it when paused or null', async () => {
     vi.useFakeTimers()
     const baseNow = Date.parse('2026-11-01T10:00:00.000Z')
@@ -128,6 +136,6 @@ describe('ProjectStatus', () => {
         batch={actions()}
       />,
     )
-    expect(screen.getByText('Extraction running · 3/8')).toBeInTheDocument()
+    expect(screen.getByText('Extraction paused · 3/8')).toBeInTheDocument()
   })
 })

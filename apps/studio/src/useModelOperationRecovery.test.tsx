@@ -65,7 +65,7 @@ function stubFetch(listings: (ModelOperation[] | number)[], deleteStatus = 204) 
   return { requests, listings: () => requests.filter((request) => request.startsWith('GET /api/model-operations')).length }
 }
 
-function durableSchema(initial: SchemaRevision | null = revision(1, 'site')) {
+function durableSchema(initial: SchemaRevision | null = revision(1, 'site'), saving?: Promise<void>) {
   const appends: number[] = []
   const persistence = durableSchemaPersistence({
     projectContextId: '51000000-0000-4000-8000-000000000001',
@@ -73,6 +73,7 @@ function durableSchema(initial: SchemaRevision | null = revision(1, 'site')) {
     debounceMs: 0,
     append: async (_schemaId, expected, sent) => {
       appends.push(expected)
+      if (saving) await saving
       return revision(expected + 1, sent.schemaNodes[0]!.name)
     },
     initialize: async (sent) => revision(1, sent.schemaNodes[0]!.name),
@@ -267,7 +268,8 @@ describe('useModelOperationRecovery', () => {
   it('keeps the original order when the recovered choice was deferred but the earlier request is still live', async () => {
     const newest = proposal(1, 'SUCCEEDED')
     const older = generation(2, 'RUNNING')
-    stubFetch([[newest, older], [newest, generation(2, 'SUCCEEDED')]])
+    // Returning to idle rechecks the deferred result before the next timed poll.
+    stubFetch([[newest, older], [newest, older], [newest, generation(2, 'SUCCEEDED')]])
     const { schema, appends } = durableSchema(revision(1, 'title'))
     const { hook, proposalReview } = renderRecovery(schema, { busy: true })
     await tick(0)
@@ -458,6 +460,176 @@ describe('useModelOperationRecovery', () => {
     expect(hook.result.current.running).toEqual([])
     await tick(10_000)
     expect(stub.listings()).toBe(2)
+  })
+
+  it('rechecks a deferred result if its PDF or conversation disappeared while the editor was busy', async () => {
+    const { listings } = stubFetch([[generation(1, 'SUCCEEDED')], [proposal(2, 'SUCCEEDED')]])
+    const { schema, appends } = durableSchema(revision(1, 'title'))
+    const { hook, proposalReview } = renderRecovery(schema, { busy: true })
+    await tick(0)
+    hook.rerender({ busy: false })
+    await tick(0)
+    expect(listings()).toBe(2)
+    expect(appends).toEqual([])
+    expect(proposalReview.start).not.toHaveBeenCalled()
+  })
+
+  it('ignores a listing from before Clear even when the transport cannot be interrupted', async () => {
+    const pending = Promise.withResolvers<ModelOperation[]>()
+    const done = Promise.withResolvers<void>()
+    const { schema, appends } = durableSchema()
+    const list = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue([])
+    const transport = { list, remove: vi.fn() }
+    const hook = renderHook(() => useModelOperationRecovery({
+      schema, proposalReview: reviewFake(), busy: false, appendMessage: vi.fn(), transport,
+    }))
+    await tick(0)
+    expect(list).toHaveBeenCalledOnce()
+    const clearing = hook.result.current.whileClearing(() => done.promise)
+    pending.resolve([generation(1, 'SUCCEEDED')])
+    await tick(0)
+    expect(appends).toEqual([])
+    await act(async () => { done.resolve(); await clearing })
+    await tick(0)
+    expect(list).toHaveBeenCalledTimes(2)
+    expect(appends).toEqual([])
+  })
+
+  it.each(['failed Clear', 'new PDF'])('keeps the dismissal of a newer proposal across a fresh listing after %s', async why => {
+    const { schema, appends } = durableSchema(revision(1, 'title'))
+    const proposalReview = reviewFake()
+    const older = generation(2, 'SUCCEEDED')
+    const list = vi.fn().mockResolvedValueOnce([proposal(1, 'SUCCEEDED'), older]).mockResolvedValue([older])
+    const a = { list, remove: vi.fn() }
+    const b = { list, remove: vi.fn() }
+    const hook = renderHook(({ transport }) => useModelOperationRecovery({
+      schema, proposalReview, busy: false, appendMessage: vi.fn(), transport,
+    }), { initialProps: { transport: a } })
+    await tick(0)
+    expect(proposalReview.start).toHaveBeenCalledOnce()
+    proposalReview.discard()
+    if (why === 'failed Clear') {
+      await act(async () => {
+        await expect(hook.result.current.whileClearing(async () => { throw new Error('busy') })).rejects.toThrow('busy')
+      })
+    } else hook.rerender({ transport: b })
+    await tick(1)
+    expect(list).toHaveBeenCalledTimes(2)
+    expect(appends).toEqual([])
+    expect(schema.snapshot().draft?.schemaNodes[0]?.name).toBe('title')
+  })
+
+  it.each(['failed Clear', 'new PDF', 'successful Clear'])('still reopens a newer request after %s', async why => {
+    const { schema, appends } = durableSchema(revision(1, 'title'))
+    const proposalReview = reviewFake()
+    const older = generation(3, 'SUCCEEDED')
+    const offered = proposal(2, 'SUCCEEDED')
+    const latest = proposal(1, 'RUNNING')
+    const cleared = why === 'successful Clear'
+    const list = vi.fn().mockResolvedValueOnce(why === 'new PDF' ? [latest, offered, older] : [offered, older])
+    if (cleared) list.mockRejectedValueOnce(new Error('offline'))
+    list.mockResolvedValueOnce(cleared ? [latest] : [latest, older])
+      .mockResolvedValue(cleared ? [proposal(1, 'SUCCEEDED')] : [proposal(1, 'SUCCEEDED'), older])
+    const a = { list, remove: vi.fn() }
+    const b = { list, remove: vi.fn() }
+    const hook = renderHook(({ transport }) => useModelOperationRecovery({
+      schema, proposalReview, busy: false, appendMessage: vi.fn(), transport,
+    }), { initialProps: { transport: a } })
+    await tick(0)
+    expect(proposalReview.start.mock.calls.map(args => args[4])).toEqual([offered.workflowId])
+    act(() => {
+      schema.markProposal({ draftVersion: schema.snapshot().draftVersion, schemaRevisionId: R1, workflowId: offered.workflowId }).release()
+    })
+    if (why === 'new PDF') hook.rerender({ transport: b })
+    else await act(async () => {
+      if (cleared) await hook.result.current.whileClearing(async () => {})
+      else await expect(hook.result.current.whileClearing(async () => { throw new Error('busy') })).rejects.toThrow('busy')
+    })
+    await tick(cleared ? 2_000 : 0)
+    expect(hook.result.current.running).toEqual([latest])
+    await tick(2_000)
+    expect(appends).toEqual([])
+    expect(proposalReview.start.mock.calls.map(args => args[4])).toEqual([offered.workflowId, latest.workflowId])
+  })
+
+  it('does not trust an empty listing to order a later local dismissal against another tab', async () => {
+    const current = proposal(1, 'SUCCEEDED')
+    const older = generation(2, 'RUNNING')
+    stubFetch([[], [older], [generation(2, 'SUCCEEDED')]])
+    const { schema, appends } = durableSchema(revision(1, 'title'))
+    const { hook } = renderRecovery(schema)
+    await tick(0)
+    act(() => {
+      schema.markProposal({ draftVersion: schema.snapshot().draftVersion, schemaRevisionId: R1, workflowId: current.workflowId }).release()
+    })
+    await act(async () => {
+      await expect(hook.result.current.whileClearing(async () => { throw new Error('busy') })).rejects.toThrow('busy')
+    })
+    await tick(0)
+    expect(hook.result.current.running).toEqual([older])
+    await tick(2_000)
+    expect(appends).toEqual([])
+    expect(schema.snapshot().draft?.schemaNodes[0]?.name).toBe('title')
+  })
+
+  it.each(['absent', 'stopped', 'finished'])('keeps newer work when an older generation beyond the first 20 appears (%s)', async state => {
+    const latest = proposal(1, 'RUNNING')
+    const current = proposal(2, 'SUCCEEDED')
+    const older = generation(21, 'SUCCEEDED')
+    const { schema, appends } = durableSchema(revision(1, 'title'))
+    const proposalReview = reviewFake()
+    const first = [latest, current, ...Array.from({ length: 18 }, (_, i) => proposal(3 + i, 'SUCCEEDED'))]
+    const a = { list: vi.fn().mockResolvedValue(first), remove: vi.fn() }
+    const active = state === 'absent' ? [latest] : [proposal(0, 'RUNNING'), latest]
+    const finished = state === 'finished' ? [proposal(0, 'SUCCEEDED')] : []
+    const b = {
+      list: vi.fn().mockResolvedValueOnce([...active, older]).mockResolvedValue([...finished, proposal(1, 'SUCCEEDED'), older]),
+      remove: vi.fn(),
+    }
+    const hook = renderHook(({ transport }) => useModelOperationRecovery({
+      schema, proposalReview, busy: false, appendMessage: vi.fn(), transport,
+    }), { initialProps: { transport: a } })
+    await tick(0)
+    expect(proposalReview.start.mock.calls.map(args => args[4])).toEqual([current.workflowId])
+    act(() => {
+      schema.markProposal({ draftVersion: schema.snapshot().draftVersion, schemaRevisionId: R1, workflowId: current.workflowId }).release()
+    })
+    hook.rerender({ transport: b })
+    await tick(0)
+    expect(hook.result.current.running).toEqual(active)
+    await tick(2_000)
+    expect(appends).toEqual([])
+    expect(proposalReview.start.mock.calls.map(args => args[4])).toEqual([current.workflowId, (finished[0] ?? latest).workflowId])
+  })
+
+  it('protects the save of a recovered generation even if the Clear dialog was already open', async () => {
+    stubFetch([[generation(1, 'SUCCEEDED')]])
+    const save = Promise.withResolvers<void>()
+    const { schema, appends } = durableSchema(revision(1, 'title'), save.promise)
+    const { hook } = renderRecovery(schema)
+    await tick(1)
+    expect(appends).toEqual([1])
+    const clear = vi.fn(async () => {})
+    await expect(hook.result.current.whileClearing(clear)).rejects.toThrow('Wait')
+    expect(clear).not.toHaveBeenCalled()
+    await act(async () => { save.resolve() })
+    await tick(0)
+    expect(schema.snapshot().draft?.schemaNodes[0]?.name).toBe('restored')
+    await act(async () => { await hook.result.current.whileClearing(clear) })
+    expect(clear).toHaveBeenCalledOnce()
+  })
+
+  it('resumes recovery after a failed clear', async () => {
+    const { schema } = durableSchema(revision(1, 'title'))
+    const { listings } = stubFetch([[], [proposal(1, 'SUCCEEDED')]])
+    const { hook, proposalReview } = renderRecovery(schema)
+    await tick(0)
+    await act(async () => {
+      await expect(hook.result.current.whileClearing(async () => { throw new Error('unavailable') })).rejects.toThrow('unavailable')
+    })
+    await tick(0)
+    expect(listings()).toBe(2)
+    expect(proposalReview.start).toHaveBeenCalledOnce()
   })
 
   it('a generation that finishes while the panel is busy is restored once the panel is idle', async () => {

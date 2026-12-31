@@ -1,4 +1,7 @@
 import type { ProjectChatEntryRecord as StoredEntry, ResearcherProjectStore } from 'db'
+import { studioDbos } from '../server/dbos.js'
+import { CHAT_OPERATION_WORKFLOW_ID, INTERACTIVE_PREFIXES, MODEL_OPERATION_WORKFLOW_ID } from '../shared/modelOperation.contract.js'
+import { withTemplateWrite, type ModelOperationClient } from './_model_operation.js'
 import { canonicalUuidSchema } from '../shared/projectContext.contract.js'
 import {
   PROJECT_CHAT_READ_LIMIT,
@@ -35,7 +38,9 @@ const entries = (stored: readonly StoredEntry[]) => stored.map(({ projectChatEnt
  * the chat clears it all. Owner-scoped like every project read.
  */
 export function createResearcherApiHandlers(
-  store: Pick<ResearcherProjectStore, 'listProjectChatEntries' | 'appendProjectChatEntries' | 'deleteProjectChatEntry' | 'clearProjectChatEntries'>,
+  store: Pick<ResearcherProjectStore, 'researcherAccountId' | 'getTemplateRecoveryScope' | 'listProjectChatEntries'
+    | 'appendProjectChatEntries' | 'deleteProjectChatEntry' | 'clearProjectChatEntries'>,
+  operations: () => ModelOperationClient = () => studioDbos().admission,
 ): Readonly<Record<string, (request: Request) => Response | Promise<Response>>> {
   const unavailable = (cause: unknown): never => { throw persistenceUnavailable(cause) }
   return {
@@ -67,7 +72,20 @@ export function createResearcherApiHandlers(
       try {
         const { projectContextId, entryId } = target(request)
         if (entryId === null) {
-          const cleared = await store.clearProjectChatEntries(projectContextId).catch(unavailable)
+          if (!(await store.getTemplateRecoveryScope(projectContextId).catch(unavailable))) throw missing()
+          const client = operations()
+          // No admission may slip between checking for live work and retiring the old results.
+          // An unrelated batch neither blocks this action nor gets stopped by it.
+          const cleared = await withTemplateWrite(client, projectContextId, async () => {
+            const active = await client.listWorkflows({
+              authenticatedUser: store.researcherAccountId, attributes: { projectContextId },
+              workflow_id_prefix: [...INTERACTIVE_PREFIXES], status: ['PENDING', 'ENQUEUED', 'DELAYED'],
+              loadInput: false, loadOutput: false,
+            }).catch(unavailable)
+            if (active.some(row => MODEL_OPERATION_WORKFLOW_ID.test(row.workflowID) || CHAT_OPERATION_WORKFLOW_ID.test(row.workflowID)))
+              throw new ApiError(409, 'project_busy', 'Wait for the pending reply or template request to finish, or stop it first.')
+            return store.clearProjectChatEntries(projectContextId).catch(unavailable)
+          })
           if (cleared === null) throw missing()
           return new Response(null, { status: 204, headers: noStore })
         }

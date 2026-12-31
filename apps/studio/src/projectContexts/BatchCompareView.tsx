@@ -213,6 +213,7 @@ export type BatchCompareDocumentContext = {
 
 type BatchCompareViewProps = {
   batches: readonly BatchExtraction[]
+  linkedBatchIds?: readonly string[]
   baseline: BatchExtraction | null
   target: BatchExtraction | null
   capturedPair?: { baseline: BatchExtraction; target: BatchExtraction }
@@ -238,7 +239,7 @@ type BatchCompareViewProps = {
 }
 
 export default function BatchCompareView({
-  batches, baseline, target, capturedPair, comparison, loading, error,
+  batches, linkedBatchIds, baseline, target, capturedPair, comparison, loading, error,
   onPairChange, onReload, onBack, onCompareDocument, onExport,
 }: BatchCompareViewProps) {
   const tableCaptionId = useId()
@@ -248,10 +249,6 @@ export default function BatchCompareView({
   const [filter, setFilter] = useState<DocFilter>('changed')
   const [templateExpanded, setTemplateExpanded] = useState(false)
   const [zoomPercent, setZoomPercent] = useState(100)
-  const sorted = useMemo(() => [...batches].sort(
-    (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.batchExtractionId.localeCompare(a.batchExtractionId),
-  ), [batches])
-
   const result = comparison?.[basis] ?? null
   if (exportResult && exportResult !== result) setExportResult(null)
   const filteredRows = useMemo(() => {
@@ -534,7 +531,11 @@ export default function BatchCompareView({
           laterLabel="Later round"
           earlier={baseline?.batchExtractionId ?? ''}
           later={target?.batchExtractionId ?? ''}
-          options={sorted.map((batch) => ({ value: batch.batchExtractionId, label: batchLabel(batch) }))}
+          options={batches.map((batch) => ({
+            value: batch.batchExtractionId,
+            label: linkedBatchIds?.includes(batch.batchExtractionId)
+              ? `Linked round · ${batch.extractionSchemaName} · ${batchLabel(batch)}` : batchLabel(batch),
+          }))}
           onEarlier={(id) => target && onPairChange(id, target.batchExtractionId)}
           onLater={(id) => baseline && onPairChange(baseline.batchExtractionId, id)}
           onSwap={() => baseline && target && onPairChange(target.batchExtractionId, baseline.batchExtractionId)}

@@ -299,6 +299,30 @@ test('explicit stream refusal preserves schema and repeats verification, JSON re
   assert.equal(seen[3].stream, true)
 })
 
+test('preview cadence follows elapsed time across both directions of wall-clock adjustment', async t => {
+  let wall = Date.now()
+  let elapsed = 0
+  t.mock.method(Date, 'now', () => wall)
+  t.mock.method(performance, 'now', () => elapsed)
+  const round = new PreviewRound(() => true, async (_key, delta) => ({
+    values: { title: delta }, open: [],
+  }), async () => false, () => {})
+  const call = round.listen('one', null)
+  t.after(call.close)
+  call.onFieldText('Atla')
+  await round.drain()
+  assert.equal(round.fields[0].values.title, 'Atla')
+  wall -= 60_000
+  elapsed += 251
+  call.onFieldText('nte')
+  await round.drain()
+  assert.equal(round.fields[0].values.title, 'nte')
+  wall += 120_000
+  call.onFieldText('!')
+  await round.drain()
+  assert.equal(round.fields[0].values.title, 'nte')
+})
+
 test('parallel previews serialize projections and remove only the finished capture', async () => {
   let outstanding = 0
   const seen: string[] = []

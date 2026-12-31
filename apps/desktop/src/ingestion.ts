@@ -380,9 +380,9 @@ export class IngestionQueue {
         FROM source_ingestion
         WHERE projectId=? AND (
           status IN ('queued','parsing','failed')
-          OR id IN (SELECT id FROM source_ingestion WHERE projectId=? ORDER BY createdAt DESC, rowid DESC LIMIT 200)
+          OR id IN (SELECT id FROM source_ingestion WHERE projectId=? ORDER BY rowid DESC LIMIT 200)
         )
-        ORDER BY createdAt DESC, rowid DESC`,
+        ORDER BY rowid DESC`,
       )
       .all(projectId, projectId) as unknown as IngestionRow[]
 
@@ -570,7 +570,7 @@ export class IngestionQueue {
           `SELECT id,projectId,name,sourcePath,sha256,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt
           FROM source_ingestion
           WHERE status='queued'
-          ORDER BY createdAt ASC, rowid ASC
+          ORDER BY rowid ASC
           LIMIT 1`,
         )
         .get() as unknown as IngestionRow | undefined

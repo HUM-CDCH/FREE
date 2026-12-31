@@ -128,7 +128,12 @@ export function desktopProjectChatTransport(invoke: DesktopInvoke = call): Proje
       await invoke<unknown>('updateProjectChatProposal', { projectId, entryId, status })
     },
     async clear(projectId) {
-      await invoke<void>('clearProjectChat', { projectId })
+      try {
+        await invoke<void>('clearProjectChat', { projectId })
+      } catch (reason) {
+        if (errorCodeOf(reason) === 'project_busy') throw new Error('Wait for the pending reply or template request to finish, or stop it first.')
+        throw reason
+      }
     },
   }
 }

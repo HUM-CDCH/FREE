@@ -27,7 +27,7 @@ import {
   listDesktopExtractionSchemas,
 } from './desktopSchema.ts'
 import { call } from './native.ts'
-import { phaseOf, summaryForHead, templateMetrics, type TemplateJob } from '../src/template-progress.ts'
+import { batchMemberState, phaseOf, summaryForHead, templateMetrics, type TemplateJob } from '../src/template-progress.ts'
 import {
   destination,
   errorCodeOf,
@@ -170,10 +170,8 @@ export function resolveSelectedProjectTemplate(
     const matched = schemas.find(item => item.latestRevisionId === hints.currentSchemaRevisionId)
     if (matched) return matched
   }
-  // The backend supplies creation-descending order, including for equal timestamps.
-  return schemas.reduce<DesktopExtractionSchemaSummary | null>(
-    (best, item) => !best || item.createdAt > best.createdAt ? item : best, null,
-  )
+  // The backend orders templates by creation, even when the clock moves backwards.
+  return schemas[0] ?? null
 }
 
 /** Newer jobs carry the template ID. Historical jobs carry only a revision. */
@@ -195,6 +193,10 @@ function jobsForTemplate(
 ) {
   const matches = templateFilter(id, data.schemas ?? [], head)
   const jobs = data.jobs.filter(job => matches(job.resultSchemaRevisionId ?? job.inputs.schemaRevisionId, job.extractionSchemaId))
+  // Results follow the selection that published them. Stop and its progress
+  // follow the admission of the whole batch, even after inputs change.
+  const batchJobs = data.jobs.filter(job => matches(job.batchTemplate?.schemaRevisionId ?? job.inputs.schemaRevisionId,
+    job.batchTemplate?.extractionSchemaId ?? job.extractionSchemaId))
   const newest = new Map<string, TemplateJob>()
   for (const job of jobs) {
     if (!job.documentId || newest.has(job.documentId)) continue
@@ -208,7 +210,7 @@ function jobsForTemplate(
       reviewed: Boolean(job.reviewed),
     })
   }
-  return { jobs, newest }
+  return { jobs, newest, batchJobs }
 }
 
 type ProjectSummary = DesktopWorkspaceState['projects'][number]['summary']
@@ -222,13 +224,15 @@ export function projectSummaryForTemplate(
   if (!selectedSchema) return baseSummary
   const currentSchemaRevisionId = selectedSchema.latestRevisionId
   const schemaStabilised = Boolean(selectedSchema.latestStabilisedAt)
-  const { jobs: templateJobs, newest } = jobsForTemplate(data, selectedSchema.id, currentSchemaRevisionId)
-  const lead = stoppableActiveBatchJobs(templateJobs)[0]
+  const { jobs: templateJobs, newest, batchJobs } = jobsForTemplate(data, selectedSchema.id, currentSchemaRevisionId)
+  const lead = stoppableActiveBatchJobs(batchJobs)[0]
   const batchId = lead && (lead.inputs.batchId ?? lead.id)
-  const members = batchId ? templateJobs.filter(job => (job.inputs.batchId ?? job.id) === batchId) : []
+  const members = batchId ? batchJobs.filter(job => (job.inputs.batchId ?? job.id) === batchId) : []
+  const states = members.map(job => batchMemberState(job.state, job.intent))
   const runningBatch = batchId ? {
     batchId, memberCount: members.length,
-    completedMemberCount: members.filter(job => job.state === 'complete').length,
+    completedMemberCount: states.filter(state => state === 'finished').length,
+    ...(!states.includes('working') && { estimateBasis: 'paused' as const, estimatedCompletionAt: null }),
   } : null
   // Prefer the same directory snapshot as Home. Local jobs are still needed for
   // a just-created or newly approved revision before the next refresh arrives.
@@ -846,7 +850,7 @@ export default function Project({
             controls: (workflow, lead) => (
               <>
                 {lead === 'extract' && approvedRevisionId && batchSources.length > 0 ? (
-                  <Button variant="positive" size="md" disabled={Boolean(workflow.waiting)} onClick={() => showRuns('batch')}>
+                  <Button variant="positive" size="md" onClick={() => showRuns('batch')}>
                     {batchSources.length > BATCH_EXTRACTION_SELECTION_LIMIT
                       ? `Select first ${BATCH_EXTRACTION_SELECTION_LIMIT} of ${batchSources.length} pending PDFs`
                       : `Extract ${batchSources.length} ${batchSources.length === 1 ? 'document' : 'documents'}`}
@@ -897,7 +901,7 @@ export default function Project({
           {activeBatchJobs.length > 0 && (
             <div key={activeBatchId} className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-line bg-canvas px-3 py-2 text-compact text-ink-muted">
               <span>
-                {activeSchema?.name} · Batch {activeBatchId?.slice(0, 8)} · Batch extraction active ({activeBatchJobs.length} {activeBatchJobs.length === 1 ? 'document' : 'documents'} running, queued or paused)
+                {activeSchema?.name} · Batch {activeBatchId?.slice(0, 8)} · Batch extraction {effectiveSummary.runningBatch?.estimateBasis === 'paused' ? 'paused' : 'active'} ({activeBatchJobs.length} {activeBatchJobs.length === 1 ? 'document' : 'documents'} running, queued or paused)
               </span>
               <Button
                 variant="outline-danger"

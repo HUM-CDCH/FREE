@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { PROJECT_CHAT_TEXT_LIMIT } from '../../studio/shared/chatHistory.ts'
-import { modelOperationSchema, type ModelOperation } from '../../studio/shared/modelOperation.contract.ts'
+import { MODEL_OPERATION_PAGE_SIZE, modelOperationSchema, type ModelOperation } from '../../studio/shared/modelOperation.contract.ts'
 import { proposedSchemaEditSchema } from '../../studio/shared/schemaEdit.contract.ts'
 import { containsAuthUrl } from './connections.ts'
 import { assertSchemaDefinitionSize, MAX_SCHEMA_DEFINITION_BYTES, parseDraft, sourceCoverageSchema } from './definition.ts'
@@ -87,22 +87,31 @@ export class SchemaOperations {
     })
   }
 
+  // A local Stop must retire the pending entry even when the provider ignores its signal.
+  // A result that won the race stays available for review.
+  cancel(projectId: string, operationId: string) {
+    this.q.write(() => this.q.db.prepare('DELETE FROM schema_operation WHERE projectId=? AND id=? AND result IS NULL')
+      .run(projectId, operationId))
+  }
+
+  // The caller checked the open reading belongs to this project. Recover by template,
+  // retaining the original source for coverage checks and deletion with its PDF.
   list(scope: Scope & { extractionSchemaId: string | null }) {
     const operations = this.q.db.prepare(`SELECT o.* FROM schema_operation o
       LEFT JOIN schema_revision r ON r.id=o.baseRevisionId
-      WHERE o.projectId=? AND o.sourceRevisionId=? AND r.extractionSchemaId IS ?
-      ORDER BY o.ordinal DESC LIMIT 20`).all(scope.projectId, scope.sourceRevisionId, scope.extractionSchemaId)
+      WHERE o.projectId=? AND r.extractionSchemaId IS ?
+      ORDER BY o.ordinal DESC LIMIT ?`).all(scope.projectId, scope.extractionSchemaId, MODEL_OPERATION_PAGE_SIZE)
     return { operations: operations.map(projectOperation) }
   }
 
   remove(scope: Scope & { stopOnly?: boolean; discardNoteRewritesFor?: string }, workflowId: string) {
     const [prefix, id] = workflowId.split(':')
-    const { projectId, sourceRevisionId, stopOnly, discardNoteRewritesFor } = scope
+    const { projectId, stopOnly, discardNoteRewritesFor } = scope
     const db = this.q.db
     return this.q.write(() => {
       const row = db.prepare(`SELECT ordinal, baseRevisionId, result IS NOT NULL AS finished FROM schema_operation
-        WHERE projectId=? AND sourceRevisionId=? AND id=? AND kind=?`)
-        .get(projectId, sourceRevisionId, id, prefix === 'edit' ? 'proposal' : 'generation')
+        WHERE projectId=? AND id=? AND kind=?`)
+        .get(projectId, id, prefix === 'edit' ? 'proposal' : 'generation')
       if (!row) return null
       if (discardNoteRewritesFor !== undefined) {
         if (stopOnly || prefix !== 'suggestion' || !row.finished || row.baseRevisionId !== discardNoteRewritesFor) {
@@ -112,9 +121,9 @@ export class SchemaOperations {
         // A late Stop never discards a completed request. Discard addresses only finished edits
         // through the selected proposal on this base, including when a later one is still running.
         if (!stopOnly && prefix === 'edit') {
-          db.prepare(`DELETE FROM schema_operation WHERE projectId=? AND sourceRevisionId=? AND baseRevisionId=?
+          db.prepare(`DELETE FROM schema_operation WHERE projectId=? AND baseRevisionId=?
             AND kind='proposal' AND result IS NOT NULL AND ordinal<=?`)
-            .run(projectId, sourceRevisionId, row.baseRevisionId, row.ordinal)
+            .run(projectId, row.baseRevisionId, row.ordinal)
         }
         return null
       }

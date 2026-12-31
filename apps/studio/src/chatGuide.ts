@@ -5,7 +5,7 @@ import type { ExtractionExecutionStatus } from '../shared/extraction.contract'
 import { CHAT_OFFER_LIMIT } from '../shared/schemaChat.contract'
 import type { SchemaEditorSnapshot, TemplateRunBlocker } from './currentSchemaRevision'
 import { REVISED_PILOT, guidedWorkflow } from './projectContexts/guidedWorkflow'
-import { batchStoppable } from './stopBatchExtraction'
+import { batchStoppable, batchWorking } from './stopBatchExtraction'
 import type { ProjectContextActivitySummary } from './projectContexts/transport'
 import { RECORD_SCOPE_QUESTION, RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
 
@@ -456,12 +456,16 @@ function projectStep(input: GuideInput): StepCard | null {
     // A project can have several unfinished rounds, including on the same PDF.
     // Prefer the opened round. Never let a stale card stop a different batch.
     const pinned = project.roundId ?? project.runningBatchId
-    const running = (batches ?? []).filter(batch => (
+    const candidates = (batches ?? []).filter(batch => (
       (project.extractionSchemaId ? batch.extractionSchemaId === project.extractionSchemaId
         : batch.schemaRevisionId === summary.currentSchemaRevisionId)
       && (!pinned || batch.batchExtractionId === pinned) && batchStoppable(batch)
-    )).toSorted((a, b) => b.createdAt.localeCompare(a.createdAt))[0]
+    ))
+    const running = candidates.find(batchWorking) ?? candidates[0]
+    const estimate = running && running.batchExtractionId === project.runningBatchId && summary.runningBatch?.estimateBasis !== 'paused'
+      ? summary.runningBatch : undefined
     const notice = running ? guidedWorkflow({ ...summary, runningBatch: {
+      ...(batchWorking(running) ? estimate : { estimateBasis: 'paused' as const }),
       memberCount: running.members.length,
       completedMemberCount: running.members.filter(m => ['COMPLETED', 'STOPPED', 'FAILED'].includes(m.executionStatus)).length,
     } }).waiting : workflow.waiting
@@ -653,8 +657,7 @@ function reviewStep(input: GuideInput, project: ProjectGuideInput, counts: (run:
     || (member.sourceDocumentId !== project.currentDocumentId && opened?.members.includes(member))
   )
   const round = opened && counts(opened) && opened.members.some(waiting) ? opened
-    : rounds.filter(counts).toSorted((left, right) => right.createdAt.localeCompare(left.createdAt))
-      .find((batch) => batch.members.some(waiting))
+    : rounds.find(batch => counts(batch) && batch.members.some(waiting))
   const queue = [...(round?.members ?? []).map((member) => ({ ...member, batchExtractionId: round!.batchExtractionId as string | null, waits: waiting(member) })),
     // A run alone of an older template is its document's to run again, not to review.
     ...(project.latest?.extractions ?? []).filter((run) => run.batchExtractionId === null && run.completed && !run.review

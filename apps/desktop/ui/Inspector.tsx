@@ -622,7 +622,9 @@ export function buildDesktopProjectGuide(options: {
   for (const job of jobs) {
     if ((job.inputs.mode !== 'sample' && job.inputs.mode !== 'batch') || !job.documentId) continue
     const activelyRunning = job.intent === 'RUN' && (job.state === 'running' || job.state === 'queued')
-    if (!matchesSelectedSchema(job) && !activelyRunning) continue
+    const inTemplate = job.batchTemplate
+      ? matchesRevision(job.batchTemplate.schemaRevisionId, job.batchTemplate.extractionSchemaId) : matchesSelectedSchema(job)
+    if (!inTemplate && !activelyRunning) continue
     const key = job.inputs.batchId
       ? `batch:${job.inputs.batchId}`
       : `job:${job.id}`
@@ -639,9 +641,9 @@ export function buildDesktopProjectGuide(options: {
   const batches: BatchExtraction[] = []
   for (const group of grouped.values()) {
     const head = group[0]!
-    const resultRevision = head.resultSchemaRevisionId ?? head.inputs.schemaRevisionId
-    const revRow = schemas.find(s => s.id === resultRevision)
-    const extractionSchemaId = head.extractionSchemaId ?? revRow?.extractionSchemaId ?? resultRevision
+    const batchRevision = head.batchTemplate?.schemaRevisionId ?? head.resultSchemaRevisionId ?? head.inputs.schemaRevisionId
+    const revRow = schemas.find(s => s.id === batchRevision)
+    const extractionSchemaId = head.batchTemplate?.extractionSchemaId ?? head.extractionSchemaId ?? revRow?.extractionSchemaId ?? batchRevision
     const summary = extractionSchemas.find(s => s.id === extractionSchemaId)
     const members: BatchExtractionMember[] = group.map(job => {
       const finalized = job.version > 0 && isJobFinalized(job)
@@ -666,7 +668,7 @@ export function buildDesktopProjectGuide(options: {
     batches.push({
       batchExtractionId: head.inputs.batchId ?? head.id,
       projectContextId: projectId,
-      schemaRevisionId: resultRevision,
+      schemaRevisionId: batchRevision,
       extractionSchemaId,
       extractionSchemaName: summary?.name ?? 'Extraction Template',
       schemaRevisionNumber: revRow?.revisionNumber ?? 1,
@@ -799,6 +801,7 @@ export type InspectorProps = {
   onPinRestartJob?: (jobId: string | null) => void
   onOpenDocument: NonNullable<RailChatProps['project']>['open']
   roundId?: string | null
+  openingExtraction?: boolean
   pickDocuments?: () => void
   uploading?: boolean
   onOpenProject: () => void
@@ -838,6 +841,7 @@ export default function Inspector({
   onPinRestartJob,
   onOpenDocument,
   roundId = null,
+  openingExtraction = false,
   pickDocuments,
   uploading,
   onOpenProject,
@@ -929,7 +933,7 @@ export default function Inspector({
   const newerExtractionId = shown && latestJob && shown.id !== latestJob.id ? latestJob.id : null
   const { activeDisplayedCut, handleDisplayedCut, localHistoricalCutReadOnly, shownReadOnly: readOnly, resultsKey, shownCut,
     openingHistory, trackHistoryRead, historyVisit } = useDisplayedReview({
-    extractionId: shownJobId ?? null, initialCut: activeInitialCut, readOnly: false, nonce: cutNonce,
+    extractionId: shownJobId ?? null, initialCut: activeInitialCut, readOnly: openingExtraction, nonce: cutNonce,
     onLive: next => {
       // "Show the latest results" drops the named cut from the current navigation target.
       if (next.snapshotVersion === shown?.version) onSelectHistoricalJob?.(next.extractionId)
@@ -1346,7 +1350,8 @@ export default function Inspector({
   }
 
   async function stopProjectBatch(batchId: string) {
-    if (projectBusy) return
+    const target = roundId ?? effectiveProjectSummary?.runningBatch?.batchId
+    if (readOnly || projectBusy || (target && batchId !== target)) return
     setProjectBusy(true)
     setProjectError(null)
     try {
@@ -1434,8 +1439,11 @@ export default function Inspector({
     [data.jobs],
   )
   const activePersistedBatches = useProjectExtractions({
-    api: batchApi, projectContextId: projectId, revision: `${reviewRefreshKey}:${persistedBatchKey}`,
+    api: batchApi, projectContextId: openingExtraction ? null : projectId, revision: `${reviewRefreshKey}:${persistedBatchKey}`,
+    summary: effectiveProjectSummary,
     runningBatch: Boolean(effectiveProjectSummary?.runningBatch),
+    pinnedBatchId: roundId ?? effectiveProjectSummary?.runningBatch?.batchId,
+    extractionSchemaId: activeExtractionSchemaId,
   })
 
   const projectGuide: RailChatProps['project'] = useMemo(() => {
@@ -1492,7 +1500,7 @@ export default function Inspector({
       id: projectId,
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectRecord, effectiveProjectSummary, data.sources, data.jobs, data.schemas, data.extractionSchemas, source.documentId, shown?.id, activePageSummary, projectBusy, approvingTarget, projectError, projectId, onOpenDocument, onOpenProject, roundId, uploading, pickDocuments, activeExtractionSchemaId, schemaRow?.id, schemaSummary?.latestRevisionId, reapproval, activePersistedBatches, batchApi])
+  }, [projectRecord, effectiveProjectSummary, readOnly, data.sources, data.jobs, data.schemas, data.extractionSchemas, source.documentId, shown?.id, activePageSummary, projectBusy, approvingTarget, projectError, projectId, onOpenDocument, onOpenProject, roundId, uploading, pickDocuments, activeExtractionSchemaId, schemaRow?.id, schemaSummary?.latestRevisionId, reapproval, activePersistedBatches, batchApi])
 
   const shownControls = shown ? jobControls(shown) : null
   const approveRevisionId = schemaSnap.extractableSchemaRevisionId
@@ -1701,6 +1709,7 @@ export default function Inspector({
           executableBlocker: templateExecBlocker,
         }}
         alerts={<>
+          {openingExtraction && <p role="status" className="border-b border-line px-3 py-2 text-compact">Opening extraction…</p>}
           {switchingTemplate && <p role="status" className="border-b border-line px-3 py-2 text-compact">
             Finish or cancel the open edit or proposal on {schemaSnap.schemaName ?? 'the previous template'} to switch to {targetSchemaName ?? 'the selected template'}.
             {chat.proposalReview.pending && <button type="button" className="ml-1 text-accent underline" onClick={chat.proposalReview.discard}>Discard proposal</button>}

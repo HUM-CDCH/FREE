@@ -76,11 +76,11 @@ async function lockCurrentSchema(
   projectContextId: string,
   extractionSchemaId: string,
   schemaRevisionId: string,
-): Promise<boolean> {
-  if (!(await lockExtractionSchemaRow(client, projectContextId, extractionSchemaId))) return false
+) {
+  if (!(await lockExtractionSchemaRow(client, projectContextId, extractionSchemaId))) return null
   const head = await transaction.orm.public.SchemaRevision.where({ extractionSchemaId })
-    .select('id').orderBy(revision => revision.revisionNumber.desc()).first()
-  return head?.id === schemaRevisionId
+    .select('id', 'stabilisedAt').orderBy(revision => revision.revisionNumber.desc()).first()
+  return head?.id === schemaRevisionId ? head : null
 }
 
 function canonicalIds(ids: readonly string[]): string[] {
@@ -467,12 +467,13 @@ export async function admitBatchExtraction(
       if (!(await savedMethodStillCurrent(client, researcherAccountId, input.strategy, method)))
         return 'method-changed' as const
 
-      if (!(await lockCurrentSchema(transaction, client, input.projectContextId, schema.extractionSchemaId, input.schemaRevisionId)))
-        return 'invalid' as const
+      const currentSchema = await lockCurrentSchema(transaction, client, input.projectContextId, schema.extractionSchemaId, input.schemaRevisionId)
+      if (!currentSchema) return 'invalid' as const
       refuseIncompatibleGliformer(method, schema.schemaTree)
       refuseUnusableTemplate(method, schema.schemaTree)
       await orm.public.BatchExtraction.create({
         id: batchExtractionId,
+        trial: currentSchema.stabilisedAt === null,
         projectContextId: input.projectContextId,
         schemaRevisionId: input.schemaRevisionId,
         strategy: input.strategy,

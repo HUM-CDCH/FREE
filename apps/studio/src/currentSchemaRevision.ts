@@ -482,6 +482,8 @@ export type SchemaEditorSnapshot = {
   generating: boolean
   /** True once model generation has finished and the generated revision is committing to persistence (Stop disabled). */
   committingGeneration?: boolean
+  /** A recovered template is being saved. A manual edit can still supersede it. */
+  restoringGeneration?: boolean
   generationError: string | null
   /** A failed Stop or dismissal can leave the generation available on reload. */
   cancellationError: string | null
@@ -749,6 +751,7 @@ export function createSchemaEditorController(
     : null
   let generating = false
   let committingGeneration = false
+  let restoringGeneration = false
   let generationError: string | null = null
   let cancellationError: string | null = null
   let generationAbort: AbortController | null = null
@@ -873,6 +876,7 @@ export function createSchemaEditorController(
               : 'empty',
       generating,
       committingGeneration,
+      restoringGeneration,
       generationError,
       cancellationError,
       noteRewrites,
@@ -1593,7 +1597,7 @@ export function createSchemaEditorController(
      *  base is still the acknowledged revision of a clean draft, or no Extraction Schema exists yet. Anything else — and a
      *  conflict, meaning newer work landed first — drops it without an error (spec, *Generation*). */
     async restoreGeneration(template, baseSchemaRevisionId, coverage = null, fieldDescriptions = [], recordScope = null, discardRewrites, workflowId) {
-      if (disposed || generating || blocked()) return false
+      if (disposed || generating || restoringGeneration || blocked()) return false
       const save = persistence.saveState() ?? null
       const onBase = baseSchemaRevisionId === null
         ? (persistence.extractionSchemaId() ?? null) === null && draft === null
@@ -1610,13 +1614,14 @@ export function createSchemaEditorController(
       // and after Clear + scope change + Generate + reload onto an existing base revision.
       if (baseSchemaRevisionId === null && pendingRecordScope === null && recordScope) pendingRecordScope = recordScope
       const versionBeforeSave = draftVersion
+      restoringGeneration = true
       try {
+        publish()
         const saved = await adoptGenerated(candidate.definition, coverage, undefined, recordScope)
         if (saved) {
           generatedVersion = replacementVersion
           offerRewrites(candidate.rewrites, baseSchemaRevisionId, discardRewrites, workflowId)
         }
-        publish()
         return saved
       } catch (error) {
         if (disposed) return false
@@ -1631,8 +1636,10 @@ export function createSchemaEditorController(
             sourceCoverage = null
           }
         }
-        publish()
         return false
+      } finally {
+        restoringGeneration = false
+        if (!disposed) publish()
       }
     },
     resolveNoteRewrite(rewrite, action) {

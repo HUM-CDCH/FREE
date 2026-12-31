@@ -9,6 +9,7 @@ import {
   awaitOperation,
   expectedModelRoutes,
   operationFailureOf,
+  runProjectOperation,
   startOrJoinOperation,
   withTemplateWrite,
   type ModelOperationClient,
@@ -30,6 +31,7 @@ const start: OperationStart<typeof input> = {
   workflowID: `suggestion:${OPERATION}`,
   owner: OWNER,
   attributes: { projectContextId: 'p', extractionSchemaId: null },
+  readTemplateRecoveryId: async () => undefined,
   input,
 }
 
@@ -38,7 +40,10 @@ type Recorded = { workflowName: string; input?: unknown[]; status?: string; outp
 function fakeClient(recorded: Recorded | undefined | (() => Promise<Recorded | undefined>) = undefined) {
   const client = {
     enqueue: vi.fn(async () => ({}) as never),
-    getWorkflow: vi.fn(async () => (typeof recorded === 'function' ? recorded() : recorded) as never),
+    getWorkflow: vi.fn(async (workflowID: string) => {
+      const row = typeof recorded === 'function' ? await recorded() : recorded
+      return (row && { workflowID, authenticatedUser: OWNER, ...row }) as never
+    }),
     listWorkflows: vi.fn(async () => [] as never[]),
     cancelWorkflow: vi.fn(async () => {}),
     deleteWorkflows: vi.fn(async () => {}),
@@ -95,7 +100,8 @@ describe('startOrJoinOperation', () => {
   })
 
   it('a reused operation ID with the same input joins it; any other input or workflow name is 409 operation_conflict', async () => {
-    await expect(startOrJoinOperation(fakeClient({ workflowName: 'suggestSchema', input: [{ ...input }] }), start)).resolves.toBeUndefined()
+    await expect(startOrJoinOperation(fakeClient({ workflowName: 'suggestSchema', input: [{ ...input }] }), start))
+      .resolves.toMatchObject({ workflowID: start.workflowID, authenticatedUser: OWNER })
     await expect(startOrJoinOperation(fakeClient({ workflowName: 'suggestSchema', input: [{ ...input, instruction: 'other' }] }), start))
       .rejects.toMatchObject({ status: 409, code: 'operation_conflict' })
     await expect(startOrJoinOperation(fakeClient({ workflowName: 'proposeSchemaEdit', input: [input] }), start))
@@ -121,23 +127,51 @@ describe('startOrJoinOperation', () => {
   })
 })
 
+describe('runProjectOperation', () => {
+  it.each([
+    { authenticatedUser: 'another' },
+    { workflowName: 'another' },
+    { createdAt: 2 },
+    { attributes: { ...start.attributes, projectContextId: 'another' } },
+    { attributes: { ...start.attributes, admissionOrder: 2 } },
+    { attributes: { ...start.attributes, templateRecoveryId: 'another' } },
+  ])('does not deliver another admission under the same ID (%o)', async replacement => {
+    const original = {
+      workflowID: start.workflowID, workflowName: start.workflowName, input: [input],
+      createdAt: 1, authenticatedUser: OWNER, attributes: start.attributes,
+    }
+    const client = fakeClient(original)
+    client.listWorkflows.mockResolvedValueOnce([]).mockResolvedValueOnce([{
+      ...original, ...replacement, status: 'SUCCESS', output: { ok: true, template: {} },
+    }] as never)
+    const store = { researcherAccountId: OWNER, getTemplateRecoveryScope: async () => ({ templateRecoveryId: null }) }
+    await expect(runProjectOperation(client, store, new AbortController().signal, start, async () => {}))
+      .rejects.toMatchObject({ status: 409, code: 'operation_conflict' })
+    expect(client.enqueue).toHaveBeenCalledOnce()
+  })
+})
+
 describe('awaitOperation', () => {
+  const admitted = {
+    workflowID: start.workflowID, workflowName: start.workflowName, authenticatedUser: OWNER,
+    attributes: start.attributes, createdAt: 1,
+  }
   const finished = (status: string, output?: unknown) => {
     const client = fakeClient()
-    client.listWorkflows.mockResolvedValue([{ workflowID: start.workflowID, status, output }] as never)
+    client.listWorkflows.mockResolvedValue([{ ...admitted, status, output }] as never)
     return client
   }
 
   it("returns a finished workflow's typed output; a cancel is 409 operation_cancelled, an error or a missing workflow 500 interrupted, a timeout 504 operation_pending", async () => {
-    await expect(awaitOperation(finished('SUCCESS', { ok: true, template: { a: 1 } }), start.workflowID, undefined, 1_000))
+    await expect(awaitOperation(finished('SUCCESS', { ok: true, template: { a: 1 } }), admitted, undefined, 1_000))
       .resolves.toEqual({ ok: true, template: { a: 1 } })
-    await expect(awaitOperation(finished('CANCELLED'), start.workflowID, undefined, 1_000))
+    await expect(awaitOperation(finished('CANCELLED'), admitted, undefined, 1_000))
       .resolves.toMatchObject({ ok: false, status: 409, code: 'operation_cancelled' })
-    await expect(awaitOperation(finished('ERROR'), start.workflowID, undefined, 1_000))
+    await expect(awaitOperation(finished('ERROR'), admitted, undefined, 1_000))
       .resolves.toEqual({ ok: false, status: 500, ...INTERRUPTED_FAILURE })
-    await expect(awaitOperation(fakeClient(), start.workflowID, undefined, 1_000))
+    await expect(awaitOperation(fakeClient(), admitted, undefined, 1_000))
       .resolves.toEqual({ ok: false, status: 500, ...INTERRUPTED_FAILURE })
-    await expect(awaitOperation(finished('PENDING'), start.workflowID, undefined, 30))
+    await expect(awaitOperation(finished('PENDING'), admitted, undefined, 30))
       .resolves.toMatchObject({ ok: false, status: 504, code: 'operation_pending' })
   })
 
@@ -146,12 +180,12 @@ describe('awaitOperation', () => {
     const controller = new AbortController()
     const reason = new Error('client gone')
     const pending = finished('PENDING')
-    const waiting = awaitOperation(pending, start.workflowID, controller.signal, 60_000).catch((error: unknown) => error)
+    const waiting = awaitOperation(pending, admitted, controller.signal, 60_000).catch((error: unknown) => error)
     controller.abort(reason)
     expect(await waiting).toBe(reason)
     const failing = fakeClient()
     failing.listWorkflows.mockRejectedValue(new Error('connection refused'))
-    await expect(awaitOperation(failing, start.workflowID, undefined, 1_000)).rejects.toMatchObject({ status: 503, code: 'persistence_unavailable' })
+    await expect(awaitOperation(failing, admitted, undefined, 1_000)).rejects.toMatchObject({ status: 503, code: 'persistence_unavailable' })
   })
 })
 

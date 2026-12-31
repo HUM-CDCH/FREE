@@ -380,6 +380,35 @@ describe('Project Context routes', () => {
     })
   })
 
+  it('opts into the actual batch of each template without changing older clients or borrowing another estimate', async () => {
+    const fixture = projectContextFixture()
+    const [base] = await fixture.listProjectContexts()
+    const batch = '00000000-0000-4000-8000-000000000022'
+    const paused = '00000000-0000-4000-8000-000000000011'
+    const summary = { ...base!.summary,
+      runningBatch: { batchExtractionId: batch, completedMemberCount: 1, memberCount: 2 } }
+    const project = { ...base!, summary, templateSummaries: [
+      { extractionSchemaId: '00000000-0000-4000-8000-000000000033', name: 'Letters', revisionNumber: 1, summary },
+      { extractionSchemaId: '00000000-0000-4000-8000-000000000044', name: 'Books', revisionNumber: 2,
+        summary: { ...base!.summary, runningBatch: { ...summary.runningBatch, batchExtractionId: paused, paused: true as const } } },
+    ] }
+    const GET = createGetProjectContexts({ ...fixture, listProjectContexts: async () => [project] }, undefined,
+      async () => new Map([[DEMO_PROJECT_ID, { estimatedCompletionAt: '2026-07-31T12:15:00.000Z', estimateBasis: 'progress' as const }]]))
+    const read = async (headers?: HeadersInit) => {
+      const response = await GET(new Request('http://test/api/project-contexts', { headers }))
+      return projectContextListResponseSchema.parse(await response.json()).projectContexts[0]!
+    }
+    const legacy = await read()
+    expect(legacy.summary.runningBatch).not.toHaveProperty('batchExtractionId')
+    for (const template of legacy.templateSummaries!) expect(template.summary.runningBatch).not.toHaveProperty('batchExtractionId')
+    const listed = await read({ 'X-FREE-Running-Batch-Id': '1' })
+    expect(listed.summary.runningBatch).toMatchObject({ batchExtractionId: batch, estimateBasis: 'progress' })
+    expect(listed.templateSummaries![0]!.summary.runningBatch).toEqual(listed.summary.runningBatch)
+    expect(listed.templateSummaries![1]!.summary.runningBatch).toEqual({
+      batchExtractionId: paused, completedMemberCount: 1, memberCount: 2, estimateBasis: 'paused', estimatedCompletionAt: null,
+    })
+  })
+
   it('enriches runningBatch with optional ETA when DBOS enrichment is provided and degrades gracefully on failure', async () => {
     const fixture = projectContextFixture()
     const [base] = await fixture.listProjectContexts()

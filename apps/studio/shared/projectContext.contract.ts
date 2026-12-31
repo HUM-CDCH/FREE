@@ -11,6 +11,9 @@ import {
 
 export { documentSearchPageSize, projectContextNameLimit, projectContextNameSchema } from './projectNames.js'
 
+// Older Studio tabs validate the project list strictly and cannot accept a batch id.
+export const RUNNING_BATCH_ID_HEADER = 'X-FREE-Running-Batch-Id'
+
 export const canonicalUuidSchema = z
   .string()
   .regex(CANONICAL_UUID, 'Must be a canonical lowercase UUID.')
@@ -73,6 +76,7 @@ export const projectContextActivitySummarySchema = z
     lastActivityAt: timestamp,
     runningBatch: z
       .object({
+        batchExtractionId: canonicalUuidSchema.optional(),
         completedMemberCount: nonNegativeCount,
         memberCount: nonNegativeCount,
         estimatedCompletionAt: timestamp.nullable().optional(),

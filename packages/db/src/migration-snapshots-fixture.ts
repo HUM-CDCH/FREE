@@ -1,7 +1,7 @@
 /**
- * A temporary copy of this package's contract and migration history, planned forward by two migrations the way FREE
- * plans them: change the contract, emit it, `pnpm --filter db db:migration plan --from <db ref>`, then advance the
- * committed `db` ref to the new head. Nothing under `packages/db` is written.
+ * Plan two migrations in a temporary copy. Change and emit its contract, invoke the pinned migration
+ * command through tsx or the raw Prisma Next CLI, then advance the copy's db ref to the new head.
+ * The original package is unchanged.
  */
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -39,9 +39,7 @@ export function planTwoMigrations() {
     writeFileSync(contract, readFileSync(contract, 'utf8').replace(/model EvaluationRound \{\r?\n/, `model EvaluationRound {\n  ${column} String?\n`))
     run('prisma-next', ['contract', 'emit', '--no-color'])
     const before = new Set(migrationDirectories(migrations))
-    // Plan from the scratch `db` ref's current hash, as local-development.md prescribes while a self-edge is the tip:
-    // without `--from`, the ref's snapshot sends the planner looking for a history leaf, and the self-edges leave none
-    // (`MIGRATION.NO_TARGET`).
+    // Plan from the scratch db ref's current hash. This also works when a self-edge leaves no history leaf.
     const head = readRef().hash
     const args = ['plan', '--name', name, '--from', head, '--no-color']
     if (raw) run('prisma-next', ['migration', ...args])

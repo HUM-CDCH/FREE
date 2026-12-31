@@ -1040,9 +1040,9 @@ test('JobSummary.reviewed tracks finalization, post-finalization edits, and re-f
   assert.equal((await call('state', { projectId })).jobs.find((j) => j.id === id)?.reviewed, true)
 })
 
-test('Desktop reopens only a matching edit through Studio recovery, using the same workflow ID for Discard', async t => {
+test('Desktop reopens a template edit across readings and PDFs, using the same workflow ID for Discard', async t => {
   const calls = []
-  const { call, id, q, projectId, schemaId, extractionSchemaId, lib, c, engine, reviews } = await project(t, {
+  const { call, id, q, projectId, schemaId, extractionSchemaId, lib, c, engine, reviews, root } = await project(t, {
     send: async (_config, req) => {
       calls.push(req.stage)
       return { text: JSON.stringify({ template: { _description: 'Article', title: 'string', year: 'integer' } }),
@@ -1050,8 +1050,8 @@ test('Desktop reopens only a matching edit through Studio recovery, using the sa
     },
   })
   const { desktopSchemaChatTransport } = await import('../ui/desktopChat.ts')
-  const transport = invoke => desktopSchemaChatTransport({
-    projectId, recoverySourceRevisionId: id, getCurrentSchema: () => definition, hasExtraction: () => false, invoke,
+  const transport = (invoke, sourceRevisionId = id) => desktopSchemaChatTransport({
+    projectId, recoverySourceRevisionId: sourceRevisionId, getCurrentSchema: () => definition, hasExtraction: () => false, invoke,
   })
   const scope = { projectContextId: projectId, extractionSchemaId }
   const context = { ...scope, schemaRevisionId: schemaId, sourceRepresentationRevisionId: id }
@@ -1077,10 +1077,17 @@ test('Desktop reopens only a matching edit through Studio recovery, using the sa
   await assert.rejects(call('listModelOperations', { projectId: randomUUID(), sourceRevisionId: id, extractionSchemaId }), /invalid_source/)
   await assert.rejects(call('deleteModelOperation', { projectId: randomUUID(), sourceRevisionId: id, workflowId: op.workflowId }), /invalid_source/)
   const reread = await lib.reprocess(id, false)
-  assert.deepEqual((await call('listModelOperations', { projectId, sourceRevisionId: reread.id, extractionSchemaId })).operations, [])
+  assert.deepEqual(await transport(call, reread.id).modelOperations!.list(scope), [op])
+  const file = join(root, '..', 'second.pdf')
+  writeFileSync(file, '%PDF-1.6\nsecond synthetic document\n%%EOF')
+  const other = await call('importPDF', { projectId, path: file, ocr: false })
+  const fromOther = transport(call, other.id).modelOperations!
+  assert.deepEqual(await fromOther.list(scope), [op])
+  assert.equal(q.db.prepare('SELECT sourceRevisionId FROM schema_operation WHERE id=?').get(operationId).sourceRevisionId, id)
   await operations.remove('suggestion:' + operationId)
   assert.equal((await operations.list(scope)).length, 1)
-  await operations.remove(op.workflowId)
+  await fromOther.remove(op.workflowId)
+  assert.deepEqual(await operations.list(scope), [])
   await operations.remove(op.workflowId)
   assert.deepEqual(await operations.list(scope), [])
   assert.equal(calls.length, 1, 'recovery does not contact the model')
@@ -1093,6 +1100,32 @@ test('Desktop reopens only a matching edit through Studio recovery, using the sa
     origin: 'researcher-edit', summary: 'Manual change', definition: { ...definition, recordDescription: 'Research' },
   })
   assert.deepEqual(await operations.list(scope), [])
+})
+
+test('Discard across two PDFs only retires the selected and older proposals for the same base', async t => {
+  const { call, id, projectId, schemaId, extractionSchemaId, root } = await project(t, {
+    send: async () => ({ text: JSON.stringify({ template: { _description: 'Article', title: 'string', year: 'integer' } }),
+      inputTokens: 10, outputTokens: 10 }),
+  })
+  const path = join(root, '..', 'other.pdf')
+  writeFileSync(path, '%PDF-1.6\nsecond synthetic document\n%%EOF')
+  const { id: other } = await call('importPDF', { projectId, path, ocr: false })
+  const scope = { projectId, sourceRevisionId: other }
+  const edit = async (activeSourceRevisionId: string) => {
+    const operationId = randomUUID()
+    await call('editSchema', {
+      projectId, activeSourceRevisionId, instruction: 'Add year', currentSchema: definition, baseRevisionId: schemaId,
+      operationId, direct: true,
+    })
+    return 'edit:' + operationId
+  }
+  const list = async () => (await call('listModelOperations', { ...scope, extractionSchemaId })).operations.map(op => op.workflowId)
+  const older = await edit(other)
+  const chosen = await edit(id)
+  const newer = await edit(other)
+  assert.deepEqual(await list(), [newer, chosen, older])
+  await call('deleteModelOperation', { ...scope, workflowId: chosen })
+  assert.deepEqual(await list(), [newer])
 })
 
 test('recovered generation keeps notes, coverage and scope through v9 upgrade, backup and restore, without a model', async t => {
@@ -1189,9 +1222,9 @@ test('Discard and a late Stop distinguish proposals from note rewrites on the sa
   assert.deepEqual(await ids(), [g1])
 })
 
-test('Stop retires a running generation, and a late provider response cannot restore it', async t => {
+for (const stop of ['cancelOperation', 'deleteModelOperation']) test(`${stop} retires a running generation even before a late provider response`, async t => {
   const entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
-  const { call, projectId, id } = await project(t, {
+  const { call, projectId, id, lib } = await project(t, {
     send: async () => {
       entered.resolve()
       await finish.promise
@@ -1199,7 +1232,7 @@ test('Stop retires a running generation, and a late provider response cannot res
     },
   })
   const operationId = randomUUID()
-  const scope = { projectId, sourceRevisionId: id }
+  const scope = { projectId, sourceRevisionId: (await lib.reprocess(id, false)).id }
   const list = async () => (await call('listModelOperations', { ...scope, extractionSchemaId: null })).operations
   const stopped = assert.rejects(call('generateSchema', {
     projectId, sourceRevisionIds: [id], operationId,
@@ -1208,9 +1241,17 @@ test('Stop retires a running generation, and a late provider response cannot res
   const [pending] = await list()
   assert.equal(pending.status, 'RUNNING')
   assert.equal(pending.instruction, 'Generate template')
-  await call('deleteModelOperation', { ...scope, workflowId: 'suggestion:' + operationId })
-  finish.resolve()
-  await stopped
+  await assert.rejects(call('clearProjectChat', { projectId }), /project_busy/)
+  assert.deepEqual(await list(), [pending])
+  try {
+    if (stop === 'cancelOperation') await call(stop, { operationId })
+    else await call(stop, { ...scope, workflowId: 'suggestion:' + operationId })
+    assert.deepEqual(await list(), [])
+    await call('clearProjectChat', { projectId })
+  } finally {
+    finish.resolve()
+    await stopped
+  }
   assert.deepEqual(await list(), [])
 })
 
@@ -1418,6 +1459,99 @@ test('previewSchemaImport reads valid xlsx workbooks and surfaces schema_import_
     /schema_import_failed/,
   )
 })
+
+for (const method of ['schemaChat', 'editSchema', 'proposeCorrections'] as const) {
+  test(`Clear protects a project with an in-flight ${method}, including calls without recovery rows`, async t => {
+    const entered = Promise.withResolvers<void>()
+    const { call, id, q, projectId } = await project(t, {
+      send: async (_config, _request, signal) => {
+        entered.resolve()
+        return new Promise((_resolve, reject) => {
+          if (signal?.aborted) return reject(Error('cancelled'))
+          signal?.addEventListener('abort', () => reject(Error('cancelled')), { once: true })
+        })
+      },
+    })
+    const other = await call('createProject', { name: 'Other' })
+    const operationId = randomUUID()
+    const { inputs, snapshot, answers } = reading()
+    inputs.projectId = projectId
+    inputs.sourceRevisionId = id
+    const { id: extractionId } = q.admit('reply', inputs)
+    q.publish(q.claim(), 1, { snapshot, answers }, true)
+    const details = method === 'schemaChat' ? { message: 'What is the title?', activeSourceRevisionId: id }
+      : method === 'editSchema' ? { currentSchema: definition, instruction: 'Add year', direct: true }
+      : { extractionId, instruction: 'Fix the year', snapshotVersion: 1 }
+    const task = call(method, { projectId, operationId, ...details })
+    const stopped = assert.rejects(task, /cancelled/)
+    try {
+      await Promise.race([entered.promise, task])
+      assert.equal(q.db.prepare('SELECT count(*) n FROM schema_operation').get().n, 0)
+      await call('clearProjectChat', { projectId: other.id })
+      await assert.rejects(call('clearProjectChat', { projectId }), /project_busy/)
+    } finally {
+      await call('cancelOperation', { operationId })
+      await stopped
+    }
+    await call('clearProjectChat', { projectId })
+  })
+}
+
+test('a PDF waiting for deletion refuses new calls while other PDFs can still use the model', async t => {
+  let calls = 0
+  const { call, id, q, projectId, root } = await project(t, {
+    send: async () => {
+      calls++
+      return { text: JSON.stringify({ template: { _description: 'Article', title: 'string' } }), inputTokens: 1, outputTokens: 1 }
+    },
+  })
+  const { documentId } = q.db.prepare('SELECT documentId FROM source_revision WHERE id=?').get(id)
+  const path = join(root, '..', 'next.pdf')
+  writeFileSync(path, '%PDF-1.6\nnext synthetic document\n%%EOF')
+  const { id: other } = await call('importPDF', { projectId, path, ocr: false })
+  const generate = (sourceRevisionId: string) =>
+    call('generateSchema', { projectId, operationId: randomUUID(), sourceRevisionIds: [sourceRevisionId] })
+  await q.duringDocumentDeletion(documentId, async () => {
+    await assert.rejects(generate(id), /document_busy/)
+    assert.equal(calls, 0)
+    await generate(other)
+    assert.equal(calls, 1)
+  })
+})
+
+for (const deletion of ['document', 'document before file cleanup fails', 'project before file cleanup fails']) {
+  test(`deleting a ${deletion} refuses a late answer from a provider ignoring Stop`, async t => {
+    const entered = Promise.withResolvers<void>()
+    const finish = Promise.withResolvers<void>()
+    let active: AbortSignal | undefined
+    const { call, q, projectId, id, lib } = await project(t, {
+      send: async (_config, _request, signal) => {
+        active = signal
+        entered.resolve()
+        await finish.promise
+        return { text: JSON.stringify({ intent: 'instruction', focus: null }), inputTokens: 1, outputTokens: 1 }
+      },
+    })
+    const { documentId: sourceDocumentId } = q.db.prepare('SELECT documentId FROM source_revision WHERE id=?').get(id)
+    const task = call('schemaChat', { projectId, operationId: randomUUID(), activeSourceRevisionId: id, message: 'Keep titles' })
+    const outcome = task.then(() => 'replied', error => error.message)
+    try {
+      await Promise.race([entered.promise, task])
+      const remove = () => deletion.startsWith('project')
+        ? call('deleteProject', { id: projectId })
+        : call('deleteSourceDocument', { projectId, sourceDocumentId })
+      if (deletion === 'document') await remove()
+      else {
+        t.mock.method(lib, 'collect', () => { throw Error('cleanup failed') })
+        await assert.rejects(remove(), /cleanup failed/)
+      }
+      assert.equal(q.db.prepare('SELECT 1 FROM document WHERE id=?').get(sourceDocumentId), undefined)
+      assert.equal(active?.aborted, true)
+      if (!deletion.startsWith('project')) await call('clearProjectChat', { projectId })
+    } finally { finish.resolve() }
+    assert.equal(await outcome, 'cancelled')
+  })
+}
 
 test('cancelOperation aborts in-flight assistant op and drain aborts activeOps without save_failed', async (t) => {
   let entered = Promise.withResolvers<void>()

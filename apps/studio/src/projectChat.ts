@@ -29,6 +29,7 @@ async function appendProjectChat(projectContextId: string, entries: readonly { p
 
 async function clearProjectChat(projectContextId: string) {
   const response = await authenticatedFetch(url(projectContextId), { method: 'DELETE' })
+  if (response.status === 409) throw new Error('Wait for the pending reply or template request to finish, or stop it first.')
   if (!response.ok) throw new Error(`The conversation could not be cleared (HTTP ${response.status}).`)
 }
 

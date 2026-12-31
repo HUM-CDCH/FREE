@@ -209,7 +209,8 @@ describe('suggestSchema on PostgreSQL', () => {
     expect(server.calls().length).toBe(callsBefore + 1)
     // The same ID under another workflow name: DBOS refuses the enqueue, and that is a conflict, not an outage.
     await expect(startOrJoinOperation(studioDbos().admission, {
-      workflowName: 'proposeSchemaEdit', workflowID: `suggestion:${operationId}`, owner: scope.accountId, attributes: {}, input: { operationId },
+      workflowName: 'proposeSchemaEdit', workflowID: `suggestion:${operationId}`, owner: scope.accountId,
+      attributes: { projectContextId: scope.projectContextId }, readTemplateRecoveryId: async () => undefined, input: { operationId },
     })).rejects.toMatchObject({ status: 409, code: 'operation_conflict' })
   })
 

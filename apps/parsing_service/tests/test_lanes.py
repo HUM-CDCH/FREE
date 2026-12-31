@@ -6,6 +6,7 @@ import json
 import threading
 import time
 
+import psycopg
 import pytest
 from dbos import DBOS
 
@@ -141,22 +142,44 @@ def test_a_cancelled_conversion_stops_at_its_next_check_and_holds_its_lane_until
     assert kei.status(victim).status == "CANCELLED"
 
 
+def observe_lane_cancellations(kei):
+    # This database belongs to one test. DBOS writes the transaction timestamp on a
+    # separate connection. Observe that write, as the wall clock can move in either
+    # direction between enqueue and the test's next read.
+    with psycopg.connect(kei.url) as db:
+        db.execute("""
+            CREATE TABLE public.lane_cancellations (workflow_id text, written_ms bigint, transaction_ms bigint);
+            CREATE FUNCTION public.capture_lane_cancellation() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO public.lane_cancellations VALUES (
+                    NEW.workflow_uuid, NEW.updated_at, (extract(epoch FROM transaction_timestamp()) * 1000)::bigint
+                );
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER capture_lane_cancellation AFTER UPDATE OF status ON kei_dbos.workflow_status
+            FOR EACH ROW WHEN (NEW.status = 'CANCELLED' AND OLD.status IS DISTINCT FROM NEW.status)
+            EXECUTE FUNCTION public.capture_lane_cancellation();
+        """)
+
+
 @pytest.mark.parametrize("lane", [config.CONVERT_LARGE, config.CONVERT_SMALL, config.EXTRACT])
 def test_a_deadline_cancels_like_a_cancel_and_the_slot_waits_for_the_step(lanes, lane):
     kei, gate, run_id = lanes
+    observe_lane_cancellations(kei)
     fillers = [f"{PREFIX[lane]}dl-{lane}-fill{n}" for n in range(config.QUEUES[lane] - 1)]
     for filler in fillers:
         gate.hold(filler)
         job(kei, lane, filler, run_id)
     timed = f"{PREFIX[lane]}dl-{lane}"
     gate.hold(timed)
-    before = kei.db_now_ms()
     job(kei, lane, timed, run_id, timeout_ms=DEADLINE_MS)
     kei_helper.until(lambda: timed in gate.entered, 30, "the timed step")
     assert kei.wait(timed, timeout=30).status == "CANCELLED"
-    after = kei.db_now_ms()
     row = kei.row(timed)
-    assert before <= row["updated_at"] <= after + 1  # stamped from the database clock
+    with psycopg.connect(kei.url) as db:
+        stamps = db.execute("SELECT written_ms, transaction_ms FROM public.lane_cancellations WHERE workflow_id = %s",
+                            (timed,)).fetchall()
+    assert stamps == [(row["updated_at"], row["updated_at"])]
     assert row["workflow_timeout_ms"] == DEADLINE_MS and timed not in gate.left  # the deadline fired inside the step
     follower = f"{PREFIX[lane]}dl-{lane}-follower"
     job(kei, lane, follower, run_id)

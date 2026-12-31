@@ -572,7 +572,9 @@ export default function RailChat({ actionsSlot, recipients, chat, schema, source
   const [confirmingClear, setConfirmingClear] = useState(false)
   const clearRef = useRef<HTMLButtonElement>(null)
   const activeCorrectionProposal = Boolean(corrections?.pending && correcting && !dismissed.has(correcting.key))
-  const clearBusy = chat.asking !== null || chat.loading || !!pending || activeCorrectionProposal || corrections?.busy === 'proposing' || corrections?.busy === 'saving'
+  const clearBusy = chat.asking !== null || chat.loading || !!pending || activeCorrectionProposal
+    || corrections?.busy === 'proposing' || corrections?.busy === 'saving' || recovery.running.length > 0
+    || snap.generating || !!snap.committingGeneration || !!snap.restoringGeneration || !!snap.noteRewrites?.length
   const clear = !readOnly && (chat.messages.length > 0 || instructions.items.length > 0) && (
     <button ref={clearRef} type="button" disabled={clearBusy} onClick={() => setConfirmingClear(true)}
       title={clearBusy ? 'Clear the conversation once the reply or proposal is settled' : 'Clear the conversation'}
@@ -655,10 +657,11 @@ export default function RailChat({ actionsSlot, recipients, chat, schema, source
       )}
       {confirmingClear && (
         <DeleteDialog title="Clear the conversation?" confirmLabel="Clear conversation" returnFocusRef={clearRef}
-          description="Every message, instruction, answered step and document turn of this project's chat is removed for good. The template is not changed, but it is generated again without the instructions kept so far."
+          description="Clearing removes all messages, instructions, steps and document turns in this project. It also removes unsaved template proposals and generated templates waiting to be recovered. Saved templates and extraction results stay unchanged."
           onCancel={() => setConfirmingClear(false)}
           onConfirm={async () => {
             try {
+              if (clearBusy) return { message: 'Wait for the pending request or review to finish before clearing the conversation.' }
               // Stop any in-flight result-correction request before awaiting clear so a late reply
               // cannot race with the clear and repopulate the transcript or trigger a template change.
               corrections?.stop()

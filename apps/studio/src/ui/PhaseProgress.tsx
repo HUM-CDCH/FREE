@@ -11,7 +11,7 @@ export type PhaseProgressProps = {
   /** State color: terracotta `progress`/`running`, green `validated`, amber `stale`. */
   tone?: PhaseProgressTone
   /** Persisted member progress of an open Batch Extraction (`running` tone). */
-  running?: { completedMemberCount: number; memberCount: number }
+  running?: { completedMemberCount: number; memberCount: number; estimateBasis?: string }
   /** Optional live ETA fragment while running, e.g. "about 6 min left". */
   runningEta?: string
   /** Small right-hand text, e.g. a `<time>` reading "12 Aug 2026". Running shows its count instead. */
@@ -57,9 +57,9 @@ function PhaseProgress({
 
   const label =
     tone === 'running'
-      ? runningEta
-        ? `Extraction running · ${runningEta}`
-        : 'Extraction running'
+      ? running?.estimateBasis === 'paused'
+        ? 'Extraction paused'
+        : runningEta ? `Extraction running · ${runningEta}` : 'Extraction running'
       : tone === 'validated'
         ? 'Validated'
         : tone === 'stale'

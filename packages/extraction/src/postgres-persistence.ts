@@ -105,21 +105,22 @@ class ResearcherPostgresExtractionPersistence implements ExtractionPersistence {
         return null
       const base = orm.public.BatchExtraction.where({ projectContextId })
       const cursor = beforeBatchExtractionId
-        ? await base.select('createdAt').first({ id: beforeBatchExtractionId })
+        ? await base.select('admissionOrder', 'createdAt').first({ id: beforeBatchExtractionId })
         : null
       if (beforeBatchExtractionId && !cursor) return []
-      // PostgreSQL keeps microseconds. Include the cursor's entire millisecond
-      // and locate its ID in database order instead of comparing rounded dates.
-      const query = cursor
-        ? base.where(batch => batch.createdAt.lt(new Date(cursor.createdAt.getTime() + 1)))
-        : base
+      // New batches have a unique admission order. For legacy rows include the
+      // cursor's entire millisecond to preserve PostgreSQL microsecond precision.
+      const admitted = cursor ? base.where(batch => batch.admissionOrder.lte(cursor.admissionOrder)) : base
+      const query = cursor?.admissionOrder === 0n
+        ? admitted.where(batch => batch.createdAt.lt(new Date(cursor.createdAt.getTime() + 1)))
+        : admitted
       const page: BatchExtractionSnapshot[] = []
       let pending = beforeBatchExtractionId
       let offset = 0
       while (page.length < limit) {
         const count = limit - page.length + (pending ? 1 : 0)
         const rows = await query.select('id')
-          .orderBy([batch => batch.createdAt.desc(), batch => batch.id.desc()])
+          .orderBy([batch => batch.admissionOrder.desc(), batch => batch.createdAt.desc(), batch => batch.id.desc()])
           .skip(offset)
           .take(count)
           .all()

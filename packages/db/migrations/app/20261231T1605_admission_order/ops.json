@@ -1,0 +1,248 @@
+[
+  {
+    "id": "column.extraction_runtime.finalization.finalizationOrder",
+    "label": "Add column \"finalizationOrder\" to \"finalization\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "extraction_runtime",
+        "objectType": "column",
+        "name": "finalizationOrder",
+        "table": "finalization"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure column \"finalizationOrder\" is missing",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "extraction_runtime",
+          "finalization",
+          "finalizationOrder"
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "preserve existing order in \"extraction_runtime\".\"finalization\"",
+        "sql": "ALTER TABLE \"extraction_runtime\".\"finalization\" ADD COLUMN \"finalizationOrder\" BIGINT NOT NULL DEFAULT 0"
+      },
+      {
+        "description": "create sequence for \"extraction_runtime\".\"finalization\".\"finalizationOrder\"",
+        "sql": "CREATE SEQUENCE \"extraction_runtime\".\"finalization_finalizationOrder_seq\" AS BIGINT OWNED BY \"extraction_runtime\".\"finalization\".\"finalizationOrder\""
+      },
+      {
+        "description": "order new rows in \"extraction_runtime\".\"finalization\"",
+        "sql": "ALTER TABLE \"extraction_runtime\".\"finalization\" ALTER COLUMN \"finalizationOrder\" SET DEFAULT nextval('\"extraction_runtime\".\"finalization_finalizationOrder_seq\"'::regclass)"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify column \"finalizationOrder\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "extraction_runtime",
+          "finalization",
+          "finalizationOrder"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "column.public.batchExtraction.admissionOrder",
+    "label": "Add column \"admissionOrder\" to \"batchExtraction\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "column",
+        "name": "admissionOrder",
+        "table": "batchExtraction"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure column \"admissionOrder\" is missing",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "batchExtraction",
+          "admissionOrder"
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "preserve existing order in \"public\".\"batchExtraction\"",
+        "sql": "ALTER TABLE \"public\".\"batchExtraction\" ADD COLUMN \"admissionOrder\" BIGINT NOT NULL DEFAULT 0"
+      },
+      {
+        "description": "create sequence for \"public\".\"batchExtraction\".\"admissionOrder\"",
+        "sql": "CREATE SEQUENCE \"public\".\"batchExtraction_admissionOrder_seq\" AS BIGINT OWNED BY \"public\".\"batchExtraction\".\"admissionOrder\""
+      },
+      {
+        "description": "order new rows in \"public\".\"batchExtraction\"",
+        "sql": "ALTER TABLE \"public\".\"batchExtraction\" ALTER COLUMN \"admissionOrder\" SET DEFAULT nextval('\"public\".\"batchExtraction_admissionOrder_seq\"'::regclass)"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify column \"admissionOrder\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "batchExtraction",
+          "admissionOrder"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "column.public.batchExtraction.trial",
+    "label": "Add column \"trial\" to \"batchExtraction\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "column",
+        "name": "trial",
+        "table": "batchExtraction"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure column \"trial\" is missing",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "batchExtraction",
+          "trial"
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add column \"trial\"",
+        "sql": "ALTER TABLE \"public\".\"batchExtraction\" ADD COLUMN \"trial\" bool"
+      },
+      {
+        "description": "preserve trial status of existing batches",
+        "sql": "UPDATE public.\"batchExtraction\" b\n          SET trial = r.\"stabilisedAt\" IS NULL\n            OR date_trunc('milliseconds', b.\"createdAt\") < date_trunc('milliseconds', r.\"stabilisedAt\")\n          FROM public.\"schemaRevision\" r WHERE r.id = b.\"schemaRevisionId\" AND b.trial IS NULL"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify column \"trial\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "batchExtraction",
+          "trial"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "column.public.extraction.admissionOrder",
+    "label": "Add column \"admissionOrder\" to \"extraction\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "column",
+        "name": "admissionOrder",
+        "table": "extraction"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure column \"admissionOrder\" is missing",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "extraction",
+          "admissionOrder"
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "preserve existing order in \"public\".\"extraction\"",
+        "sql": "ALTER TABLE \"public\".\"extraction\" ADD COLUMN \"admissionOrder\" BIGINT NOT NULL DEFAULT 0"
+      },
+      {
+        "description": "create sequence for \"public\".\"extraction\".\"admissionOrder\"",
+        "sql": "CREATE SEQUENCE \"public\".\"extraction_admissionOrder_seq\" AS BIGINT OWNED BY \"public\".\"extraction\".\"admissionOrder\""
+      },
+      {
+        "description": "order new rows in \"public\".\"extraction\"",
+        "sql": "ALTER TABLE \"public\".\"extraction\" ALTER COLUMN \"admissionOrder\" SET DEFAULT nextval('\"public\".\"extraction_admissionOrder_seq\"'::regclass)"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify column \"admissionOrder\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "extraction",
+          "admissionOrder"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "column.public.extractionSchema.creationOrder",
+    "label": "Add column \"creationOrder\" to \"extractionSchema\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "column",
+        "name": "creationOrder",
+        "table": "extractionSchema"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure column \"creationOrder\" is missing",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "extractionSchema",
+          "creationOrder"
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "preserve existing order in \"public\".\"extractionSchema\"",
+        "sql": "ALTER TABLE \"public\".\"extractionSchema\" ADD COLUMN \"creationOrder\" BIGINT NOT NULL DEFAULT 0"
+      },
+      {
+        "description": "create sequence for \"public\".\"extractionSchema\".\"creationOrder\"",
+        "sql": "CREATE SEQUENCE \"public\".\"extractionSchema_creationOrder_seq\" AS BIGINT OWNED BY \"public\".\"extractionSchema\".\"creationOrder\""
+      },
+      {
+        "description": "order new rows in \"public\".\"extractionSchema\"",
+        "sql": "ALTER TABLE \"public\".\"extractionSchema\" ALTER COLUMN \"creationOrder\" SET DEFAULT nextval('\"public\".\"extractionSchema_creationOrder_seq\"'::regclass)"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify column \"creationOrder\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "extractionSchema",
+          "creationOrder"
+        ]
+      }
+    ]
+  }
+]

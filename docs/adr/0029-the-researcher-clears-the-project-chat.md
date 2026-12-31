@@ -16,11 +16,18 @@ instructions back, and the next generation used them. The researcher had no way 
   lock so an append waiting meanwhile lands after it; the chat starts again from position 1.
 - **The stored chat goes first.** The page clears what it shows only once the stored chat is cleared; a write already
   on its way finishes before the clear, and entries queued unsent are dropped. A failed clear changes nothing shown.
-- **Not while something is on its way.** Clear is unavailable while a reply, an edit request or a proposal is pending.
+- **Finish or stop active requests first.** A reply, edit, proposal under review, note rewrite or template save
+  blocks Clear in the panel. The service checks for live chat, correction, edit and generation calls in that project.
+- **Amendment of 2026-12-31.** Confirmation also retires unreviewed template proposals and finished generations
+  awaiting recovery, across PDFs in the project. Otherwise a reload could bring back an instruction just cleared.
 - **Deleting the template keeps the conversation.** The template and the conversation are cleared separately.
 - After a clear, the next thing said names its Source Document again, as at the start of a chat.
 
 ## Consequences
 
-- A template generated after a clear reads no instruction from before it. Nothing records that a clear happened.
-- The schema revisions, extractions and reviews made before a clear stay; only the conversation goes.
+- On Web, clearing the log and assigning the project a fresh random recovery ID commit together. The ID carries
+  no conversation content. Older projects begin with an empty ID, so their existing operations remain recoverable.
+  The previous DBOS records keep their ordinary retention period and identify retries of the same request.
+- Desktop removes pending template records with the conversation in one SQLite transaction.
+- Saved schema revisions, extractions and reviews remain available. A failed Clear leaves the conversation
+  and the researcher's choices intact.

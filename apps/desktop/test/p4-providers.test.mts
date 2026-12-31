@@ -4563,9 +4563,9 @@ if (args[0] === 'auth' && args[1] === 'status') {
   await engine.idle()
 
   const waitForFile = async (p: string) => {
-    const deadline = Date.now() + 10_000
+    const deadline = performance.now() + 10_000
     while (!existsSync(p)) {
-      if (Date.now() > deadline) throw Error(`Timed out waiting for gate file ${p}`)
+      if (performance.now() > deadline) throw Error(`Timed out waiting for gate file ${p}`)
       await new Promise((r) => setTimeout(r, 10))
     }
   }
@@ -4892,9 +4892,9 @@ if (args[0] === 'auth' && args[1] === 'status') {
 
   // --- P4R4-2: SchemaAssistant AND probe() run synchronous assignment/config verification right before spawning claude ---
   const waitForFile = async (p: string) => {
-    const deadline = Date.now() + 10_000
+    const deadline = performance.now() + 10_000
     while (!existsSync(p)) {
-      if (Date.now() > deadline) throw Error(`Timed out waiting for ${p}`)
+      if (performance.now() > deadline) throw Error(`Timed out waiting for ${p}`)
       await new Promise((r) => setTimeout(r, 10))
     }
   }
@@ -5649,8 +5649,8 @@ import fs from 'node:fs'
 const args = process.argv.slice(2)
 if (args[0] === 'auth' && args[1] === 'status') {
   fs.writeFileSync(${JSON.stringify(authStartedFile)}, '1')
-  const deadline = Date.now() + 5000
-  while (!fs.existsSync(${JSON.stringify(releaseFile)}) && Date.now() < deadline) {
+  const deadline = performance.now() + 5000
+  while (!fs.existsSync(${JSON.stringify(releaseFile)}) && performance.now() < deadline) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15)
   }
   process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: 'oauth', accountUuid: 'acct-p4r5-1' }))
@@ -5678,8 +5678,8 @@ process.stdout.write(JSON.stringify({ is_error: false, subtype: 'success', num_t
     undefined,
     (cfg, req, sig, _exec, beforeRetry) => complete(cfg, req, sig, undefined, beforeRetry, fakeClaude),
   )
-  const waitDeadline = Date.now() + 4000
-  while (!existsSync(authStartedFile) && Date.now() < waitDeadline) {
+  const waitDeadline = performance.now() + 4000
+  while (!existsSync(authStartedFile) && performance.now() < waitDeadline) {
     await new Promise((r) => setTimeout(r, 15))
   }
   assert.equal(existsSync(authStartedFile), true, 'fake claude auth status should have started')
@@ -5859,8 +5859,8 @@ const args = process.argv.slice(2)
 if (args[0] === 'auth' && args[1] === 'status') {
   if (fs.existsSync(${JSON.stringify(waitMarker)})) {
     fs.writeFileSync(${JSON.stringify(startedMarker)}, String(Date.now()))
-    const deadline = Date.now() + 5000
-    while (fs.existsSync(${JSON.stringify(waitMarker)}) && Date.now() < deadline) {
+    const deadline = performance.now() + 5000
+    while (fs.existsSync(${JSON.stringify(waitMarker)}) && performance.now() < deadline) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15)
     }
   }
@@ -5992,8 +5992,8 @@ process.stdout.write(JSON.stringify({ is_error: false, subtype: 'success', num_t
     rmSync(startedMarker, { force: true })
     writeFileSync(waitMarker, String(++gateCounter))
     const opPromise = startOp()
-    const deadline = Date.now() + 4000
-    while (!existsSync(startedMarker) && Date.now() < deadline) {
+    const deadline = performance.now() + 4000
+    while (!existsSync(startedMarker) && performance.now() < deadline) {
       await new Promise((r) => setTimeout(r, 15))
     }
     assert.equal(existsSync(startedMarker), true, 'delayed Claude auth check should be in flight')
@@ -6480,8 +6480,8 @@ const args = process.argv.slice(2)
 if (args[0] === 'auth' && args[1] === 'status') {
   if (fs.existsSync(${JSON.stringify(waitMarker)})) {
     fs.writeFileSync(${JSON.stringify(startedMarker)}, String(Date.now()))
-    const deadline = Date.now() + 5000
-    while (fs.existsSync(${JSON.stringify(waitMarker)}) && Date.now() < deadline) {
+    const deadline = performance.now() + 5000
+    while (fs.existsSync(${JSON.stringify(waitMarker)}) && performance.now() < deadline) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15)
     }
   }
@@ -6739,9 +6739,16 @@ process.stdout.write(JSON.stringify({ is_error: false, subtype: 'success', num_t
     rmSync(startedMarker, { force: true })
     writeFileSync(waitMarker, String(++gateSeq))
     const opPromise = startOp()
-    const deadline = Date.now() + 4000
-    while (!existsSync(startedMarker) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 15))
+    const deadline = performance.now() + 4000
+    // A wall-clock correction must not end the wait before the fake CLI starts.
+    const wall = Date.now
+    const jump = t.mock.method(Date, 'now', () => wall() + 6_000)
+    try {
+      while (!existsSync(startedMarker) && performance.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15))
+      }
+    } finally {
+      jump.mock.restore()
     }
     assert.equal(existsSync(startedMarker), true, 'delayed Claude auth check should be in flight')
     await ws.call('providerConfigApply', {

@@ -4,24 +4,26 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { Client, Pool } from 'pg'
 import type { TestContext } from 'node:test'
-import { migrate, provisionDatabase, seedResearchPins, ARTICLE_TREE } from '../../db/src/postgres-fixture.js'
+import { migrate, migrateBefore, provisionDatabase, seedResearchPins, ARTICLE_TREE } from '../../db/src/postgres-fixture.js'
 
 /** A migrated disposable database with the record-scope history, and Extractions of its first document on demand. */
-async function fixture(t: TestContext, name: string) {
+async function fixture(t: TestContext, name: string, before?: string) {
   const base = process.env.EXTRACTION_TEST_DATABASE_URL
   if (!base) throw new Error('Set EXTRACTION_TEST_DATABASE_URL to a guarded disposable target.')
   const target = await provisionDatabase(base, `free_test_${name}_${randomBytes(5).toString('hex')}`)
   const admin = new Client({ connectionString: target.url }), source = new Pool({ connectionString: target.url, max: 2 })
   t.after(async () => { await source.end(); await admin.end(); await target.drop() })
-  await migrate(target.url); await admin.connect()
+  if (before) await migrateBefore(target.url, before)
+  else await migrate(target.url)
+  await admin.connect()
   const repository = await import('./durable-repository.js')
   const history = await seedResearchPins(admin)
   const d1 = history.documents.d1
   const { preprocessId } = (await admin.query('SELECT "preprocessId" FROM public."sourceRepresentationRevision" WHERE id=$1', [d1.sourceRepresentationRevisionId])).rows[0]
-  const extraction = async (createdAt: string) => {
+  const extraction = async (createdAt: string, batchExtractionId?: string) => {
     const id = randomUUID()
-    await admin.query(`INSERT INTO public.extraction (id,"sourceDocumentId","sourceRepresentationRevisionId","schemaRevisionId",strategy,"requestedSettings","createdAt")
-      VALUES ($1,$2,$3,$4,'ARTICLE',$5,$6)`, [id, d1.sourceDocumentId, d1.sourceRepresentationRevisionId, history.revisions.article, { article: REFERENCE_ARTICLE }, createdAt])
+    await admin.query(`INSERT INTO public.extraction (id,"sourceDocumentId","sourceRepresentationRevisionId","schemaRevisionId",strategy,"requestedSettings","createdAt","batchExtractionId")
+      VALUES ($1,$2,$3,$4,'ARTICLE',$5,$6,$7)`, [id, d1.sourceDocumentId, d1.sourceRepresentationRevisionId, history.revisions.article, { article: REFERENCE_ARTICLE }, createdAt, batchExtractionId ?? null])
     await admin.query('BEGIN')
     await repository.initializeDurableExtraction(admin as never, id, { projectContextId: history.projectContextId, sourceRepresentationRevisionId: d1.sourceRepresentationRevisionId,
       schemaRevisionId: history.revisions.article, schemaTree: ARTICLE_TREE, strategy: 'ARTICLE', preprocessId,
@@ -39,18 +41,121 @@ async function fixture(t: TestContext, name: string) {
     [d1.sourceRepresentationRevisionId, id])
     return id
   }
-  return { admin, source, history, d1, repository, extraction, snapshot, reprocess }
+  return { admin, source, history, d1, repository, extraction, snapshot, reprocess, upgrade: () => migrate(target.url) }
 }
 
-test('History pages break timestamp ties, cross empty value windows and exclude other documents', async t => {
+test('upgrading a live project preserves old cuts and trial status, then follows admission across the clock change', async t => {
+  const { admin, source, history, d1, extraction, snapshot, upgrade, repository } =
+    await fixture(t, 'order_upgrade', '20261231T1605_admission_order')
+  const { projectContextId, revisions, accountId } = history
+  const addBatch = async (time: string) => {
+    const id = randomUUID()
+    await admin.query(`INSERT INTO public."batchExtraction" (id,"projectContextId","schemaRevisionId",strategy,"requestedSettings","createdAt")
+      VALUES ($1,$2,$3,'ARTICLE',$4,$5)`, [id, projectContextId, revisions.article, { article: REFERENCE_ARTICLE }, time])
+    const run = await extraction(time, id)
+    await snapshot(run.id, 1, run.selectionId)
+    await admin.query(`UPDATE extraction_runtime.head SET "snapshotVersion"=1,acknowledgement='COMPLETED' WHERE id=$1`, [run.id])
+    await admin.query(`INSERT INTO extraction_runtime.finalization
+      (id,"extractionId","snapshotVersion","feedbackVersion","decisionDigest","createdAt") VALUES ($1,$2,1,0,$3,$4)`,
+    [randomUUID(), run.id, 'c'.repeat(64), time])
+    return { id, extractionId: run.id }
+  }
+  // Old applications displayed the later time first, even if it was inserted first.
+  const second = await addBatch('2026-03-01T12:00:00Z')
+  const first = await addBatch('2026-03-01T11:00:00Z')
+  // A different project's previously approved template has two batches
+  // on either side of the legacy JS reader's millisecond precision boundary.
+  const approved = await seedResearchPins(admin)
+  await admin.query('UPDATE public."schemaRevision" SET "stabilisedAt"=$1 WHERE id=$2',
+    ['2026-03-01T10:00:00.001900Z', approved.revisions.article])
+  for (const time of ['2026-03-01T10:00:00.000999Z', '2026-03-01T10:00:00.001100Z']) {
+    await admin.query(`INSERT INTO public."batchExtraction" (id,"projectContextId","schemaRevisionId",strategy,"requestedSettings","createdAt")
+      VALUES ($1,$2,$3,'ARTICLE',$4,$5)`, [randomUUID(), approved.projectContextId, approved.revisions.article, { article: REFERENCE_ARTICLE }, time])
+  }
+  const oldData = async () => (await admin.query(`SELECT
+    (SELECT jsonb_agg(to_jsonb(s)-'creationOrder' ORDER BY id) FROM public."extractionSchema" s) schemas,
+    (SELECT jsonb_agg(to_jsonb(b)-'admissionOrder'-'trial' ORDER BY id) FROM public."batchExtraction" b) batches,
+    (SELECT jsonb_agg(to_jsonb(e)-'admissionOrder' ORDER BY id) FROM public.extraction e) runs,
+    (SELECT jsonb_agg(to_jsonb(f)-'finalizationOrder' ORDER BY id) FROM extraction_runtime.finalization f) cuts`)).rows
+  const previous = await oldData()
+  await upgrade()
+  assert.deepEqual((await upgrade()).applied, [])
+  assert.deepEqual(await oldData(), previous)
+  const legacy = await admin.query('SELECT trial FROM public."batchExtraction" WHERE "projectContextId"=$1 AND "admissionOrder"=0 ORDER BY "createdAt"',
+    [approved.projectContextId])
+  assert.deepEqual(legacy.rows, [{ trial: true }, { trial: false }])
+  const { createDisposableRuntime } = await import('db/postgres-test-helpers')
+  const { createResearcherExtractionPersistence } = await import('./postgres-persistence.js')
+  const { createResearcherProjectStore } = await import('db')
+  const database = createDisposableRuntime(source)
+  t.after(() => database.close())
+  const persistence = createResearcherExtractionPersistence(accountId, {
+    enqueue: async () => { throw new Error('Unexpected dispatch') }, statuses: async () => new Map(),
+  }, { database })
+  const store = createResearcherProjectStore(accountId, database)
+  const owner = repository.createDurableRepository(accountId, source)
+  const verify = async (expected: typeof first[]) => {
+    const batches = await persistence.listBatches(projectContextId, 10)
+    assert.deepEqual(batches?.map(batch => batch.batchExtractionId), expected.map(b => b.id))
+    const page = await owner.documentHistory(projectContextId, d1.sourceDocumentId)
+    assert.deepEqual(page.extractions.map(run => run.extractionId), expected.map(b => b.extractionId))
+    const document = await persistence.readDocumentExtractions({ sourceDocumentId: d1.sourceDocumentId })
+    assert.equal(document?.latestAttempt?.extractionId, expected[0]!.extractionId)
+    assert.equal(document?.latestReviewed?.extractionId, expected[0]!.extractionId)
+    const results = await store.listLatestExtractions(projectContextId)
+    assert.deepEqual(results?.reviewedExtractions.map(item => item.extractionId), [expected[0]!.extractionId])
+    assert.doesNotMatch(JSON.stringify({ batches, page, document, results }), /admissionOrder|finalizationOrder/)
+    assert.equal(batches?.find(b => b.batchExtractionId === second.id)?.trial, true)
+  }
+  await verify([second, first])
+  await admin.query('UPDATE public."schemaRevision" SET "stabilisedAt"=$1 WHERE id=$2', ['2026-03-01T10:00:00Z', revisions.article])
+  const latest = await addBatch('2026-03-01T09:00:00Z')
+  await verify([latest, second, first])
+  assert.deepEqual((await persistence.listBatches(projectContextId, 1, latest.id))?.map(b => b.batchExtractionId), [second.id])
+  assert.deepEqual((await persistence.listBatches(projectContextId, 1, second.id))?.map(b => b.batchExtractionId), [first.id])
+})
+
+test('overlapping batches on the same PDF do not change the result count or redirect Stop to a paused batch', async t => {
+  const { admin, source, history, extraction } = await fixture(t, 'overlap_stop')
+  const { projectContextId, revisions, accountId } = history
+  const { createDisposableRuntime } = await import('db/postgres-test-helpers')
+  const { createResearcherProjectStore } = await import('db')
+  const database = createDisposableRuntime(source)
+  t.after(() => database.close())
+  const store = createResearcherProjectStore(accountId, database)
+  const admit = async (time: string) => {
+    const id = randomUUID()
+    await admin.query(`INSERT INTO public."batchExtraction" (id,"projectContextId","schemaRevisionId",strategy,"requestedSettings","createdAt")
+      VALUES ($1,$2,$3,'ARTICLE',$4,$5)`, [id, projectContextId, revisions.article, { article: REFERENCE_ARTICLE }, time])
+    return { id, member: (await extraction(time, id)).id }
+  }
+  const summary = async () => (await store.listProjectContexts(20)).find(row => row.projectContextId === projectContextId)!
+    .templateSummaries!.find(item => item.summary.currentSchemaRevisionId === revisions.article)!.summary
+  const first = await admit('2026-03-01T11:00:00Z')
+  const before = await summary()
+  assert.equal(before.runningBatch?.batchExtractionId, first.id)
+  const second = await admit('2026-03-01T09:00:00Z')
+  const after = await summary()
+  assert.equal(after.extractionCount, before.extractionCount)
+  assert.equal(after.runningBatch?.batchExtractionId, second.id)
+  const pause = async (id: string) => admin.query("UPDATE extraction_runtime.head SET intent='PAUSE', acknowledgement='PAUSED' WHERE id=$1", [id])
+  await pause(second.member)
+  assert.equal((await summary()).runningBatch?.batchExtractionId, first.id)
+  await pause(first.member)
+  assert.deepEqual((await summary()).runningBatch, {
+    batchExtractionId: second.id, completedMemberCount: 0, memberCount: 1, paused: true,
+  })
+})
+
+test('History follows admission across timestamp ties, backwards clock changes, empty value windows and document boundaries', async t => {
   const { source, history, d1, repository: { createDurableRepository, DOCUMENT_HISTORY_LIMIT }, extraction } =
     await fixture(t, 'history_pages')
   const owner = createDurableRepository(history.accountId, source)
   const ids = []
   for (let i = 0; i <= DOCUMENT_HISTORY_LIMIT; i++) {
-    ids.push((await extraction('2026-10-01T10:00:00.001Z')).id)
+    ids.push((await extraction(i === 0 ? '2026-10-01T11:00:00.001Z' : '2026-10-01T10:00:00.001Z')).id)
   }
-  ids.sort().reverse()
+  ids.reverse()
   const scope = [history.projectContextId, d1.sourceDocumentId] as const
   const first = await owner.documentHistory(...scope)
   assert.equal(first.truncated, true)
@@ -59,7 +164,7 @@ test('History pages break timestamp ties, cross empty value windows and exclude 
   const missing = await owner.valueHistory(...scope, ids[0]!, 'title')
   assert.equal(missing.nextBefore, cursor)
   assert.equal(missing.readings.length, 0)
-  await extraction('2026-10-02T10:00:00.001Z')
+  await extraction('2026-10-01T09:00:00.001Z')
   const older = await owner.documentHistory(...scope, cursor)
   assert.equal(older.truncated, false)
   assert.deepEqual(older.extractions.map(row => row.extractionId), ids.slice(-1))
@@ -89,11 +194,13 @@ test('document history lists an owned document\'s live Extractions with their re
   const reviewed = await extraction('2026-10-02T10:00:00.000Z')
   const newest = await extraction('2026-10-03T10:00:00.000Z')
   await admin.query('UPDATE extraction_runtime.head SET deleted=true WHERE id=$1', [deleted.id])
-  // Reviewed: results 1 on the first inputs, results 2 on revised inputs, results 2 finalized.
+  // Both snapshots were finalized. The clock moved backwards between them.
   const revised = await selection(reviewed.id, reviewed.selectionId)
   await snapshot(reviewed.id, 1, reviewed.selectionId)
   await snapshot(reviewed.id, 2, revised)
   await admin.query('UPDATE extraction_runtime.head SET "selectionId"=$2,"snapshotVersion"=2,acknowledgement=\'COMPLETED\' WHERE id=$1', [reviewed.id, revised])
+  await admin.query(`INSERT INTO extraction_runtime.finalization (id,"extractionId","snapshotVersion","feedbackVersion","decisionDigest",
+    "createdAt") VALUES ($1,$2,1,0,$3,'2026-10-02T13:00:00.000Z')`, [randomUUID(), reviewed.id, 'd'.repeat(64)])
   await admin.query(`INSERT INTO extraction_runtime.finalization (id,"extractionId","snapshotVersion","feedbackVersion","decisionDigest",
     "createdAt") VALUES ($1,$2,2,0,$3,'2026-10-02T12:00:00.000Z')`, [randomUUID(), reviewed.id, 'c'.repeat(64)])
   // Newest: nothing saved yet, revised inputs pending.
@@ -113,7 +220,10 @@ test('document history lists an owned document\'s live Extractions with their re
   assert.equal(second!.status, 'COMPLETED')
   assert.deepEqual(second!.schemaRevisions, [article, catalog].sort((left, right) => left.revisionNumber - right.revisionNumber || left.schemaRevisionId.localeCompare(right.schemaRevisionId)))
   assert.equal(second!.pendingSchemaRevision, null)
-  assert.deepEqual(second!.finalizations, [{ snapshotVersion: 2, feedbackVersion: 0, createdAt: '2026-10-02T12:00:00.000Z' }])
+  assert.deepEqual(second!.finalizations, [
+    { snapshotVersion: 2, feedbackVersion: 0, createdAt: '2026-10-02T12:00:00.000Z' },
+    { snapshotVersion: 1, feedbackVersion: 0, createdAt: '2026-10-02T13:00:00.000Z' },
+  ])
 
   // A newer Source Representation leaves both on an earlier one.
   await reprocess()

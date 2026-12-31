@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { act, cleanup, renderHook } from '@testing-library/react'
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { decodeParsedDocument } from 'extraction/parsed-document'
 import rawDocument from './assets/parsed_document.v2.json'
 import type { ProjectExtractionsResponse } from './batchApi'
+import { provisionalSummary } from './projectContexts/transport'
 import { reviewDocumentRoute } from './durableReviewLinks'
 import { createSelectionChannel } from './selectionChannel'
 import { findMarkdownEvidence } from './useDocumentEvidence'
@@ -181,6 +182,199 @@ it('follows a Markdown span under a different anchor and ignores unrelated marks
   expect(findMarkdownEvidence(container, selection, anchor, link)).toBe(container.lastElementChild)
 })
 
+const guideBatch = (id: string, template = 'active'): ProjectExtractionsResponse['batchExtractions'][number] => ({
+  batchExtractionId: id, projectContextId: 'project', extractionSchemaId: template, schemaRevisionId: 'revision',
+  schemaRevisionNumber: 1, extractionSchemaName: 'Places', strategy: 'ARTICLE', trial: true,
+  executionStatus: 'RUNNING', createdAt: '2026-03-01T10:00:00Z',
+  members: [{ sourceDocumentId: 'document', sourceRepresentationRevisionId: 'source', extractionId: id,
+    executionStatus: 'RUNNING', completed: false, reviewable: false, currentReview: null, missingCount: 0 }],
+})
+
+it('keeps the opened round in the guide beyond page one, without racing a second selection', async () => {
+  const page = Array.from({ length: 50 }, (_, i) => guideBatch(String(i)))
+  const late = Promise.withResolvers<typeof page>()
+  const readBatchHistory = vi.fn(async (_id: string, query: { batchExtractionId: string } | { beforeBatchExtractionId: string }, signal?: AbortSignal) => {
+    signal?.throwIfAborted()
+    return 'batchExtractionId' in query && query.batchExtractionId === 'late' ? late.promise : [guideBatch('opened')]
+  })
+  const api = {
+    listProjectExtractions: async () => ({ batchExtractions: page, latestExtractions: [], reviewedExtractions: [], newestExtractionIds: [] }),
+    readBatchHistory,
+  }
+  const { result, rerender } = renderHook((pinnedBatchId: string) => useProjectExtractions({
+    api, projectContextId: 'project', revision: 'r1', runningBatch: true, pinnedBatchId,
+  }), { initialProps: 'late' })
+  await waitFor(() => expect(readBatchHistory).toHaveBeenCalledTimes(1))
+  rerender('opened')
+  expect(readBatchHistory.mock.calls[0]?.[2]?.aborted).toBe(true)
+  await waitFor(() => expect(result.current?.batchExtractions.at(-1)?.batchExtractionId).toBe('opened'))
+  await act(async () => late.resolve([guideBatch('late')]))
+  expect(result.current?.batchExtractions).toEqual([...page, guideBatch('opened')])
+  expect(readBatchHistory.mock.calls.map(call => call[1])).toEqual([{ batchExtractionId: 'late' }, { batchExtractionId: 'opened' }])
+  rerender('0')
+  await waitFor(() => expect(result.current?.batchExtractions).toEqual(page))
+  expect(readBatchHistory).toHaveBeenCalledTimes(2)
+})
+
+it('finds an active template outside the first page without pulling unrelated batches into the guide', async () => {
+  const page = Array.from({ length: 50 }, (_, i) => guideBatch(String(i), 'other'))
+  const readBatchHistory = vi.fn(async () => [guideBatch('old', 'other'), guideBatch('wanted')])
+  const api = {
+    listProjectExtractions: async () => ({ batchExtractions: page, latestExtractions: [], reviewedExtractions: [], newestExtractionIds: [] }),
+    readBatchHistory,
+  }
+  const { result } = renderHook(() => useProjectExtractions({
+    api, projectContextId: 'project', revision: 'r1', runningBatch: true, extractionSchemaId: 'active',
+  }))
+  await waitFor(() => expect(result.current?.batchExtractions).toEqual([...page, guideBatch('wanted')]))
+  expect(readBatchHistory).toHaveBeenCalledWith('project', { beforeBatchExtractionId: '49' }, expect.any(AbortSignal))
+})
+
+it.each([true, false])('keeps the first paused fallback while looking past page one for work on an older server (%s)', async working => {
+  const running = guideBatch('running')
+  const paused = { ...guideBatch('paused'), members: running.members.map(m => ({ ...m, executionStatus: 'PAUSED' as const })) }
+  const first = Array.from({ length: 50 }, (_, i) => guideBatch(String(i), 'other'))
+  const second = [paused, ...first.slice(1).map(b => ({ ...b, batchExtractionId: 'next-' + b.batchExtractionId }))]
+  const api = {
+    listProjectExtractions: async () => ({ batchExtractions: first, latestExtractions: [], reviewedExtractions: [], newestExtractionIds: [] }),
+    readBatchHistory: vi.fn().mockResolvedValueOnce(second).mockResolvedValueOnce(working ? [running] : []),
+  }
+  const { result } = renderHook(() => useProjectExtractions({
+    api, projectContextId: 'project', revision: 'r1', runningBatch: true, extractionSchemaId: 'active',
+  }))
+  await waitFor(() => expect(result.current).not.toBeNull())
+  expect(api.readBatchHistory).toHaveBeenCalledTimes(2)
+  expect(result.current?.batchExtractions).toEqual([...first, working ? running : paused])
+})
+
+it('does not expose a previously pinned batch to another document while its page loads', async () => {
+  const page = Array.from({ length: 50 }, (_, i) => guideBatch(String(i), 'other'))
+  const next = Promise.withResolvers<typeof page>()
+  const api = {
+    listProjectExtractions: async () => ({ batchExtractions: page, latestExtractions: [], reviewedExtractions: [], newestExtractionIds: [] }),
+    readBatchHistory: vi.fn().mockResolvedValueOnce([guideBatch('linked')]).mockReturnValue(next.promise),
+  }
+  const { result, rerender } = renderHook((pinnedBatchId: string | null) => useProjectExtractions({
+    api, projectContextId: 'project', revision: 'r1', runningBatch: true, extractionSchemaId: 'active', pinnedBatchId,
+  }), { initialProps: 'linked' as string | null })
+  await waitFor(() => expect(result.current?.batchExtractions.at(-1)?.batchExtractionId).toBe('linked'))
+  rerender(null)
+  expect(result.current).toBeNull()
+  await act(async () => next.resolve([guideBatch('active')]))
+  expect(result.current?.batchExtractions).toEqual([...page, guideBatch('active')])
+})
+
+it.each(['id', 'legacy count'])('rejects a stale unpinned read across admissions even if the new list fails (%s)', async by => {
+  const prior = Promise.withResolvers<ProjectExtractionsResponse>()
+  const api = {
+    listProjectExtractions: vi.fn().mockReturnValueOnce(prior.promise).mockRejectedValue(new Error('offline')),
+    readBatchHistory: vi.fn(),
+  }
+  const first = { ...provisionalSummary('2026-03-01T10:00:00Z', 2), extractionCount: 2,
+    runningBatch: { memberCount: 2, completedMemberCount: 0, batchExtractionId: by === 'id' ? 'old' : undefined } }
+  const { result, rerender } = renderHook((revision: typeof first) => useProjectExtractions({
+    api, projectContextId: 'project', extractionSchemaId: 'active', runningBatch: true, revision,
+  }), { initialProps: first })
+  const before = api.listProjectExtractions.mock.calls[0]![1] as AbortSignal
+  // A new round can start or pause before it has any results to count.
+  rerender(by === 'id' ? { ...first, runningBatch: { ...first.runningBatch, batchExtractionId: 'new' } }
+    : { ...first, extractionCount: 4 })
+  expect(before.aborted).toBe(true)
+  await act(async () => prior.resolve({
+    batchExtractions: [guideBatch('old')], latestExtractions: [], reviewedExtractions: [], newestExtractionIds: [],
+  }))
+  expect(api.listProjectExtractions).toHaveBeenCalledTimes(2)
+  expect(result.current).toBeNull()
+})
+
+it.each(['absent', 'first', 'second'])('recovers a completed pilot awaiting review beyond page one with an empty result %s', async emptyAt => {
+  const page = Array.from({ length: 50 }, (_, i) => guideBatch(String(i), 'other'))
+  const batch = guideBatch('pilot')
+  const pilot = { ...batch, executionStatus: 'COMPLETED' as const, members: batch.members.map(member => ({
+    ...member, completed: true, executionStatus: 'COMPLETED' as const, reviewable: true,
+  })) }
+  const entry = {
+    sourceDocumentId: 'document', extractionId: 'pilot', schemaRevisionId: 'revision', batchExtractionId: 'pilot',
+    sourceRepresentationRevisionId: 'source', createdAt: pilot.createdAt, completed: true, review: null,
+  }
+  const empty = { ...pilot, batchExtractionId: 'empty', members: pilot.members.map(member => ({
+    ...member, sourceDocumentId: 'another', extractionId: 'empty', reviewable: false,
+  })) }
+  const emptyEntry = { ...entry, sourceDocumentId: 'another', extractionId: 'empty', batchExtractionId: 'empty' }
+  if (emptyAt === 'first') page[0] = empty
+  const readBatchHistory = vi.fn(async (_id: string, query: { batchExtractionId: string } | { beforeBatchExtractionId: string }) =>
+    'batchExtractionId' in query ? [pilot] : [empty, ...Array.from({ length: 49 }, (_, i) => guideBatch('more' + i, 'other'))])
+  const entries = emptyAt === 'absent' ? [entry] : [emptyEntry, entry]
+  const api = {
+    listProjectExtractions: async () => ({ batchExtractions: page, reviewedExtractions: [], newestExtractionIds: entries.map(e => e.extractionId),
+      latestExtractions: [{ ...entry, extractionId: 'past', batchExtractionId: 'past' }, ...entries] }),
+    readBatchHistory,
+  }
+  const revision = { ...provisionalSummary(pilot.createdAt, 3), phase: 'pilot' as const, currentSchemaRevisionId: 'revision',
+    extractedSourceDocumentCount: 1, extractionCount: 2 }
+  const { result, rerender } = renderHook((extractionSchemaId: string) => useProjectExtractions({
+    api, projectContextId: 'project', runningBatch: false, extractionSchemaId, revision,
+  }), { initialProps: 'active' })
+  await waitFor(() => expect(result.current).not.toBeNull())
+  expect(result.current?.batchExtractions.at(-1)?.batchExtractionId).toBe('pilot')
+  expect(readBatchHistory).toHaveBeenCalledWith('project', { batchExtractionId: 'pilot' }, expect.any(AbortSignal))
+  if (emptyAt === 'second') expect(readBatchHistory).toHaveBeenCalledWith(
+    'project', { beforeBatchExtractionId: '49' }, expect.any(AbortSignal))
+  rerender('different')
+  await waitFor(() => expect(result.current?.batchExtractions).toEqual(page))
+})
+it.each(['FAILED', 'STOPPED'] as const)('finds a %s pilot with saved values absent from completed results', async executionStatus => {
+  const page = Array.from({ length: 50 }, (_, i) => guideBatch(String(i), 'other'))
+  const batch = guideBatch('partial')
+  // The round is settled when every member has finished, including failures and stops.
+  const partial = { ...batch, executionStatus: 'COMPLETED' as const, members: batch.members.map(member => ({
+    ...member, executionStatus, completed: false, reviewable: true,
+  })) }
+  const api = {
+    listProjectExtractions: async () => ({ batchExtractions: page, reviewedExtractions: [], latestExtractions: [],
+      newestExtractionIds: ['partial'] }),
+    readBatchHistory: vi.fn(async () => [partial]),
+  }
+  const revision = { ...provisionalSummary(partial.createdAt, 3), phase: 'pilot' as const, currentSchemaRevisionId: 'revision' }
+  const { result } = renderHook(() => useProjectExtractions({
+    api, projectContextId: 'project', revision, runningBatch: false, extractionSchemaId: 'active',
+  }))
+  await waitFor(() => expect(result.current).not.toBeNull())
+  expect(result.current?.batchExtractions.at(-1)?.batchExtractionId).toBe('partial')
+  expect(api.readBatchHistory).toHaveBeenCalledWith('project', { beforeBatchExtractionId: '49' }, expect.any(AbortSignal))
+})
+
+
+it('finishes a slow page read across poll ticks and coalesces repeated summary changes', async () => {
+  vi.useFakeTimers()
+  try {
+    const page = Array.from({ length: 50 }, (_, i) => guideBatch(String(i), 'other'))
+    const delay = () => new Promise(resolve => setTimeout(resolve, 2200))
+    const api = {
+      listProjectExtractions: vi.fn(async () => {
+        await delay()
+        return { batchExtractions: page, latestExtractions: [], reviewedExtractions: [], newestExtractionIds: [] }
+      }),
+      readBatchHistory: vi.fn(async () => { await delay(); return [guideBatch('wanted')] }),
+    }
+    const { result, rerender, unmount } = renderHook((revision: string) => useProjectExtractions({
+      api, projectContextId: 'project', revision, runningBatch: true, pinnedBatchId: 'wanted',
+    }), { initialProps: 'r1' })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2300) })
+    rerender('r2')
+    rerender('r3')
+    await act(async () => { await vi.advanceTimersByTimeAsync(2200) })
+    expect(result.current?.batchExtractions.at(-1)?.batchExtractionId).toBe('wanted')
+    expect(api.listProjectExtractions).toHaveBeenCalledTimes(2)
+    expect(api.readBatchHistory).toHaveBeenCalledTimes(1)
+    unmount()
+    await act(async () => { await vi.advanceTimersByTimeAsync(8000) })
+    expect(api.readBatchHistory).toHaveBeenCalledTimes(1)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 it('uses only the injected batch reader and discards late results after a project switch', async () => {
   const fetch = vi.fn()
   vi.stubGlobal('fetch', fetch)
@@ -188,7 +382,7 @@ it('uses only the injected batch reader and discards late results after a projec
   const listProjectExtractions = vi.fn<(id: string, signal?: AbortSignal) => Promise<ProjectExtractionsResponse>>(
     id => new Promise(resolve => pending.set(id, resolve)),
   )
-  const api = { listProjectExtractions }
+  const api = { listProjectExtractions, readBatchHistory: vi.fn() }
   const { result, rerender } = renderHook((projectContextId: string) => useProjectExtractions({
     api: projectContextId === 'no-api' ? null : api, projectContextId, revision: 'r1', runningBatch: false,
   }), { initialProps: 'first' })

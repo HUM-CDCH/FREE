@@ -54,6 +54,37 @@ test('Live estimates follow the single Desktop queue across projects and never l
   }
 })
 
+test('The conversion queue, estimates and history agree after a backwards clock correction', async t => {
+  const { root, file, q, parse } = fixture(t)
+  const hold = Promise.withResolvers<void>()
+  const started: string[] = []
+  const lib = new Library(q, root, async (...args) => {
+    started.push(String(q.db.prepare("SELECT id FROM source_ingestion WHERE status='parsing'").get()?.id))
+    await hold.promise
+    return parse(...args)
+  }, async paths => paths.map(() => 4))
+  const queue = new IngestionQueue(q, lib)
+  const id = lib.create('Clock change').id
+  const files = [2, 3, 4].map(pages => {
+    const path = join(dirname(file), pages + '.pdf')
+    writeFileSync(path, blankPdf(pages))
+    return { path }
+  })
+  const { ingestions } = await queue.queue(id, files, false)
+  const expected = ingestions.map(item => item.workflowId)
+  let listed
+  try {
+    q.db.prepare('UPDATE source_ingestion SET createdAt=? WHERE id=?').run('2020-01-01T10:00:00Z', expected[2]!)
+    listed = queue.list(id).ingestions
+  } finally {
+    hold.resolve()
+    await queue.idle()
+  }
+  assert.deepEqual(started, expected)
+  assert.deepEqual(listed.map(item => item.workflowId), expected.toReversed())
+  assert.ok(Date.parse(listed[0]!.estimatedCompletionAt!) > Date.parse(listed[1]!.estimatedCompletionAt!))
+})
+
 test('Conversion history uses processing time and a median, and an overdue conversion delays queued work until now', t => {
   const { db, lib } = fixture(t)
   const projectId = lib.create('Timings').id

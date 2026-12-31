@@ -42,7 +42,7 @@ export class PreviewRound {
     let queued = false
     let text = ''
     let sent = 0
-    const start = Date.now()
+    const start = performance.now()
     let next = 0
     let timer: ReturnType<typeof setTimeout> | undefined
     const close = () => {
@@ -74,7 +74,7 @@ export class PreviewRound {
     const schedule = () => {
       timer = undefined
       if (closed || queued || text.length === sent) return
-      const wait = next - Date.now()
+      const wait = Math.ceil(next - performance.now())
       if (wait > 0) {
         timer = setTimeout(schedule, wait)
         timer.unref()
@@ -83,7 +83,8 @@ export class PreviewRound {
       queued = true
       this.tail = this.tail.then(flush).catch(close).finally(() => {
         queued = false
-        next = Date.now() + (Date.now() - start < 5_000 ? 250 : 1_000)
+        const now = performance.now()
+        next = now + (now - start < 5_000 ? 250 : 1_000)
         if (!this.running()) close()
         else schedule()
       })

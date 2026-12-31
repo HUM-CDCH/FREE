@@ -3,12 +3,29 @@ from inspect import unwrap
 import shutil
 from subprocess import CalledProcessError
 
+import psycopg
 import pytest
 
 from experiments.durable_replay import replay
 from kei_exp.workflows import durable_extract as worker
 
 pytestmark = pytest.mark.postgres
+
+
+@pytest.mark.parametrize("captured", [False, True])
+def test_restore_preserves_order_at_capture(database, coordination_database, captured):
+    source = replay.FIXTURES / "article-small" / "admission.json"
+    admission = replay.load_json(source)
+    if captured:
+        admission["public.extractionSchema"][0]["creationOrder"] = 37
+        admission["public.extraction"][0]["admissionOrder"] = 91
+    with psycopg.connect(database) as owner:
+        replay.restore(owner, admission)
+        row = owner.execute('SELECT s."creationOrder", e."admissionOrder" '
+                            'FROM public."extractionSchema" s CROSS JOIN public.extraction e').fetchone()
+        assert row == ((37, 91) if captured else (0, 0))
+    if not captured:
+        assert admission == replay.load_json(source)
 
 
 def test_replay_propagates_first_run_routing_failure(monkeypatch):

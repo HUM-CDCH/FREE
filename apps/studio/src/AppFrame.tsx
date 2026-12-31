@@ -271,6 +271,12 @@ export default function AppFrame({
     projects.find(
       (project) => project.projectContextId === routedProjectContextId,
     )?.name ?? null
+  // Leaving a saved review restores focus to the live Results menu before
+  // its source is read again. Keep that focus only for the same explicit
+  // extraction. Project commands remain unavailable throughout the read.
+  const reopeningLiveResult = !!workspace && route.kind === 'document' && !!route.extractionId && !route.reviewCut &&
+    route.projectContextId === workspace.projectContextId && route.sourceDocumentId === workspace.sourceDocumentId &&
+    route.extractionId === workspace.persistedExtraction?.extractionId
   const backToBatchExtractionId =
     route.kind === 'document' ? (route.fromBatchExtractionId ?? null) : null
   const backToBatchCompare =
@@ -300,7 +306,13 @@ export default function AppFrame({
   )
   const reviewFinalized=useCallback(()=>{void refreshProjects();onRefreshReviewed()},[refreshProjects,onRefreshReviewed])
   // The project around the open document, for the chat to lead its workflow: its summary, documents and round.
-  const routedSummary = projects.find((project) => project.projectContextId === routedProjectContextId)?.summary ?? null
+  // Another tab can change the preferred template before a focus refresh.
+  // Keep the open document on the template it actually loaded.
+  const routedProject = projects.find(project => project.projectContextId === routedProjectContextId)
+  const openTemplateId = workspace?.extractionSchema?.extractionSchemaId
+  const routedSummary = openTemplateId && routedProject?.templateSummaries?.length
+    ? routedProject.templateSummaries.find(item => item.extractionSchemaId === openTemplateId)?.summary ?? null
+    : routedProject?.summary ?? null
   const routedBranchState = routedProjectContextId ? branches[routedProjectContextId] : undefined
   const routedDocuments = useMemo(() => routedBranchState?.status === 'ready'
     ? routedBranchState.detail.sourceDocuments.map(({ sourceDocumentId, name }) => ({ id: sourceDocumentId, name }))
@@ -374,7 +386,7 @@ export default function AppFrame({
           {/* The project's chat: a full-height column of its own beside the document area and its tabs, as the
               navigation is on the left, so it reads as the project's rather than the open document's. The workspace
               portals its chat here; with none open the column is empty and takes no width. */}
-          <div ref={setChatColumn} data-project-chat className="relative flex min-h-0 shrink-0" />
+          <div ref={setChatColumn} data-project-chat inert={opening && !reopeningLiveResult ? true : undefined} className="relative flex min-h-0 shrink-0" />
           {providersOpen && (
             <ModalDialog
               className="m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-4xl overflow-visible border-0 bg-transparent p-0 text-ink backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]"
@@ -412,7 +424,7 @@ export default function AppFrame({
                   initialCompare={initialCompare}
                   onInitialResourceLoadFailure={onInitialResourceLoadFailure}
                   onNavigate={onNavigate}
-                  project={workspaceProject}
+                  project={opening ? null : workspaceProject}
                   onReviewFinalized={reviewFinalized}
                   chatColumn={chatColumn}
                   projectName={activeProjectName}

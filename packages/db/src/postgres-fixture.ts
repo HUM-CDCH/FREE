@@ -1,7 +1,10 @@
 /** Disposable PostgreSQL provisioning and current research pins for integration checks. */
 import { execFile } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
+import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
+import { migrationDirectories } from './migration-snapshots.js'
 import { promisify } from 'node:util'
 import { Client } from 'pg'
 import { validateDisposableTestDatabaseTarget } from './database-url.js'
@@ -37,6 +40,30 @@ export async function migrate(url: string, to?: string, packageDirectory = packa
   if (!report.ok) throw new Error(`prisma-next migrate failed: ${stdout}`)
   const applied = report.applied.map((migration) => migration.dirName)
   return { applied }
+}
+
+/** A structural hash alone omits the data migrations on self-edges. Give
+ * the real runner the ref and invariants of the release before this step. */
+export async function migrateBefore(url: string, step: string) {
+  validateDisposableTestDatabaseTarget(url)
+  const migrations = resolve(packageRoot, 'migrations/app')
+  const steps = migrationDirectories(migrations)
+  if (!steps.includes(step)) throw new Error('Unknown migration')
+  const manifest = (name: string) => JSON.parse(readFileSync(resolve(migrations, name, 'migration.json'), 'utf8'))
+  const invariants = steps.filter(name => name < step).flatMap(name => manifest(name).providedInvariants ?? [])
+  const previous = mkdtempSync(resolve(tmpdir(), 'free-previous-release-'))
+  try {
+    for (const name of ['prisma-next.config.ts', 'src/prisma'])
+      cpSync(resolve(packageRoot, name), resolve(previous, name), { recursive: true })
+    const excluded = new Set(steps.filter(name => name >= step).map(name => resolve(migrations, name)))
+    cpSync(resolve(packageRoot, 'migrations'), resolve(previous, 'migrations'),
+      { recursive: true, filter: path => !excluded.has(path) })
+    symlinkSync(resolve(packageRoot, 'node_modules'), resolve(previous, 'node_modules'), 'junction')
+    writeFileSync(resolve(previous, 'migrations/app/refs/db.json'), JSON.stringify({ hash: manifest(step).from, invariants }))
+    return await migrate(url, 'db', previous)
+  } finally {
+    rmSync(previous, { recursive: true })
+  }
 }
 
 const at = (minutes: number) => new Date(Date.UTC(2026, 8, 20, 10, minutes)).toISOString()

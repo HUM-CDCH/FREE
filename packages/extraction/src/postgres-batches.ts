@@ -68,7 +68,7 @@ export async function loadBatches(
   if (batchExtractionIds.length === 0) return []
   const batches = await orm.public.BatchExtraction.where((batch) => batch.id.in([...batchExtractionIds]))
     .where({ projectContextId })
-    .select('id', 'schemaRevisionId', 'strategy', 'requestedModels', 'requestedSettings', 'createdAt')
+    .select('id', 'schemaRevisionId', 'strategy', 'requestedModels', 'requestedSettings', 'createdAt', 'trial')
     .all()
   if (batches.length === 0) return []
   const memberIds = await orm.public.Extraction.where((row) => row.batchExtractionId.in(batches.map((batch) => batch.id)))
@@ -121,7 +121,7 @@ export async function loadBatches(
       executionStatus,
       createdAt: batch.createdAt,
       // Approved after it was opened, or not at all: the round tried the revision before its approval.
-      trial: schema.stabilisedAt === null || batch.createdAt < schema.stabilisedAt,
+      trial: batch.trial ?? (schema.stabilisedAt === null || batch.createdAt < schema.stabilisedAt),
       members,
     })
   }
@@ -182,7 +182,8 @@ export async function newestEqualBatch(orm: DatabaseOrm, input: BatchSelection):
   const selected = new Set(input.sourceDocumentIds)
   if (!selected.size) return null
   const candidates = (await orm.public.BatchExtraction.where({ projectContextId, schemaRevisionId, strategy })
-    .select('id', 'requestedModels', 'requestedSettings').orderBy(row => row.createdAt.desc()).all())
+    .select('id', 'requestedModels', 'requestedSettings')
+    .orderBy([row => row.admissionOrder.desc(), row => row.createdAt.desc(), row => row.id.desc()]).all())
     .filter(row => isDeepStrictEqual(modelChoice(row.requestedModels), method.models)
       && isDeepStrictEqual(row.requestedSettings, method.settings))
   for (let start = 0; start < candidates.length; start += 50) {

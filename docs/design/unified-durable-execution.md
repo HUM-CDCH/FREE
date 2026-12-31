@@ -340,10 +340,11 @@ user action carries a client-minted ID (*Client IDs*).
   reopens them.
 - **Chat corrections of results (`proposeResultCorrections`).** `result_chat`
   takes an `operation_id` and pins the snapshot and Decision Version in the
-  input (ADR 0035). The values and the pinned source are read outside any
-  step; one `proposeCorrections` step asks the model. Nothing is saved: the
-  researcher saves the proposal through the correction path. Like `chat:`
-  workflows, a reload neither lists nor reopens them; Stop cancels one.
+  input (ADR 0035). The workflow attributes name the Extraction, its PDF
+  and its Source Representation Revision. The values and the pinned source
+  are read outside any step. The researcher saves the proposal through
+  the correction path. Reloading leaves questions and corrections closed.
+  Stop cancels a running request.
 - **Chat history.** `edit_schema` and `schema_chat` also take `history`, the
   conversation before the message as JSON. The workflow input records it beside
   the instruction (chat text, like the instruction itself, never document text
@@ -359,9 +360,28 @@ user action carries a client-minted ID (*Client IDs*).
   and its last reservation before incrementing. Retries keep the original
   workflow's position. Older operations without this attribute sort behind
   them by creation time and workflow ID. Studio reads scoped metadata for
-  `suggestion:` and `edit:` first, then loads inputs and outputs for up to
-  20 selected IDs with the same owner, application and scope. A first
+  `suggestion:` and `edit:` first, then loads inputs and outputs in pages
+  of up to 20 with the same owner, application and scope. It keeps looking
+  until it has 20 eligible operations or exhausts the list. A first
   generation records `extractionSchemaId: null` explicitly for JSONB matching.
+  Switching PDFs or reprocessing a PDF keeps the template's proposals.
+  Studio checks the original readings against PostgreSQL, including those
+  on earlier pages. Deleting the PDF retires its operations immediately.
+  Edits made without a PDF remain eligible.
+- **Clear conversation (ADR 0029).** The single Studio process serializes
+  per-project admission with Clear and refuses Clear during live interactive
+  work. The project row lock protects both clearing the log and renewing
+  `templateRecoveryId`. For all four interactive workflow types the ID is
+  recorded as an attribute once assigned. A missing ID matches a project
+  that has not been cleared since the migration. Before returning content
+  the handler rechecks the named template, source or Extraction and the
+  conversation. After reading an admission, both the outcome handler and Stop
+  check its owner, order and attributes again. If Discard releases the ID
+  between those checks, the earlier request cannot see or stop a replacement.
+  Stop addresses an ID as of the first server lookup. Studio assigns a fresh
+  ID to each new operation. A retry of an old ID after Clear still joins the
+  recorded workflow during retention and receives a conflict.
+  Old results no longer appear in listings.
 - **What the schema panel does on load.**
   - It shows a running operation with its instruction, and polls every 2 s
     until the operation settles.
@@ -372,9 +392,13 @@ user action carries a client-minted ID (*Client IDs*).
     draft-version guard. During that visit, earlier requests on the same
     revision remain stoppable but cannot replace a result already offered.
     A proposal with nothing to review does not hide a prior pending edit.
-    If the first successful listing no longer contains a choice offered in
-    this visit, its order is unknown. The panel leaves other completions on
-    that base for the next visit. Running operations remain visible.
+    If no successful listing ever included a choice offered in this visit,
+    its order is unknown. The panel leaves other completions on that base
+    for the next visit. A full page can hide earlier generations. If the
+    choice disappears, the panel keeps requests already known to be newer
+    and defers completions of uncertain order. Running operations stay visible.
+    Changing the reading or retrying after a failed Clear preserves those
+    choices. A successful Clear begins a new conversation.
 - **Discard and cancel.** `DELETE /api/model-operations/<workflow ID>`
   (owner-checked) cancels a running operation; the schema panel's cancel and
   `cancelGeneration` call it.
@@ -418,12 +442,12 @@ user action carries a client-minted ID (*Client IDs*).
     `model_key_required` is a terminal failure: resend, then retry with a new
     operation ID or attempt, never the failed ID.
 - **What DBOS history holds.**
-  - The workflows read document text from the immutable Source Representation
-    Revision outside any step, so their inputs carry only IDs and
-    instructions.
-  - Settled interactive workflows have a 24-hour history retention target,
-    enough to return an unsaved generation or an unreviewed proposal; saved
-    revisions live in FREE's tables. Background work has a 30-day target.
+  - Workflows load PDF text from the immutable Source Representation
+    Revision outside a step. Their inputs include IDs, chat messages,
+    instructions, history and request options.
+  - Generation, edit, question and result correction workflows have a
+    24-hour history retention target after settlement. Saved revisions
+    live in FREE's tables. Background work has a 30-day target.
     Cancellation can extend retention until quiescence is established
     (*Deletion and garbage collection*).
 - **No pins.** Every attempt resolves the current route and key of the
@@ -541,6 +565,7 @@ the scope unreadable immediately; execution and file cleanup can finish later.
   history lasts (ADR 0014, 4): dismissal, a deleted project and history
   retention remove that history, and the file goes after it.
 - **Orphaned execution:** cancel live workflows whose scope disappeared, live
+  result corrections whose Extraction was deleted even if its PDF survives,
   Studio workflows with a terminal domain outcome, and live kei children of
   terminal Studio parents. No workflow may publish into a deleted scope.
 - **History retention:** 24 h after terminal completion for interactive work

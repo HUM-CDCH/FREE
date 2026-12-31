@@ -187,20 +187,31 @@ test('admission commits only durable work, replays it, rolls back a failed enque
   assert.notEqual(changedBatch?.batch.batchExtractionId,nativeBatch?.batch.batchExtractionId)
   assert.equal(changedBatch?.batch.members.length,documents.length)
 
+  // Approving between admissions must not turn an earlier pilot into an ordinary batch after a clock change.
+  assert.equal(changedBatch?.batch.trial, true)
+  await admin.query('UPDATE public."schemaRevision" SET "stabilisedAt"=$1 WHERE id=$2',['2026-03-01T10:00:00Z',revisionId])
   // A deliberate fresh start becomes the default for this exact set and method.
   const repeat=await persistence.scheduleBatch({...batch,method:changedMethod})
   assert.equal(repeat?.disposition,'created')
   assert.notEqual(repeat?.batch.batchExtractionId,changedBatch?.batch.batchExtractionId)
   const afterRepeat=await counts()
+  await admin.query('UPDATE public."batchExtraction" SET "createdAt"=$1 WHERE id=$2',
+    ['2026-03-01T09:00:00Z',repeat!.batch.batchExtractionId])
+  await admin.query('UPDATE public."batchExtraction" SET "createdAt"=$1 WHERE id=$2',
+    ['2026-03-01T11:00:00Z',changedBatch!.batch.batchExtractionId])
   const reopened=await persistence.scheduleBatch({...equalSelection,method:changedMethod,sourceDocumentIds:[...batch.sourceDocumentIds].reverse()})
   assert.equal(reopened?.disposition,'replayed')
   assert.equal(reopened?.batch.batchExtractionId,repeat?.batch.batchExtractionId)
+  assert.equal(reopened?.batch.trial,false)
+  assert.equal((await persistence.readBatch({projectContextId:projectId,batchExtractionId:changedBatch!.batch.batchExtractionId}))?.trial,true)
+  assert.deepEqual((await persistence.listBatches(projectId,2))?.map(row=>row.batchExtractionId),
+    [repeat!.batch.batchExtractionId,changedBatch!.batch.batchExtractionId])
   assert.deepEqual(await counts(),afterRepeat)
   assert.equal((await persistence.scheduleBatch(equalSelection))?.batch.batchExtractionId,nativeBatch?.batch.batchExtractionId)
   // A headless row within one millisecond must neither hide its older neighbour nor advance the public cursor.
   const ordered = [repeat!.batch.batchExtractionId, legacyBatchId, changedBatch!.batch.batchExtractionId, nativeBatch!.batch.batchExtractionId]
   for (const [index, id] of ordered.entries()) {
-    await admin.query('UPDATE public."batchExtraction" SET "createdAt"=$1 WHERE id=$2',
+    await admin.query('UPDATE public."batchExtraction" SET "createdAt"=$1, "admissionOrder"=0 WHERE id=$2',
       [`2026-01-01T00:00:00.00100${9 - index}Z`, id])
   }
   const page = async (before?: string) => (await persistence.listBatches(projectId, 1, before))?.map(row => row.batchExtractionId)
@@ -230,6 +241,8 @@ test('admission commits only durable work, replays it, rolls back a failed enque
   }
   assert.deepEqual(await counts(),beforeUnfinished)
   await settle(first.extractionId,'RUN','COMPLETED')
+  // An old terminal run with a future timestamp cannot conceal an unfinished, later admission.
+  await admin.query('UPDATE public.extraction SET "createdAt"=now()+interval \'1 hour\' WHERE id=$1',[first.extractionId])
   const member=(await persistence.scheduleBatch({...batch,method:changedMethod,sourceDocumentIds:[spare.id]}))!.batch.members[0]!.extractionId
   await assert.rejects(persistence.scheduleExtraction({...spareRun,extractionId:randomUUID()}),{code:'extraction_in_progress',extractionId:member})
   assert.equal((await persistence.scheduleExtraction(first))?.disposition,'replayed')

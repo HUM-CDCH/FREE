@@ -2,6 +2,7 @@ import { LIVE_WORKFLOW_STATUSES, type CanonicalPackageDescriptor, type ScopeIds,
 import { GC_PREFIX, keiConvertOkSchema, keiRunOf, type KeiDeleteRunsInput } from 'extraction/kei-handoff'
 import { CANONICAL_UUID } from 'studio-configuration'
 import { isQuiescent, type WorkflowBoot } from '../server/workflowQuiescence.js'
+import { INTERACTIVE_PREFIXES } from '../shared/modelOperation.contract.js'
 import type { StagedSource } from './_source_inbox.js'
 
 // Every rule of the spec's *Deletion and garbage collection* as a pure function over the rows collectGarbage reads:
@@ -34,10 +35,9 @@ export const GC_POLICY: GarbagePolicy = {
   historyBatch: 1000,
 }
 export const TERMINAL_STATUSES = ['SUCCESS', 'ERROR', 'CANCELLED', 'MAX_RECOVERY_ATTEMPTS_EXCEEDED'] as const
-export const STUDIO_WORKFLOW_PREFIXES = ['suggest:', 'ingest:', 'reprocess:', 'suggestion:', 'edit:', 'chat:'] as const
+export const STUDIO_WORKFLOW_PREFIXES = ['suggest:', 'ingest:', 'reprocess:', ...INTERACTIVE_PREFIXES] as const
 export const SWEEP_PREFIX = 'sched-collectGarbage-'
 export const STUDIO_MAINTENANCE_PREFIXES = [SWEEP_PREFIX, 'studio:durable-reconcile:', 'sched-reconcileDurableExtractions-', 'durable-dispatch:'] as const
-const INTERACTIVE_PREFIXES = ['suggestion:', 'edit:', 'chat:']
 const KEI_CONVERT = 'kei-convert:'
 const LIVE = LIVE_WORKFLOW_STATUSES
 const TERMINAL = new Set<string>(TERMINAL_STATUSES)
@@ -73,6 +73,8 @@ function scopeGone(row: WorkflowRow, scopes: ScopeSnapshot): boolean {
     missing(scopes.sourceDocuments, attributes.sourceDocumentId) ||
     missing(scopes.sourceRepresentationRevisions, attributes.sourceRepresentationRevisionId) ||
     missing(scopes.extractionSchemas, attributes.extractionSchemaId) || // null: a first generation, no schema yet
+    // A template deletion can retire an Extraction without removing its PDF.
+    (row.workflowID.startsWith('correct:') && missing(scopes.extractions, attributes.extractionId)) ||
     missing(scopes.suggestions, attributes.batchSchemaSuggestionId)
   )
 }
@@ -100,6 +102,7 @@ export function scopeIdsOf(rows: readonly WorkflowRow[]): ScopeIds {
   const documents = new Set<string>()
   const revisions = new Set<string>()
   const schemas = new Set<string>()
+  const extractions = new Set<string>()
   const suggestions = new Set<string>()
   const add = (set: Set<string>, value: unknown) => {
     if (typeof value === 'string') set.add(value)
@@ -110,6 +113,7 @@ export function scopeIdsOf(rows: readonly WorkflowRow[]): ScopeIds {
     add(documents, attributes.sourceDocumentId)
     add(revisions, attributes.sourceRepresentationRevisionId)
     add(schemas, attributes.extractionSchemaId)
+    if (row.workflowID.startsWith('correct:')) add(extractions, attributes.extractionId)
     add(suggestions, attributes.batchSchemaSuggestionId)
     add(suggestions, SUGGEST.exec(row.workflowID)?.[1])
   }
@@ -119,6 +123,7 @@ export function scopeIdsOf(rows: readonly WorkflowRow[]): ScopeIds {
     sourceDocumentIds: sorted(documents),
     sourceRepresentationRevisionIds: sorted(revisions),
     extractionSchemaIds: sorted(schemas),
+    extractionIds: sorted(extractions),
     batchSchemaSuggestionIds: sorted(suggestions),
   }
 }

@@ -101,7 +101,7 @@ it('shows live running-batch ETA on project cards, counts down, and drops it whe
   expect(estimatedCard.getByText('3 / 8')).toBeInTheDocument()
 
   const pausedCard = within(screen.getByRole('button', { name: 'Paused Batch' }))
-  expect(pausedCard.getByText('Extraction running')).toBeInTheDocument()
+  expect(pausedCard.getByText('Extraction paused')).toBeInTheDocument()
   expect(pausedCard.getByText('1 / 4')).toBeInTheDocument()
 
   await act(async () => {

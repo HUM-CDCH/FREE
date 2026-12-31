@@ -79,6 +79,7 @@ vi.mock('./App', async () => {
   }: DocumentWorkspaceProps) => (
     <>
       {project && void projectRefreshes.add(project.refresh)}
+      {project && <span data-testid="workspace-batch">{project.summary.runningBatch?.batchExtractionId ?? 'idle'}</span>}
       {project && <button type="button" onClick={project.refresh}>Refresh the project</button>}
       {chatColumn && createPortal(<p>Project chat of {projectName}</p>, chatColumn)}
       <p>
@@ -2685,6 +2686,40 @@ describe('routed Source Document reopening', () => {
     expect(projectRefreshes.size).toBe(1)
   })
 
+  it('keeps the document on its own template when another tab selects a different one', async () => {
+    const data = hydratedSnapshot()
+    const { extractionSchemaId, schemaRevisionId } = data.extractionSchema
+    const other = '51000000-0000-4000-8005-000000000033'
+    const batch = '51000000-0000-4000-8007-000000000001'
+    const key = 'free.activeTemplate.v1.' + projectContextId
+    const rest = studioFetch()
+    let reads = 0
+    const fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/reopen')) return Response.json({ ...data,
+        latestAttempt: { ...data.latestAttempt, batchExtractionId: batch },
+      })
+      if (String(input) !== '/api/project-contexts') return rest(input)
+      reads++
+      const current = { ...projectSummary({ phase: 'pilot', currentSchemaRevisionId: schemaRevisionId }),
+        runningBatch: { batchExtractionId: batch, completedMemberCount: 1, memberCount: 2 } }
+      const idle = projectSummary({ phase: 'pilot', currentSchemaRevisionId: '51000000-0000-4000-8005-000000000034' })
+      return Response.json({ projectContexts: [{ ...project, sourceDocumentCount: 2, summary: idle, templateSummaries: [
+        { extractionSchemaId: other, name: 'Books', revisionNumber: 1, summary: idle },
+        { extractionSchemaId, name: 'Places', revisionNumber: 1, summary: current },
+      ] }], recentActivity: [] })
+    })
+    history.replaceState(null, '', documentPath() + '?extractionId=' + data.latestAttempt.extractionId)
+    renderRoutes(fetch)
+    await waitFor(() => expect(localStorage.getItem(key)).toBe(extractionSchemaId))
+    expect(await screen.findByTestId('workspace-batch')).toHaveTextContent(batch)
+    const previous = reads
+    localStorage.setItem(key, other)
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Refresh the project' })) })
+    await waitFor(() => expect(reads).toBeGreaterThan(previous))
+    expect(screen.getByTestId('workspace-batch')).toHaveTextContent(batch)
+    expect(localStorage.getItem(key)).toBe(other)
+  })
+
   it('threads durable research state into the workspace', async () => {
     history.replaceState(null, '', documentPath())
     renderRoutes(studioFetch(() => Response.json(hydratedSnapshot())))
@@ -3025,6 +3060,7 @@ describe('routed Source Document reopening', () => {
       name: 'Opening Source Document',
     })
     expect(overlay).toBeInTheDocument()
+    expect(document.querySelector('[data-project-chat]')).toHaveAttribute('inert')
     expect(screen.getByText(/Opened Beretning.pdf/)).toBeInTheDocument()
     expect(overlay.closest('[aria-busy="true"]')).toHaveClass('absolute')
     // Selection belongs to the Source Document that is open, not the requested one.
@@ -3038,6 +3074,7 @@ describe('routed Source Document reopening', () => {
     pending.resolve(Response.json(snapshot(historical)))
     expect(await screen.findByText(/Opened Historical.pdf/)).toBeInTheDocument()
     expect(document.title).toBe('FREE Studio — Historical.pdf')
+    expect(document.querySelector('[data-project-chat]')).not.toHaveAttribute('inert')
     expect(
       screen.queryByRole('status', { name: 'Opening Source Document' }),
     ).not.toBeInTheDocument()

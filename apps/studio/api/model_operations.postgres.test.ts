@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import pg from 'pg'
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { createInternalProjectWorkerStore, db, INTERRUPTED_FAILURE, pool } from 'db'
 import { dbosSteps } from 'extraction'
 import { createCanonicalPackageStore } from '../../../packages/db/src/artifact-store.js'
@@ -18,16 +18,20 @@ import {
 } from '../test/support/interactive.js'
 import { disposableDatabaseUrl, dropSchemas, testSchemas } from '../test/support/postgres.js'
 import { startScriptedModelServer, type ScriptedModelServer } from '../test/support/scriptedModelServer.js'
-import { suggestionResearcherStore } from '../test/support/suggestionWorkflow.js'
+import { seedSuggestionSources, suggestionResearcherStore } from '../test/support/suggestionWorkflow.js'
 import { deploymentModels } from './_deployment_models.js'
 import { generateSchemaWithModel } from './_schema_suggestion.js'
 import { createModelKeyCache } from './_model_keys.js'
 import { proposeSchemaEdit } from './_schema_edit.js'
 import { registerSchemaEditWorkflow, type SchemaEditPorts } from './_schema_edit_workflow.js'
 import { registerSchemaGenerationWorkflow, type SchemaGenerationPorts } from './_schema_generation_workflow.js'
+import { answerFromWindow, answerSchemaChat, combineWindowAnswers } from './_schema_chat.js'
+import { registerSchemaChatWorkflow } from './_schema_chat_workflow.js'
+import { createPostSchemaChat } from './schema_chat.js'
 import { createPostEditSchema } from './edit_schema.js'
 import { createPostGenerateSchema } from './generate_schema.js'
 import { createModelOperationHandlers } from './model_operations.js'
+import { createResearcherApiHandlers as createChatHandlers } from './project_chat.js'
 
 const url = disposableDatabaseUrl()
 const scratch = mkdtempSync(join(tmpdir(), 'free-model-operations-'))
@@ -91,11 +95,12 @@ function generate(scope: InteractiveScope, operationId: string, instruction = 'C
   return handler(new Request('http://local.test/api/generate_schema', { method: 'POST', body: form }))
 }
 
-function propose(scope: InteractiveScope, base: Base, operationId: string) {
+function propose(scope: InteractiveScope, base: Base, operationId: string, grounded = false) {
   const form = new FormData()
   form.append('project_context_id', scope.projectContextId)
   form.append('extraction_schema_id', base.extractionSchemaId)
   form.append('schema_revision_id', base.schemaRevisionId)
+  if (grounded) form.append('source_representation_revision_id', scope.sourceRepresentationRevisionId)
   form.append('operation_id', operationId)
   form.append('instruction', `Rename title to heading (${operationId})`)
   const handler = createPostEditSchema(suggestionResearcherStore(scope.accountId), () => studioDbos().admission)
@@ -148,6 +153,13 @@ beforeAll(async () => {
     register: () => {
       registerSchemaGenerationWorkflow(() => generationPorts)
       registerSchemaEditWorkflow(() => editPorts)
+      registerSchemaChatWorkflow(() => ({
+        steps: dbosSteps, readSource: generationPorts.readSource,
+        answer: (caller, source, message, call) => answerSchemaChat(caller, source, message, call, {
+          keys, keyWaitMs: 400, deployment: deploymentModels({}),
+        }),
+        answerWindow: answerFromWindow, combineAnswers: combineWindowAnswers,
+      }))
     },
   })
 })
@@ -202,6 +214,45 @@ describe('GET and DELETE /api/model-operations on PostgreSQL', () => {
     expect((await response).status).toBe(409)
     const [stopped] = await operations(scope.accountId, scope.projectContextId)
     expect(stopped).toMatchObject({ workflowId, status: 'FAILED', failure: { ...INTERRUPTED_FAILURE } })
+  })
+
+  it('detaches an earlier HTTP request when its discarded ID is admitted again before the next poll', async () => {
+    const scope = await seed()
+    const base = await seedSchemaRevision(scope)
+    const replacement = await seed()
+    const other = await seedSchemaRevision(replacement)
+    const id = randomUUID()
+    const workflowId = `edit:${id}`
+    const client = studioDbos().admission
+    const list = client.listWorkflows.bind(client)
+    const blocked = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const pause = vi.spyOn(client, 'listWorkflows').mockImplementation(async query => {
+      if (query?.workflowIDs?.includes(workflowId) && query.loadInput === false && query.loadOutput === true) {
+        blocked.resolve()
+        await release.promise
+      }
+      return list(query)
+    })
+
+    server.reply({ text: '{"intent":"edit"}' }, { text: ENVELOPE })
+    const pending = propose(scope, base, id)
+    try {
+      await Promise.race([blocked.promise, pending.then(() => { throw new Error('The first request did not poll.') })])
+      pause.mockRestore()
+      await until(async () => (await statusOf(workflowId)) === 'SUCCESS', 15_000, 'the first proposal')
+      expect((await remove(scope.accountId, workflowId)).status).toBe(204)
+      expect(await statusOf(workflowId)).toBeUndefined()
+      server.reply({ text: '{"intent":"edit"}' }, { text: ENVELOPE })
+      expect((await propose(replacement, other, id)).status).toBe(200)
+    } finally {
+      pause.mockRestore()
+      release.resolve()
+    }
+    const result = await pending
+    expect(result.status).toBe(409)
+    await expect(result.json()).resolves.toMatchObject({ error: { code: 'operation_conflict' } })
+    expect(await statusOf(workflowId)).toBe('SUCCESS')
   })
 
   it('Discard deletes that proposal and every older finished proposal on its base; a newer one from another tab survives', async () => {
@@ -336,6 +387,98 @@ describe('GET and DELETE /api/model-operations on PostgreSQL', () => {
     expect((await remove(alice.accountId, running.workflowId)).status).toBe(204)
     await until(async () => (await statusOf(running.workflowId)) === 'CANCELLED', 5_000, 'the workflow to be cancelled')
     expect((await running.response).status).toBe(409)
+  })
+
+  it('never restores a cleared instruction on HTTP retry and joins the next conversation exactly once', async () => {
+    const { accountId, projectContextId, sourceRepresentationRevisionId } = await seed()
+    const store = suggestionResearcherStore(accountId)
+    const chat = createChatHandlers(store, () => studioDbos().admission)
+    const handler = createPostSchemaChat(store, () => studioDbos().admission)
+    const post = (id: string) => {
+      const body = new FormData()
+      body.append('project_context_id', projectContextId)
+      body.append('source_representation_revision_id', sourceRepresentationRevisionId)
+      body.append('operation_id', id)
+      body.append('message', 'Include the title')
+      return handler(new Request('http://local.test/api/schema_chat', { method: 'POST', body }))
+    }
+    const before = server.calls().length
+    const first = randomUUID(), next = randomUUID()
+    server.reply({ text: '{"intent":"edit"}' }, { text: '{"intent":"edit"}' })
+    expect(await (await post(first)).json()).toEqual({ kind: 'instruction' })
+    expect((await chat.DELETE!(new Request(`http://local.test/api/project-contexts/${projectContextId}/chat`, { method: 'DELETE' }))).status).toBe(204)
+    expect((await post(first)).status).toBe(409)
+    expect(server.calls()).toHaveLength(before + 1)
+    expect(await (await post(next)).json()).toEqual({ kind: 'instruction' })
+    expect(await (await post(next)).json()).toEqual({ kind: 'instruction' })
+    expect(server.calls()).toHaveLength(before + 2)
+  })
+
+  it('clears recoverable results atomically without replaying a charged request or interrupting live work', async () => {
+    const scope = await seed()
+    const { accountId, projectContextId } = scope
+    const store = suggestionResearcherStore(accountId)
+    const chat = createChatHandlers(store, () => studioDbos().admission)
+    const clear = () => chat.DELETE!(new Request(`http://local.test/api/project-contexts/${projectContextId}/chat`, { method: 'DELETE' }))
+    const message = { projectChatEntryId: randomUUID(), entry: { kind: 'message', role: 'user', text: 'Keep titles' } }
+    await store.appendProjectChatEntries(projectContextId, [message])
+    const finished = await finishedGeneration(scope)
+    const { workflowId, response } = await runningGeneration(scope)
+    expect((await clear()).status).toBe(409)
+    expect((await store.listProjectChatEntries(projectContextId, 10))?.length).toBe(1)
+    expect(await statusOf(workflowId)).toBe('PENDING')
+    server.release()
+    expect((await response).status).toBe(200)
+    expect((await operations(accountId, projectContextId)).map(row => row.workflowId)).toEqual([workflowId, finished])
+    const base = await seedSchemaRevision(scope)
+    server.reply({ text: '{"intent":"edit"}' }, { text: ENVELOPE })
+    const edit = randomUUID()
+    expect((await propose(scope, base, edit)).status).toBe(200)
+    expect((await clear()).status).toBe(204)
+    expect(await store.listProjectChatEntries(projectContextId, 10)).toEqual([])
+    expect(await operations(accountId, projectContextId)).toEqual([])
+    expect(await operations(accountId, projectContextId, base.extractionSchemaId)).toEqual([])
+    expect((await remove(accountId, 'edit:' + edit)).status).toBe(404)
+    const before = server.calls().length
+    expect((await generate(scope, finished.slice('suggestion:'.length))).status).toBe(409)
+    expect((await propose(scope, base, edit)).status).toBe(409)
+    expect(server.calls()).toHaveLength(before)
+    expect(await statusOf(finished)).toBe('SUCCESS')
+    const after = await finishedGeneration(scope)
+    expect((await operations(accountId, projectContextId)).map(row => row.workflowId)).toEqual([after])
+    expect((await clear()).status).toBe(204)
+    expect(await operations(accountId, projectContextId)).toEqual([])
+  })
+
+  it('hides a deleted PDF immediately, without retiring the earlier proposal from another PDF', async () => {
+    const seeded = await seedSuggestionSources(packages, ['A', 'B'])
+    const { researcherAccountId: accountId, projectContextId } = seeded
+    const a = { ...seeded.sources[0]!, seeded, projectContextId, accountId }
+    const b = { ...seeded.sources[1]!, seeded, projectContextId, accountId }
+    scopes.push(a)
+    await configureOwnerRoute(accountId, { provider: 'openai-compatible', baseUrl: server.baseUrl, modelId: 'scripted', hasKey: false }, keys)
+    const base = await seedSchemaRevision(a)
+    const generation = await finishedGeneration(a)
+    const edit = async (pdf: InteractiveScope) => {
+      const id = randomUUID()
+      server.reply({ text: '{"intent":"edit"}' }, { text: ENVELOPE })
+      expect((await propose(pdf, base, id, true)).status).toBe(200)
+      return 'edit:' + id
+    }
+    const kept = await edit(b)
+    const removed = await edit(a)
+    const listed = async () => (await operations(accountId, projectContextId, base.extractionSchemaId)).map(row => row.workflowId)
+    expect(await listed()).toEqual([removed, kept])
+    await db.orm.public.SourceDocument.where({ id: a.sourceDocumentId }).delete()
+    expect(await listed()).toEqual([kept])
+    expect(await operations(accountId, projectContextId)).toEqual([])
+    for (const id of [generation, removed]) {
+      expect((await remove(accountId, id)).status).toBe(404)
+      expect(await statusOf(id)).toBe('SUCCESS')
+    }
+    expect(await listed()).toEqual([kept])
+    expect((await remove(accountId, kept)).status).toBe(204)
+    expect(await listed()).toEqual([])
   })
 
   it('after the project is deleted, listing and DELETE are 404', async () => {

@@ -1,13 +1,12 @@
 import type { ResearcherProjectStore } from '../../../packages/db/src/project-store.js'
 import { studioDbos } from '../server/dbos.js'
 import {
-  ApiError,
   apiErrorResponse,
   assertFormFields,
   parseFormRequest,
 } from './_http.js'
 import { json, parseTemperature } from './_http.js'
-import { awaitOperation, expectedModelRoutes, startOrJoinOperation, type ModelOperationClient } from './_model_operation.js'
+import { expectedModelRoutes, runProjectOperation, type ModelOperationClient } from './_model_operation.js'
 import {
   formChatHistory,
   formChatMessage,
@@ -37,7 +36,7 @@ const FIELDS = [
 
 type EditSchemaStore = Pick<
   ResearcherProjectStore,
-  'researcherAccountId' | 'getSourceRepresentation' | 'getSchemaRevision'
+  'researcherAccountId' | 'getSourceRepresentation' | 'getSchemaRevision' | 'getTemplateRecoveryScope'
 >
 
 /**
@@ -85,15 +84,15 @@ export function createPostEditSchema(
         temperature,
       }
       const workflowID = `edit:${operationId}`
-      await startOrJoinOperation(operations(), {
+      const result = await runProjectOperation<SchemaEditProposed>(operations(), store, request.signal, {
         workflowName: PROPOSE_SCHEMA_EDIT,
         workflowID,
-        owner: input.owner,
         input,
         attributes: { projectContextId, extractionSchemaId, ...(source ?? {}) },
+      }, async () => {
+        await loadOwnedSchemaRevision(store, projectContextId, extractionSchemaId, schemaRevisionId)
+        if (source) await ownedSourceScope(store, projectContextId, source.sourceRepresentationRevisionId)
       })
-      const result = await awaitOperation<SchemaEditProposed>(operations(), workflowID, request.signal)
-      if (!result.ok) throw new ApiError(result.status, result.code, result.message)
       return json(result.response)
     } catch (error) {
       return apiErrorResponse(error)

@@ -825,7 +825,10 @@ describe('ResearcherProjectStore Project Context lifecycle', () => {
     const revisionB = '51000000-0000-4000-8004-000000000033'
     const representation = tables.SourceRepresentationRevision[0].id as string
     const run = '51000000-0000-4000-8006-000000000033'
-    tables.ExtractionSchema.push({ id: templateB, projectContextId: PROJECT, name: 'New draft', createdAt: new Date('2026-08-03') })
+    // The draft was created after a clock correction. The older approved schema still has the later timestamp.
+    tables.ExtractionSchema[0].creationOrder = 1n
+    tables.ExtractionSchema.push({ id: templateB, projectContextId: PROJECT, name: 'New draft',
+      creationOrder: 2n, createdAt: new Date('2026-07-30') })
     tables.SchemaRevision[0].stabilisedAt = new Date('2026-08-05')
     tables.SchemaRevision.push({ ...tables.SchemaRevision[0], id: revisionB, extractionSchemaId: templateB,
       createdAt: new Date('2026-08-03'), stabilisedAt: null })
@@ -1243,7 +1246,8 @@ describe('ResearcherProjectStore Project Context lifecycle', () => {
     })
     for (let i = 2; i <= 5; i++)
       database.tables.SourceDocument.push({ id: member(i).sourceDocumentId, projectContextId: PROJECT })
-    const head = (index: number, acknowledgement: string) => ({ id: member(index).id, acknowledgement, deleted: false })
+    const head = (index: number, acknowledgement: string) => ({ id: member(index).id, acknowledgement, deleted: false,
+      intent: acknowledgement === 'PAUSED' ? 'PAUSE' : acknowledgement === 'STOPPED' ? 'STOP' : 'RUN' })
     database.tables.BatchExtraction = [
       {
         id: batchId,
@@ -1271,6 +1275,24 @@ describe('ResearcherProjectStore Project Context lifecycle', () => {
       1,
     )
 
+    // Both batches are still running. The last one admitted is shown even when the clock is behind.
+    const another = '51000000-0000-4000-8007-000000000002'
+    database.tables.BatchExtraction[0].admissionOrder = 1n
+    database.tables.BatchExtraction.push({ ...database.tables.BatchExtraction[0], id: another,
+      admissionOrder: 2n, createdAt: new Date('2026-08-05T08:00:00Z') })
+    database.tables.Extraction.push({ ...member(6), sourceDocumentId: DOCUMENT, batchExtractionId: another })
+    database.tables.Head.push(head(6, 'QUEUED'))
+    const overlap = (await store.listProjectContexts(20)).find(item => item.projectContextId === PROJECT)
+    assert.equal(overlap?.summary.runningBatch?.batchExtractionId, another)
+    const lead = async () => (await store.listProjectContexts(20)).find(item => item.projectContextId === PROJECT)?.summary.runningBatch
+    database.tables.Head[5] = { ...head(6, 'RUNNING'), intent: 'PAUSE' }
+    assert.equal((await lead())?.batchExtractionId, batchId)
+    database.tables.Head[5] = head(6, 'PAUSED')
+    database.tables.Head[4] = head(5, 'PAUSED')
+    assert.deepEqual(await lead(), { batchExtractionId: another, completedMemberCount: 0, memberCount: 1, paused: true })
+    database.tables.Head[5] = { ...head(6, 'RUNNING'), intent: 'STOP' }
+    assert.deepEqual(await lead(), { batchExtractionId: batchId, completedMemberCount: 3, memberCount: 5, paused: true })
+    database.tables.Head[5] = head(6, 'STOPPED')
     // A finished batch stops reporting progress but remains activity.
     database.tables.Head = database.tables.Head.map((row) => ({ ...row, acknowledgement: row.acknowledgement === 'PAUSED' || row.acknowledgement === 'QUEUED' ? 'COMPLETED' : row.acknowledgement }))
     const finished = await store.listProjectContexts(20)
@@ -1413,7 +1435,12 @@ describe('ResearcherProjectStore Project Context lifecycle', () => {
     assert.equal((await coverage())[0]?.earlierResult?.reviewed, false)
     assert.deepEqual((await store.listLatestExtractions(PROJECT))!.reviewedExtractions[0]?.review,
       { snapshotVersion: 2, feedbackVersion: 2 })
-    tables.Finalization.push({ extractionId: run, snapshotVersion: 2, feedbackVersion: 4, createdAt: new Date('2026-08-08') })
+    tables.Finalization[0].finalizationOrder = 1n
+    tables.Finalization[1].finalizationOrder = 2n
+    tables.Finalization.push({ extractionId: run, snapshotVersion: 2, feedbackVersion: 4,
+      finalizationOrder: 3n, createdAt: new Date('2026-08-05') })
+    assert.deepEqual((await store.listLatestExtractions(PROJECT))!.reviewedExtractions[0]?.review,
+      { snapshotVersion: 2, feedbackVersion: 4 })
     assert.equal((await status(SCHEMA)).reviewedSourceDocumentCount, 1)
     assert.equal((await coverage())[0]?.earlierResult?.reviewed, true)
     const previousB = '51000000-0000-4000-8006-000000000034'

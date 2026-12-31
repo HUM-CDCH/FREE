@@ -753,9 +753,29 @@ test('leaving a saved table review closes its historical detail', async ({ page 
       const path = new URL(request.url()).pathname
       if (request.method() === 'POST' && path.startsWith('/api/extractions/' + id + '/durable/')) writes.push(path)
     })
-    await page.getByRole('button', { name: 'Show the latest results', exact: true }).press('Enter')
-    await expect(table).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'More result actions', exact: true })).toBeFocused()
+    // The workspace reopens the producing source before leaving the saved
+    // cut. Hold the response so a fast local server cannot hide lost focus.
+    const release = Promise.withResolvers<void>()
+    let reopening = false
+    await page.route(url => url.pathname.endsWith('/reopen') && url.searchParams.get('extractionId') === id
+      && !url.searchParams.has('snapshotVersion'), async route => {
+      reopening = true
+      await release.promise
+      await route.fallback()
+    })
+    const actions = page.getByRole('button', { name: 'More result actions', exact: true })
+    const spinner = page.getByRole('status', { name: 'Opening Source Document' })
+    try {
+      await page.getByRole('button', { name: 'Show the latest results', exact: true }).press('Enter')
+      await expect.poll(() => reopening).toBe(true)
+      await expect(spinner).toBeVisible()
+      await expect(table).toHaveCount(0)
+      await expect(actions).toBeFocused()
+    } finally {
+      release.resolve()
+    }
+    await expect(spinner).toBeHidden()
+    await expect(actions).toBeFocused()
     await page.getByRole('region', { name: 'Check first' })
       .getByRole('button', { name: /^To check measurements › #1 › baseline 22/ }).click()
     await expect(approved).toHaveCount(3)

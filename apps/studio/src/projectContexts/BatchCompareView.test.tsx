@@ -244,7 +244,8 @@ describe('BatchCompareView', () => {
 
   it('defaults to the two comparable batches and strikes only changed references', async () => {
     const baseline = makeBatch('earlier', 'rev-3', 3, '2026-12-01T10:00:00Z', ['doc-1'])
-    const target = makeBatch('later', 'rev-3', 3, '2026-12-05T10:00:00Z', ['doc-1'])
+    // The API returns the latest admission first even when the clock moved back.
+    const target = makeBatch('later', 'rev-3', 3, '2026-11-30T10:00:00Z', ['doc-1'])
     const latest = makeBatch('failed', 'rev-3', 3, '2026-12-06T10:00:00Z', ['doc-1'])
     latest.members[0]!.executionStatus = 'FAILED'
     latest.members[0]!.reviewable = false
@@ -257,7 +258,7 @@ describe('BatchCompareView', () => {
     const { container } = render(
       <BatchCompareView
         projectContextId="proj-1"
-        batches={[baseline, latest, target]}
+        batches={[latest, target, baseline]}
         documentName={(id) => id}
         onBack={() => {}}
         onCompareDocument={() => {}}

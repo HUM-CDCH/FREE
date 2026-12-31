@@ -11,6 +11,14 @@ export type TemplateJob = {
   reviewed: boolean
 }
 
+/** Use the same member classification for the directory, project and Stop.
+ * A failed member is finished for this round, with Retry still available. */
+export function batchMemberState(state: unknown, intent: unknown) {
+  if (state === 'complete' || state === 'stopped' || state === 'failed') return 'finished'
+  if (intent === 'STOP') return 'stopping'
+  return intent === 'RUN' && (state === 'running' || state === 'queued') ? 'working' : 'paused'
+}
+
 export function phaseOf(
   sourceDocumentCount: number,
   hasSchema: boolean,

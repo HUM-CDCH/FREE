@@ -183,15 +183,19 @@ Open any PDF to work in the same docked right rail as the web Studio:
   correction proposal generation) are cancellable mid-flight; once you apply a
   proposed correction batch, saving completes for the accepted values with
   **Discard** disabled until the save finishes.
-- **Resume template work**. Reopen the same PDF revision and template to
-  review the latest pending edit. A finished generation can also be saved
-  on reopening if the editor is still on its original, unchanged revision
-  or the first template has yet to be created. **Discard** retires the
-  selected proposal and earlier finished edits on that base. Keeping your
-  notes dismisses just the selected regeneration. **Stop** leaves a request
-  that has already finished intact. Clearing the project's chat removes
-  its pending template work.
+- **Resume template work**. Reopen the template on any PDF in this
+  project to review the latest pending edit. A request that used a PDF
+  still refers to its original reading. Deleting that PDF removes the
+  pending work tied to it. A finished generation can be saved on its
+  original, unchanged revision or when the first template has yet to
+  be created. **Discard** retires the selected proposal and earlier
+  finished edits on that base. Keeping your notes dismisses just the
+  selected regeneration. **Stop** leaves a finished request intact.
   After a restart, unfinished model calls require a new request.
+- **Clear conversation**. Finish or stop active chat and template
+  requests first. Confirming removes the project's conversation and
+  pending template work, including any generations awaiting recovery.
+  Saved templates, extractions and reviews stay in the project.
 - **Suggest common fields from PDFs**. Select 1–50 PDFs in the batch panel.
   **Suggest common fields** sends their text directly to the assigned model.
   Desktop reads each document in windows, combines its fields, then asks
@@ -454,8 +458,12 @@ the verified ZIP and the partial files left by a crash.
 FREE stores an independent PDF copy. Reading, reviewing and exporting existing
 results need no weights or network. For offline extraction, supply a local
 OpenAI-compatible model and select its loopback endpoint. No extraction model
-is bundled. Open the project page and choose **Run extraction** after approving
-the template to run a batch over the remaining PDFs. Each document has
+is bundled. After approving the template, open the project page and choose
+**Extract N documents** or **Select first 50** to review the pending PDFs
+before starting a batch. You can start another batch on the same PDFs. In
+chat, **Stop batch extraction** targets the opened batch, or the newest
+working batch of the active template when none is selected. If all open
+batches are paused, it targets the newest paused batch. Each document has
 independent pause, stop and resume controls. Pause waits for pending answers.
 Stop is permanent. Open **Local archive** and choose **Quit FREE** to suspend
 active work and close the application.

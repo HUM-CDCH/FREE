@@ -63,6 +63,13 @@ test('garbage collection reads the scopes, revision references and package refer
     parserVersion: '1',
   })
   const schema = await orm.ExtractionSchema.create({ projectContextId: project.id, name: 'Schema' })
+  const definition = await orm.SchemaRevision.create({
+    extractionSchemaId: schema.id, revisionNumber: 1, origin: 'RESEARCHER_EDIT', schemaTree: [],
+  })
+  const extraction = await orm.Extraction.create({
+    sourceDocumentId: document.id, schemaRevisionId: definition.id, sourceRepresentationRevisionId: revision.id,
+    strategy: 'ARTICLE', requestedSettings: {},
+  })
   const suggestion = await orm.BatchSchemaSuggestion.create({
     projectContextId: project.id,
     selectionKey: `garbage-references-${randomUUID()}`,
@@ -76,6 +83,7 @@ test('garbage collection reads the scopes, revision references and package refer
     sourceDocumentIds: [document.id, randomUUID()],
     sourceRepresentationRevisionIds: [revision.id, randomUUID()],
     extractionSchemaIds: [schema.id, randomUUID()],
+    extractionIds: [extraction.id, randomUUID()],
     batchSchemaSuggestionIds: [suggestion.id, randomUUID()],
   }
 
@@ -85,6 +93,7 @@ test('garbage collection reads the scopes, revision references and package refer
     assert.deepEqual([...snapshot.sourceDocuments], [document.id])
     assert.deepEqual([...snapshot.sourceRepresentationRevisions], [revision.id])
     assert.deepEqual([...snapshot.extractionSchemas], [schema.id])
+    assert.deepEqual([...snapshot.extractions], [extraction.id])
     assert.deepEqual([...snapshot.suggestions.keys()], [suggestion.id])
     assert.deepEqual(snapshot.suggestions.get(suggestion.id), { attempt: 2, settled: true })
   })
@@ -111,6 +120,14 @@ test('garbage collection reads the scopes, revision references and package refer
     assert.deepEqual([...(await references.referencedPackages([seededPackage, otherPackage]))], [seededPackage])
     assert.equal(await references.packageIsReferenced(seededPackage), true)
     assert.equal(await references.packageIsReferenced(otherPackage), false)
+  })
+
+  await t.test('deleting the template retires correction scopes even though the PDF survives', async () => {
+    await orm.ExtractionSchema.where({ id: schema.id }).delete()
+    const snapshot = await references.scopes(seededIds)
+    assert.equal(snapshot.extractions.size, 0)
+    assert.deepEqual([...snapshot.sourceDocuments], [document.id])
+    assert.deepEqual([...snapshot.sourceRepresentationRevisions], [revision.id])
   })
 
   await t.test('after the project is deleted, none of its scopes exist', async () => {

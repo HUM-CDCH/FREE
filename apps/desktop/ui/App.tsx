@@ -49,6 +49,7 @@ import {
   currentRouteEntry,
   goBack,
   goForward,
+  guideBatchId,
   isLeavingDocumentRoute,
   pruneDeletedDocument,
   pruneDeletedProject,
@@ -1646,7 +1647,8 @@ function Board({
         currentSourceRevisionId: source.id,
       })
     : undefined
-  const job = jobId ? jobs.find(j => j.id === jobId) : latest
+  const job = jobId ? jobs.find(j => j.id === jobId && j.documentId === documentId) : latest
+  const roundId = guideBatchId(route, job)
   useEffect(() => {
     const pending = pendingAdmittedJobRef.current
     if (!pending) return
@@ -2157,7 +2159,7 @@ function Board({
           selectedSchemaId={selectedSchemaId}
           onSelectSchema={selectSchema}
           job={job}
-          latestJob={latest}
+          latestJob={roundId === undefined ? undefined : latest}
           selection={selection}
           onSelectEvidence={handleSelectEvidence}
           onCompareEvidence={handleCompareEvidence}
@@ -2173,7 +2175,8 @@ function Board({
             setPinnedRestartJob(pinnedId ? { documentId: source.documentId, jobId: pinnedId } : null)
           }
           onOpenDocument={target => onNavigate(reviewDocumentRoute(projectId, target), false, 'results')}
-          roundId={route.kind === 'document' ? route.fromBatchExtractionId : undefined}
+          roundId={roundId}
+          openingExtraction={roundId === undefined}
           pickDocuments={() => importFiles()}
           uploading={ingestions.some(row => row.status === 'queued' || row.status === 'parsing')}
           onOpenProject={() => onNavigate({ kind: 'project', projectContextId: projectId, tab: 'sources' })}

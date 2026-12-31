@@ -130,6 +130,7 @@ const summary = z.object({
   documentId: uuid.nullable(),
   extractionSchemaId: uuid.nullable(),
   resultSchemaRevisionId: uuid.nullable(),
+  batchTemplate: z.object({ extractionSchemaId: uuid, schemaRevisionId: uuid }).optional(),
   templateChanges: z.array(z.object({ from: version, extractionSchemaId: uuid })).optional(),
   schemaRevisionNumber: version.nullable(),
   schemaRecordScope: recordScopeSchema.nullable(),
@@ -560,6 +561,8 @@ function asSavedCorrection(value: unknown): CorrectableValue['correction'] {
   }
 }
 
+type ConversationScope = { projectId: string; documentIds: readonly string[] }
+
 export class Workspace {
   private readonly definitions: DefinitionStore
   private readonly chat: ProjectChatStore
@@ -570,7 +573,7 @@ export class Workspace {
   private readonly suggestionOperations = new Map<string, string>()
   private readonly ingestions: IngestionQueue
   private readonly assistant: SchemaAssistant
-  private readonly activeOps = new Map<string, AbortController>()
+  private readonly activeOps = new Map<string, { controller: AbortController; conversation?: ConversationScope }>()
   private readonly correctionPins = new Map<
     string,
     {
@@ -1050,20 +1053,38 @@ export class Workspace {
 
   private abortActiveOps() {
     this.clearPins()
-    for (const controller of this.activeOps.values()) controller.abort()
+    for (const { controller } of this.activeOps.values()) controller.abort()
+  }
+
+  private abortConversation(projectId: string, documentId?: string) {
+    for (const { controller, conversation } of this.activeOps.values()) {
+      if (conversation?.projectId === projectId && (!documentId || conversation.documentIds.includes(documentId))) controller.abort()
+    }
+  }
+
+  private runConversation<T>(
+    { projectId, operationId }: { projectId: string; operationId: string },
+    documentIds: readonly string[], fn: (signal: AbortSignal) => Promise<T>,
+  ) {
+    for (const id of documentIds) this.q.assertDocumentAvailable(id)
+    return this.runOperation(operationId, fn, { conversation: { projectId, documentIds } })
   }
 
   private async runOperation<T>(
-    operationId: string, fn: (signal: AbortSignal) => Promise<T>, timeoutMs = this.operationTimeoutMs,
+    operationId: string, fn: (signal: AbortSignal) => Promise<T>,
+    { timeoutMs = this.operationTimeoutMs, conversation }: { timeoutMs?: number; conversation?: ConversationScope } = {},
   ): Promise<T> {
     if (this.activeOps.has(operationId)) throw Error('invalid_request')
     const controller = new AbortController()
     const timeout = AbortSignal.timeout(timeoutMs)
     const signals = [controller.signal, timeout, ...(this.shutdown ? [this.shutdown] : [])]
     const signal = AbortSignal.any(signals)
-    this.activeOps.set(operationId, controller)
+    this.activeOps.set(operationId, { controller, conversation })
     try {
-      return await fn(signal)
+      const result = await fn(signal)
+      // A provider can ignore Stop. Never return an answer after its document was removed.
+      if (conversation && controller.signal.aborted) throw Error('cancelled')
+      return result
     } catch (error) {
       if (timeout.aborted && !controller.signal.aborted && !this.shutdown?.aborted) {
         if (error instanceof Error && (error.message === 'cancelled' || error.name === 'AbortError' || error.name === 'TimeoutError')) {
@@ -1081,7 +1102,7 @@ export class Workspace {
     if (s.executionStatus !== 'RUNNING') return s
     this.suggestions.fail(s, 'cancelled')
     const operationId = this.suggestionOperations.get(id)
-    if (operationId) this.activeOps.get(operationId)?.abort()
+    if (operationId) this.activeOps.get(operationId)?.controller.abort()
     return this.suggestions.get(projectId, id)
   }
 
@@ -1137,7 +1158,7 @@ export class Workspace {
       this.suggestions.complete(suggestion, {
         recordDescription: definition.recordDescription, schemaNodes: definition.schemaNodes,
       })
-    }, timeoutMs).catch(error => {
+    }, { timeoutMs }).catch(error => {
       this.suggestions.fail(suggestion, this.closing ? 'interrupted' : error)
     }).finally(() => {
       if (this.suggestionOperations.get(id) === operationId) this.suggestionOperations.delete(id)
@@ -1256,9 +1277,10 @@ export class Workspace {
 
   private assertProjectSource(projectId: string, sourceRevisionId: string) {
     const owned = this.q.db.prepare(
-      'SELECT 1 FROM source_revision s JOIN document d ON d.id=s.documentId WHERE s.id=? AND d.projectId=?'
+      'SELECT d.id FROM source_revision s JOIN document d ON d.id=s.documentId WHERE s.id=? AND d.projectId=?'
     ).get(sourceRevisionId, projectId)
     if (!owned) throw Error('invalid_source')
+    return String(owned.id)
   }
 
   private readPreferences(inventory: ComponentInventory[]): WorkspacePreferences {
@@ -1550,6 +1572,7 @@ export class Workspace {
     }
     const jobs = projectId ? q.db.prepare(`
       SELECT j.id,r.documentId,sr.extractionSchemaId,sr.id AS resultSchemaRevisionId,
+        admitted.id AS batchRevision,admitted.extractionSchemaId AS batchTemplateId,
         sr.revisionNumber AS schemaRevisionNumber,
         CASE WHEN json_extract(sr.definition,'$.recordScope') IN ('document','records')
           THEN json_extract(sr.definition,'$.recordScope') ELSE NULL END AS schemaRecordScope,
@@ -1565,6 +1588,8 @@ export class Workspace {
       LEFT JOIN selection produced ON produced.job=published.job AND produced.id=published.selection
       LEFT JOIN schema_revision sr ON sr.id=json_extract(coalesce(produced.inputs, s.inputs),'$.schemaRevisionId')
       LEFT JOIN extraction_schema es ON es.id=sr.extractionSchemaId
+      LEFT JOIN selection original ON original.job=j.id AND original.ordinal=1
+      LEFT JOIN schema_revision admitted ON admitted.id=original.inputs->>'schemaRevisionId'
       WHERE j.project=? ORDER BY j.rowid DESC`).all(projectId)
       .map(row => {
         const rawInputs = JSON.parse(String(row.inputs)) as Record<string, unknown>
@@ -1579,6 +1604,8 @@ export class Workspace {
         const versions = changes.get(String(row.id))
         return summary.parse({
           ...(versions && versions.length > 1 ? { templateChanges: versions } : {}),
+          ...(row.batchRevision && (rawInputs.mode === 'sample' || rawInputs.mode === 'batch' || rawInputs.batchId)
+            ? { batchTemplate: { extractionSchemaId: row.batchTemplateId, schemaRevisionId: row.batchRevision } } : {}),
           ...row, reviewed: reviewedSchemaRevisionId !== undefined,
           completedSchemaRevisionIds: completedJobs.get(String(row.id)) ?? [],
           reviewedSchemaRevisionId: reviewedSchemaRevisionId ?? null, inputs: normalizedInputs,
@@ -1674,7 +1701,9 @@ export class Workspace {
       }
       case 'cancelOperation': {
         const { operationId } = z.strictObject({ operationId: uuid }).parse(params)
-        this.activeOps.get(operationId)?.abort()
+        const op = this.activeOps.get(operationId)
+        op?.controller.abort()
+        if (op?.conversation) this.schemaOperations.cancel(op.conversation.projectId, operationId)
         return null
       }
       case 'cancelExit':
@@ -1894,6 +1923,9 @@ export class Workspace {
       case 'clearProjectChat': {
         const { projectId } = z.strictObject({ projectId: uuid }).parse(params)
         return this.q.write(() => {
+          if ([...this.activeOps.values()].some(op => op.conversation?.projectId === projectId && !op.controller.signal.aborted)
+            || this.q.db.prepare('SELECT 1 FROM schema_operation WHERE projectId=? AND result IS NULL LIMIT 1').get(projectId))
+            throw Error('project_busy')
           this.chat.clear(projectId)
           this.q.db.prepare('DELETE FROM schema_operation WHERE projectId=?').run(projectId)
         })
@@ -1911,7 +1943,7 @@ export class Workspace {
         }).parse(params)
         this.assertProjectSource(p.projectId, p.sourceRevisionId)
         const running = this.schemaOperations.remove(p, p.workflowId)
-        if (running) this.activeOps.get(running)?.abort()
+        if (running) this.activeOps.get(running)?.controller.abort()
         return null
       }
       case 'listSchemaSuggestions': {
@@ -1934,7 +1966,7 @@ export class Workspace {
       case 'generateSchema': {
         const p = generateSchemaParams.parse(params)
         this.assertProject(p.projectId)
-        for (const sourceId of p.sourceRevisionIds) this.assertProjectSource(p.projectId, sourceId)
+        const documentIds = p.sourceRevisionIds.map(sourceId => this.assertProjectSource(p.projectId, sourceId))
         const liveSchemaTarget = connections.effective('schema')
         const liveExtractTarget = connections.effective('extract')
         if (p.expectedTarget !== undefined && !isDeepStrictEqual(liveSchemaTarget ?? null, p.expectedTarget)) {
@@ -2030,7 +2062,7 @@ export class Workspace {
             signal,
           )
         }
-        return this.runOperation(p.operationId, signal => this.schemaOperations.track(
+        return this.runConversation(p, documentIds, signal => this.schemaOperations.track(
           p.sourceRevisionIds.length === 1 ? {
             projectId: p.projectId, sourceRevisionId: p.sourceRevisionIds[0], baseRevisionId: recoveryBase,
             operationId: p.operationId, kind: 'generation',
@@ -2044,7 +2076,7 @@ export class Workspace {
       case 'schemaChat': {
         const p = schemaChatParams.parse(params)
         this.assertProject(p.projectId)
-        if (p.activeSourceRevisionId) this.assertProjectSource(p.projectId, p.activeSourceRevisionId)
+        const documentIds = p.activeSourceRevisionId ? [this.assertProjectSource(p.projectId, p.activeSourceRevisionId)] : []
         const liveChatTarget = connections.effective('chat')
         const liveSchemaTarget = connections.effective('schema')
         const liveExtractTarget = connections.effective('extract')
@@ -2086,7 +2118,7 @@ export class Workspace {
         const preReasoningConfig = liveReasoningTarget?.credential === 'session' ? connections.snapshotConfig(liveReasoningTarget) : undefined
         const expectedCodexAuthEpoch = connections.getCodexAuthEpoch()
         const currentSchema = p.currentSchema == null ? null : parseDraft(p.currentSchema)
-        return this.runOperation(p.operationId, async signal => {
+        return this.runConversation(p, documentIds, async signal => {
           if (await this.containsSecretInAssistantPayload({ text: p.message, history: p.history, offer: p.offer, definition: currentSchema })) {
             throw Error('secret_in_message')
           }
@@ -2138,7 +2170,7 @@ export class Workspace {
       case 'editSchema': {
         const p = editSchemaParams.parse(params)
         this.assertProject(p.projectId)
-        if (p.activeSourceRevisionId) this.assertProjectSource(p.projectId, p.activeSourceRevisionId)
+        const documentIds = p.activeSourceRevisionId ? [this.assertProjectSource(p.projectId, p.activeSourceRevisionId)] : []
         const liveChatTarget = connections.effective('chat')
         const liveSchemaTarget = connections.effective('schema')
         const liveExtractTarget = connections.effective('extract')
@@ -2268,7 +2300,7 @@ export class Workspace {
             signal,
           )
         }
-        return this.runOperation(p.operationId, signal => this.schemaOperations.track(
+        return this.runConversation(p, documentIds, signal => this.schemaOperations.track(
           p.activeSourceRevisionId && p.baseRevisionId ? {
             projectId: p.projectId, sourceRevisionId: p.activeSourceRevisionId, baseRevisionId: p.baseRevisionId,
             operationId: p.operationId, kind: 'proposal',
@@ -2354,7 +2386,8 @@ export class Workspace {
         if (snapVersion <= 0 || snapVersion > job.version) throw Error('unknown_extraction')
         try { reviews.read(p.extractionId, snapVersion) }
         catch { throw Error('unknown_extraction') }
-        return this.runOperation(p.operationId, async signal => {
+        const documentIds = [this.assertProjectSource(p.projectId, job.inputs.sourceRevisionId)]
+        return this.runConversation(p, documentIds, async signal => {
           if (await this.containsSecretInAssistantPayload({ text: p.instruction, history: p.history })) {
             throw Error('secret_in_message')
           }
@@ -2972,9 +3005,10 @@ export class Workspace {
       case 'deleteProject': {
         const projectId = byId.parse(params).id
         if (engine.isProjectActive(projectId) || this.suggestions.busy(projectId)) throw Error('project_busy')
-        const deleted = library.delete(projectId)
-        engine.pruneAdmissionPins()
-        return deleted
+        return library.delete(projectId, () => {
+          this.abortConversation(projectId)
+          engine.pruneAdmissionPins()
+        })
       }
       case 'deleteSourceDocument': {
         const { projectId, sourceDocumentId, stopExtractions } = sourceDocumentRefParams
@@ -2987,8 +3021,10 @@ export class Workspace {
           }
           if (engine.isDocumentActive(sourceDocumentId) || this.suggestions.busy(projectId, sourceDocumentId))
             throw Error('document_busy')
-          library.deleteSourceDocument(projectId, sourceDocumentId, scope)
-          engine.pruneAdmissionPins()
+          library.deleteSourceDocument(projectId, sourceDocumentId, scope, () => {
+            this.abortConversation(projectId, sourceDocumentId)
+            engine.pruneAdmissionPins()
+          })
           return null
         })
       }

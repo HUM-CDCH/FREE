@@ -27,7 +27,6 @@ export function exportableResults(project: ExportableProject): Map<string, Expor
     return results
   }
   const newestFirst = (project.batches ?? []).filter((batch) => batch.schemaRevisionId === revisionId)
-    .toSorted((left, right) => right.createdAt.localeCompare(left.createdAt))
   for (const batch of newestFirst)
     for (const { currentReview, ...member } of batch.members)
       if (!results.has(member.sourceDocumentId) && currentReview)

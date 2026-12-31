@@ -2,7 +2,7 @@ import { RETIRED_NATIVE_PLACEHOLDER } from 'extraction/value-disagreement'
 import { completedResultReader, completedRevisionsSql, liveDecisionRevision, liveSavedRevision } from './durable-helpers.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import type { ProjectContextActivityEvent, ProjectContextActivitySummary } from '../../studio/src/projectContexts/transport.ts'
-import { phaseOf, summaryForHead, templateMetrics, type SchemaStatusSummary, type TemplateJob } from './template-progress.ts'
+import { batchMemberState, phaseOf, summaryForHead, templateMetrics, type SchemaStatusSummary, type TemplateJob } from './template-progress.ts'
 import { displayName } from './library.ts'
 
 type BaseSummary = Omit<ProjectContextActivitySummary, 'lastActivityAt'>
@@ -77,6 +77,7 @@ export function directory(db: DatabaseSync, openProjectId?: string) {
     project,
     batches: new Map<string, { active: boolean; progress: Batch }>(),
     activeBatchIds: new Map<string, string>(),
+    pausedBatchIds: new Map<string, string>(),
     extracted: new Map<string, number>(),
     heads: [] as SchemaHead[],
     reviewedSchemaIds: new Set<string>(),
@@ -188,7 +189,7 @@ export function directory(db: DatabaseSync, openProjectId?: string) {
     SELECT j.id,j.project,j.source,j.state,j.intent,j.version,j.createdAt,r.documentId,
       ${hasReviews ? '(SELECT max(createdAt) FROM finalization WHERE job=j.id)' : 'NULL'} AS reviewedAt,
       s.inputs->>'mode' AS mode,s.inputs->>'schemaRevisionId' AS schemaId,s.inputs->>'batchId' AS batchId,
-      sr.extractionSchemaId AS extractionSchemaId,
+      sr.extractionSchemaId AS extractionSchemaId, admitted.extractionSchemaId AS batchSchemaId,
       ${completedRevisionsSql} AS completedRevisions,
       ${reviewedExpr}
     FROM job j
@@ -196,6 +197,8 @@ export function directory(db: DatabaseSync, openProjectId?: string) {
     JOIN selection s ON s.job=j.id AND s.id=coalesce(c.selection,j.selection)
     LEFT JOIN source_revision r ON r.id=j.source
     LEFT JOIN schema_revision sr ON sr.id=s.inputs->>'schemaRevisionId'
+    LEFT JOIN selection original ON original.job=j.id AND original.ordinal=1
+    LEFT JOIN schema_revision admitted ON admitted.id=original.inputs->>'schemaRevisionId'
     ORDER BY j.rowid DESC`)
   const pilot = hasReviews ? db.prepare(`SELECT ${liveSavedRevision} AS revision FROM job j WHERE j.id=?`) : null
   const completedResults = completedResultReader(db, hasReviews)
@@ -208,7 +211,6 @@ export function directory(db: DatabaseSync, openProjectId?: string) {
     const entry = index.get(String(job.project))
     if (!entry) continue
     const { project, batches, reviewedSchemaIds } = entry
-    const complete = job.state === 'complete'
     if (job.mode === 'batch' || job.mode === 'sample' || job.batchId != null) {
       const hasExplicitBatchId = typeof job.batchId === 'string' && job.batchId.length > 0
       const id = hasExplicitBatchId ? String(job.batchId) : String(job.id)
@@ -221,11 +223,14 @@ export function directory(db: DatabaseSync, openProjectId?: string) {
         },
       }
       batch.progress.memberCount++
-      if (complete) batch.progress.completedMemberCount++
-      if (job.intent === 'RUN' && (job.state === 'running' || job.state === 'queued')) {
-        batch.active = true
-        const template = String(job.extractionSchemaId)
-        if (!entry.activeBatchIds.has(template)) entry.activeBatchIds.set(template, id)
+      const state = batchMemberState(job.state, job.intent)
+      if (state === 'finished') batch.progress.completedMemberCount++
+      if (state === 'working' || state === 'paused') {
+        if (state === 'working') batch.active = true
+        const ids = state === 'working' ? entry.activeBatchIds : entry.pausedBatchIds
+        // Changing inputs can move the result, but never the original batch.
+        const template = String(job.batchSchemaId ?? job.extractionSchemaId)
+        if (!ids.has(template)) ids.set(template, id)
       }
       batches.set(id, batch)
     }
@@ -278,7 +283,7 @@ export function directory(db: DatabaseSync, openProjectId?: string) {
     }
   }
 
-  for (const { project, batches, activeBatchIds, extracted, heads, reviewedSchemaIds, docIds } of index.values()) {
+  for (const { project, batches, activeBatchIds, pausedBatchIds, extracted, heads, reviewedSchemaIds, docIds } of index.values()) {
     const { summary } = project
 
     const schemaSummaries: SchemaStatusSummary[] = heads.map(head => {
@@ -309,8 +314,11 @@ export function directory(db: DatabaseSync, openProjectId?: string) {
     const chosen = schemaSummaries.find(status => status.extractionSchemaId === selected.get(project.id)) ?? schemaSummaries[0]
     if (chosen) {
       summary.extractionCount = extracted.get(chosen.extractionSchemaId) ?? 0
-      const active = activeBatchIds.get(chosen.extractionSchemaId)
-      summary.runningBatch = active ? batches.get(active)?.progress ?? null : null
+      const id = activeBatchIds.get(chosen.extractionSchemaId) ?? pausedBatchIds.get(chosen.extractionSchemaId)
+      const batch = id && batches.get(id)
+      summary.runningBatch = batch ? {
+        ...batch.progress, ...(!batch.active && { estimateBasis: 'paused' as const, estimatedCompletionAt: null }),
+      } : null
       Object.assign(summary, summaryForHead(chosen))
     } else {
       summary.defaultExtractionSchemaId = null

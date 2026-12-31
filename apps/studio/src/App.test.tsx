@@ -412,8 +412,16 @@ describe('reopened Source Document workspace', () => {
     /** The workspace in its project, with the project's Batch Extractions and every batch it opens recorded. */
     async function renderInProject(projectSummary: ReturnType<typeof summary>, batches: ReturnType<typeof batch>[], overrides: Partial<DocumentWorkspaceProps> = {}, replay = false) {
       const opened: Array<Record<string, unknown>> = []
+      const stopped: string[] = []
       vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
         const url = String(input)
+        const working = batches.flatMap(round => round.members).find(item =>
+          item.executionStatus === 'RUNNING' && url.startsWith(`/api/extractions/${item.extractionId}/durable`))
+        if (working && url.endsWith('/control') && init?.method === 'POST') {
+          if (JSON.parse(String(init.body)).action === 'stop') stopped.push(working.extractionId)
+          return Promise.resolve(Response.json({ controlVersion: 2, status: 'STOPPED', pendingResume: false }))
+        }
+        if (working) return Promise.resolve(durableRead(url, 'RUNNING')!)
         if (url === '/api/batch-extractions' && init?.method === 'POST') {
           const body = JSON.parse(String(init.body)) as { sourceDocumentIds: string[] }
           opened.push(body)
@@ -429,8 +437,33 @@ describe('reopened Source Document workspace', () => {
       render(<DocumentWorkspace {...reopened} persistedExtraction={null} sourceDocumentId={here} onNavigate={onNavigate}
         project={{ summary: projectSummary, documents, roundId: null, refresh }} {...overrides} />)
       await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-      return { opened, onNavigate, refresh }
+      return { opened, onNavigate, refresh, stopped }
     }
+
+    it.each(['other batch', 'standalone'])('keeps the Back link out of Stop after opening a different result (%s)', async kind => {
+      const active = (suffix: string, doc: string) => {
+        const queued = { ...member(doc), executionStatus: 'RUNNING', completed: false, reviewable: false }
+        const visible = { ...member(here), extractionId: `51000000-0000-4000-8006-0000000000${suffix}` }
+        return { ...batch([visible, queued], true), executionStatus: 'RUNNING',
+          batchExtractionId: `51000000-0000-4000-8007-0000000000${suffix}` }
+      }
+      const origin = active('11', others[0]!)
+      const selected = active('22', others[1]!)
+      const lead = active('33', others[2]!)
+      const attempt = { ...reopened.persistedExtraction!,
+        extractionId: kind === 'standalone' ? member(here).extractionId : selected.members[0]!.extractionId,
+        batchExtractionId: kind === 'standalone' ? null : selected.batchExtractionId }
+      const running = summary({ runningBatch: { memberCount: 2, completedMemberCount: 1, batchExtractionId: lead.batchExtractionId } })
+      const { stopped } = await renderInProject(running, [origin, selected, lead], {
+        project: { summary: running, documents, roundId: origin.batchExtractionId, refresh: vi.fn() },
+        routeExtractionId: attempt.extractionId, persistedExtraction: attempt,
+      })
+      // A standalone result follows the project as if opened from its own link.
+      const expected = kind === 'standalone' ? lead : selected
+      const step = await screen.findByRole('region', { name: 'Batch extraction' })
+      fireEvent.click(await within(step).findByRole('button', { name: 'Stop batch extraction' }))
+      await waitFor(() => expect(stopped).toEqual([expected.members[1]!.extractionId]))
+    })
 
     it('pilots the template on the ticked documents from the chat, then opens the first to review', async () => {
       const { opened, onNavigate, refresh } = await renderInProject(summary(), [], { fromSchemaBuilder: true })

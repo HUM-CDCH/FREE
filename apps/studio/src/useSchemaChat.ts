@@ -162,7 +162,7 @@ export type SchemaChat = {
   readonly asking: string | null
   readonly askError: string | null
   readonly proposalReview: SchemaProposalReview
-  readonly recovery: ReturnType<typeof useModelOperationRecovery>
+  readonly recovery: Pick<ReturnType<typeof useModelOperationRecovery>, 'running' | 'stop'>
   /** The researcher's open or collapse of the conversation; null keeps the host's default. */
   /** Some of the conversation could not be saved with the project yet. */
   readonly unsaved: boolean
@@ -553,7 +553,8 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     },
     [resetInstructions, resetProposal],
   )
-  const clearConversation = useCallback(async () => {
+  const { whileClearing } = recovery
+  const clearConversation = useCallback(() => whileClearing(async () => {
     await clearLog()
     askAbortRef.current?.abort()
     askAbortRef.current = null
@@ -565,7 +566,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     shownDocument.current = null
     entryMsgByIdRef.current.clear()
     repairedDocMarkersRef.current.clear()
-  }, [clearLog, reset])
+  }), [clearLog, reset, whileClearing])
   // A wholesale replacement of the draft ends any request and proposal made on the one it replaced.
   const replacementVersion = useSyncExternalStore(schema.subscribe, () => schema.snapshot().replacementVersion)
   const observedReplacementVersion = useRef(replacementVersion)

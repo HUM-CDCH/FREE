@@ -1,6 +1,50 @@
 import type { ProposedSchemaEdit } from '../shared/schemaEdit.contract'
-import type { ModelOperation } from '../shared/modelOperation.contract'
+import { MODEL_OPERATION_PAGE_SIZE, type ModelOperation } from '../shared/modelOperation.contract'
 import type { SchemaEditorSnapshot } from './currentSchemaRevision'
+
+type Admission = Pick<ModelOperation, 'workflowId' | 'baseSchemaRevisionId'>
+
+/** Remember only choices offered during this template visit, across PDF changes and failed Clears. */
+export function createRecoveryChoices() {
+  const superseded = new Set<string>()
+  const incomplete = new Map<string | null, { workflowId: string; newer: Set<string> }>()
+  let order: Admission[] = []
+
+  function compare() {
+    // The listing is newest first. Only the server's admission order is reliable across clock changes.
+    for (const [base, { workflowId, newer }] of incomplete) {
+      const index = order.findIndex(item => item.workflowId === workflowId)
+      if (index >= 0) {
+        for (const earlier of order.slice(index + 1)) {
+          if (earlier.baseSchemaRevisionId === base) superseded.add(earlier.workflowId)
+        }
+        // Once all earlier IDs are known, new requests can appear freely on this base.
+        if (order.length < MODEL_OPERATION_PAGE_SIZE) incomplete.delete(base)
+      }
+      // A discarded choice may have fallen off the page. A row ahead of a known newer
+      // request is newer too. Defer the others without treating them as choices.
+      const boundary = index >= 0 ? index : order.findLastIndex(item => newer.has(item.workflowId))
+      if (boundary > 0) for (const item of order.slice(0, boundary)) newer.add(item.workflowId)
+    }
+  }
+
+  return {
+    observe(listed: readonly Admission[]) {
+      order = listed.map(({ workflowId, baseSchemaRevisionId }) => ({ workflowId, baseSchemaRevisionId }))
+      compare()
+    },
+    rememberChoice({ workflowId, baseSchemaRevisionId }: Admission) {
+      if (superseded.has(workflowId)) return
+      superseded.add(workflowId)
+      incomplete.set(baseSchemaRevisionId, { workflowId, newer: new Set() })
+      compare()
+    },
+    canRestore({ workflowId, baseSchemaRevisionId }: Admission) {
+      const choice = incomplete.get(baseSchemaRevisionId)
+      return !superseded.has(workflowId) && (!choice || choice.newer.has(workflowId))
+    },
+  }
+}
 
 export type RecoveryView = Readonly<{
   /** The acknowledged revision when the draft is clean on it; null while dirty, unsaved, recovered or local. */
@@ -23,7 +67,7 @@ export function recoveryView(snapshot: SchemaEditorSnapshot, busy: boolean): Rec
   return {
     cleanCurrentRevisionId: clean ? save.acknowledged.schemaRevisionId : null,
     noSchemaYet: snapshot.extractionSchemaId === null && snapshot.draft === null,
-    busy: busy || snapshot.generating || snapshot.historicalPreview !== null || Boolean(snapshot.useBlockedReason),
+    busy: busy || snapshot.generating || !!snapshot.restoringGeneration || snapshot.historicalPreview !== null || Boolean(snapshot.useBlockedReason),
   }
 }
 

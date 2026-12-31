@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { test } from 'node:test'
-import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import { Client } from 'pg'
 import { migrationDirectories } from './migration-snapshots.js'
-import { CATALOG_TREE, migrate, provisionDatabase, seedExtraction, seedResearchPins } from './postgres-fixture.js'
+import { CATALOG_TREE, migrate, migrateBefore, provisionDatabase, seedExtraction, seedResearchPins } from './postgres-fixture.js'
 
 const MIGRATION = '20261121T1855_unified_defaults_12'
 
@@ -17,19 +15,8 @@ test('stored Unified Catalog pins move from defaults 11 to 12, what a run record
   const client = new Client({ connectionString: target.url })
   t.after(async () => { await client.end(); await target.drop() })
   // The release before this migration: the same contract, without the migration and its data invariant.
-  const previous = mkdtempSync(resolve(tmpdir(), 'free-previous-release-'))
-  const packageRoot = resolve(import.meta.dirname, '..')
-  t.after(() => rmSync(previous, { recursive: true }))
-  for (const name of ['prisma-next.config.ts', 'src/prisma', 'migrations'])
-    cpSync(resolve(packageRoot, name), resolve(previous, name), { recursive: true })
-  symlinkSync(resolve(packageRoot, 'node_modules'), resolve(previous, 'node_modules'), 'junction')
-  rmSync(resolve(previous, 'migrations/app', MIGRATION), { recursive: true })
-  const migrations = resolve(packageRoot, 'migrations/app')
-  const invariants = migrationDirectories(migrations).filter(name => name < MIGRATION)
-    .flatMap(name => JSON.parse(readFileSync(resolve(migrations, name, 'migration.json'), 'utf8')).providedInvariants ?? [])
-  writeFileSync(resolve(previous, 'migrations/app/refs/db.json'),
-    JSON.stringify({ hash: JSON.parse(readFileSync(resolve(packageRoot, 'migrations/app', MIGRATION, 'migration.json'), 'utf8')).from, invariants }))
-  await migrate(target.url, 'db', previous)
+  const migrations = resolve(import.meta.dirname, '../migrations/app')
+  await migrateBefore(target.url, MIGRATION)
   await client.connect()
   const pins = await seedResearchPins(client)
 

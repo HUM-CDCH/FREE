@@ -147,6 +147,18 @@ test('kei-not-ready errors are a missing table or schema, a starting or restarti
   )
 })
 
+test('a clock correction cannot end a poll early or change the epoch used for a missing cancellation timestamp', async t => {
+  let wall = 1_700_000_000_000
+  t.mock.method(Date, 'now', () => (wall += 3_600_000))
+  const output = fixture('convert.output.ok')
+  const finishing = fakeClient([{ status: 'PENDING' }, { status: 'SUCCESS', output }])
+  const poll = handoff.createKeiHandoff(finishing.client, { pollIntervalMs: 1 })
+  assert.deepEqual(await poll.poll('kei-convert:x'), { state: 'SUCCESS', output })
+  const expired = fakeClient([{ status: 'CANCELLED', deadlineEpochMS: 1_600_000_000_000 }])
+  assert.deepEqual(await handoff.createKeiHandoff(expired.client).poll('kei-convert:x'),
+    { state: 'CANCELLED', deadlinePassed: true })
+})
+
 test('a poll reads the child until it is terminal or its window ends, and a cancel touches only a live child', async () => {
   const output = fixture('convert.output.ok')
   const finishing = fakeClient([{ status: 'PENDING' }, { status: 'PENDING' }, { status: 'SUCCESS', output }])

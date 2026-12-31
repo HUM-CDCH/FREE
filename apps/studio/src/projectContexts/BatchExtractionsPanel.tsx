@@ -124,27 +124,27 @@ async function readBatchWindow(
       reviewTarget = page.find(needsReview)
     }
   }
+  const linkedBatchIds: string[] = []
   if (hasMore) {
-    await Promise.all([...new Set(routed)].map(async batchExtractionId => {
+    const linked = await Promise.all([...new Set(routed)].map(async batchExtractionId => {
       if (!batchExtractionId || batches.has(batchExtractionId)) return
       signal.throwIfAborted()
       const [batch] = await api.readBatchHistory(projectContextId, { batchExtractionId }, signal)
-      if (batch?.projectContextId === projectContextId && batch.batchExtractionId === batchExtractionId)
-        batches.set(batchExtractionId, batch)
+      if (batch?.projectContextId === projectContextId && batch.batchExtractionId === batchExtractionId) return batch
     }))
+    // Linked rounds outside the loaded pages are separate picker options.
+    // Keep them stable across reversed routes and out-of-order responses.
+    for (const batch of linked.filter(item => item !== undefined)
+      .sort((left, right) => left.batchExtractionId.localeCompare(right.batchExtractionId))) {
+      linkedBatchIds.push(batch.batchExtractionId)
+      batches.set(batch.batchExtractionId, batch)
+    }
   }
-  return { ...listed, batchExtractions: [...batches.values()], hasMore, reviewRevision, reviewTarget }
+  return { ...listed, batchExtractions: [...batches.values()], hasMore, linkedBatchIds, reviewRevision, reviewTarget }
 }
 
 function batchRunning(batch: BatchExtraction): boolean {
   return batch.executionStatus === 'QUEUED' || batch.executionStatus === 'RUNNING'
-}
-
-function newestBatchFirst(left: BatchExtraction, right: BatchExtraction): number {
-  return (
-    Date.parse(right.createdAt) - Date.parse(left.createdAt) ||
-    right.batchExtractionId.localeCompare(left.batchExtractionId)
-  )
 }
 
 /** One preparation of a new Batch Extraction: how it was entered, and what it opens on. Each one is a new session, so
@@ -245,11 +245,13 @@ export default function BatchExtractionsPanel({
     failure: null,
   })
   const [reload, setReload] = useState(0)
+  const [checkingOrder, setCheckingOrder] = useState(false)
   const [pages, setPages] = useState(1)
   const [guidedGrid, setGuidedGrid] = useState<{ batchId: string; revision: string } | null>(null)
   const reviewRevision = guidedRequest === 'review' ? summary?.currentSchemaRevisionId ?? null : undefined
   const [windowRead, setWindowRead] = useState<{
     pages: number; hasMore: boolean; routeKey: string; reviewRevision?: string | null; reviewTarget?: BatchExtraction
+    linkedBatchIds?: readonly string[]
   }>({ pages: 0, hasMore: false, routeKey: '' })
   const baselineId = openBatchCompare?.baselineBatchId
   const targetId = openBatchCompare?.targetBatchId
@@ -392,11 +394,13 @@ export default function BatchExtractionsPanel({
           requestGeneration === historyGeneration.current
         ) {
           setBatches({ value: listed.batchExtractions, failure: null })
+          setCheckingOrder(false)
           if (reviewRevision !== undefined) {
             setGuidedGrid(reviewRevision && listed.reviewTarget
               ? { batchId: listed.reviewTarget.batchExtractionId, revision: reviewRevision } : null)
           }
-          setWindowRead({ pages, hasMore: listed.hasMore, routeKey, reviewRevision, reviewTarget: listed.reviewTarget })
+          setWindowRead({ pages, hasMore: listed.hasMore, linkedBatchIds: listed.linkedBatchIds, routeKey,
+            reviewRevision, reviewTarget: listed.reviewTarget })
           // Older servers only expose the current page and latest results.
           setCoverage(listed.coveredSourceRevisions ?? [
             ...listed.latestExtractions.filter(run => run.completed || run.review),
@@ -413,6 +417,7 @@ export default function BatchExtractionsPanel({
           requestGeneration !== historyGeneration.current
         )
           return
+        setCheckingOrder(false)
         setBatches({
           value: null,
           failure: failureText(error, 'Batch Extractions could not be read.'),
@@ -604,21 +609,24 @@ export default function BatchExtractionsPanel({
     }
     setExportCoverage({ batchExtractionId: openBatch.batchExtractionId, message: `${coverage[format]} Recall is unmeasured.` })
   }
-  const recordBatch = useCallback((batch: BatchExtraction) => {
+  const recordBatch = useCallback(({ batchExtraction: batch, disposition }: OpenBatchExtractionResponse) => {
     historyGeneration.current += 1
-    setBatches((current) => ({
-      value: [
-        batch,
-        ...(current.value ?? []).filter(
-          (item) => item.batchExtractionId !== batch.batchExtractionId,
-        ),
-      ].sort(newestBatchFirst),
-      failure: null,
-    }))
+    setBatches((current) => {
+      const rows = current.value ?? []
+      // Keep a visible replay in place until the authoritative list arrives.
+      const index = rows.findIndex(item => item.batchExtractionId === batch.batchExtractionId)
+      const value = index >= 0 ? rows.with(index, batch)
+        : disposition === 'replayed' ? [...rows, batch] : [batch, ...rows]
+      return { value, failure: null }
+    })
+    // Another tab can have admitted a replay after the last read. A response
+    // can also arrive after Back or a later Run. Only the server knows the order.
+    setCheckingOrder(true)
+    setReload(value => value + 1)
   }, [])
   /** A Run from preparation session `session`: recorded always, shown only while that session is still on screen. */
   const acceptOpenedBatch = (session: number, opened: OpenBatchExtractionResponse) => {
-    recordBatch(opened.batchExtraction)
+    recordBatch(opened)
     if (shown.current !== `prepare:${session}`) return
     setPreparing(null)
     if (opened.disposition === 'replayed') {
@@ -668,7 +676,7 @@ export default function BatchExtractionsPanel({
         force: true,
         method,
       })
-      recordBatch(opened.batchExtraction)
+      recordBatch(opened)
       if (shown.current === from) openMembers(opened.batchExtraction)
     } catch (error) {
       if (shown.current !== from) return
@@ -842,7 +850,7 @@ export default function BatchExtractionsPanel({
                 <Button
                   variant="secondary"
                   size="md"
-                  disabled={openingBatch}
+                  disabled={openingBatch || checkingOrder}
                   onClick={() => {
                     const { baseline, target } = defaultBatchComparePair(batchList, openBatch?.batchExtractionId)
                     if (!baseline || !target) return
@@ -955,7 +963,7 @@ export default function BatchExtractionsPanel({
               extractionRecipients={extractionRecipients}
               onCancel={showHistory}
               onOpened={(opened, selectionChanged) => {
-                if (selectionChanged) recordBatch(opened.batchExtraction)
+                if (selectionChanged) recordBatch(opened)
                 else acceptOpenedBatch(preparing.session, opened)
               }}
               onConfirmBatchAction={confirmBatchAction}
@@ -982,6 +990,7 @@ export default function BatchExtractionsPanel({
             <BatchCompareScreen
               projectContextId={projectContextId}
               batches={batchList}
+              linkedBatchIds={windowRead.linkedBatchIds}
               initialBaselineId={openBatchCompare.baselineBatchId}
               initialTargetId={openBatchCompare.targetBatchId}
               documentName={documentName}

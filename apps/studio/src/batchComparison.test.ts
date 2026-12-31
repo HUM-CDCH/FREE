@@ -1227,12 +1227,12 @@ describe('diffBatchExtractions', () => {
       strategy: 'ARTICLE',
       createdAt: '2026-12-03T10:00:00.000Z',
     }
-    const picked = defaultBatchComparePair([olderArticle, emptyCatalog, newerArticle], 'b-art-new')
+    const picked = defaultBatchComparePair([newerArticle, emptyCatalog, olderArticle], 'b-art-new')
     expect(picked.target?.batchExtractionId).toBe('b-art-new')
     expect(picked.baseline?.batchExtractionId).toBe('b-art-old')
 
     // Fallback still picks another eligible batch when no same-strategy batch exists.
-    const fallbackPicked = defaultBatchComparePair([emptyCatalog, newerArticle], 'b-art-new')
+    const fallbackPicked = defaultBatchComparePair([newerArticle, emptyCatalog], 'b-art-new')
     expect(fallbackPicked.target?.batchExtractionId).toBe('b-art-new')
     expect(fallbackPicked.baseline?.batchExtractionId).toBe('b-cat-empty')
   })
@@ -1369,7 +1369,9 @@ describe('diffBatchExtractions', () => {
     const art1: BatchExtraction = { ...makeBatch('r108-a1', 'rev-a1', 1, ['doc-1'], [1]), strategy: 'ARTICLE', createdAt: '2026-12-01T10:00:00.000Z' }
     const art2: BatchExtraction = { ...makeBatch('r108-a2', 'rev-a2', 2, ['doc-1'], [1]), strategy: 'ARTICLE', createdAt: '2026-12-02T10:00:00.000Z' }
     const catNewest: BatchExtraction = { ...makeBatch('r108-cat', 'rev-c1', 1, ['doc-1'], [0]), strategy: 'CATALOG', createdAt: '2026-12-03T10:00:00.000Z' }
-    const autoPair = defaultBatchComparePair([art1, art2, catNewest])
+    const autoPair = defaultBatchComparePair([catNewest, art2, art1])
+    const backwards = { ...art2, createdAt: '2026-11-30T10:00:00.000Z' }
+    expect(defaultBatchComparePair([catNewest, backwards, art1])).toEqual({ baseline: art1, target: backwards })
     expect(autoPair.target?.batchExtractionId).toBe('r108-a2')
     expect(autoPair.baseline?.batchExtractionId).toBe('r108-a1')
 
@@ -1389,7 +1391,7 @@ describe('diffBatchExtractions', () => {
         },
       ],
     }
-    const ineligiblePreferred = defaultBatchComparePair([art1, art2, catNewest, runningIneligible], 'r113-run')
+    const ineligiblePreferred = defaultBatchComparePair([runningIneligible, catNewest, art2, art1], 'r113-run')
     expect(ineligiblePreferred.target?.batchExtractionId).toBe('r108-a2')
     expect(ineligiblePreferred.baseline?.batchExtractionId).toBe('r108-a1')
 

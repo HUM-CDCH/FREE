@@ -7,7 +7,7 @@
 
 import { and, or } from '@prisma-next/sql-orm-client'
 import type { DatabaseOrm } from 'db'
-import { currentReviews, resultRevisions } from 'db/current-reviews'
+import { currentReviews, newestFinalizations, resultRevisions } from 'db/current-reviews'
 import { savedRevision } from 'db/review-values'
 import { z } from 'zod'
 import { durableHeadSchema, durableStatus, durableValueSchema, type DurableHead } from './durable-contract.js'
@@ -71,8 +71,7 @@ const summaryValuesSchema = z.array(z.object({
 export async function readDurableSummaries(orm: DatabaseOrm, heads: ReadonlyMap<string, DurableHead>) {
   const summaries = new Map<string, { resultSchemaRevisionId?: string; resultReviewed: boolean; reviewable: boolean; missing: number; review: DerivedAttempt['currentReview']; finalizedReview: FinalizedReview | null }>()
   if (heads.size === 0) return summaries
-  const finalizations = await orm.extraction_runtime.Finalization.where(row => row.extractionId.in([...heads.keys()]))
-    .select('extractionId', 'snapshotVersion', 'feedbackVersion', 'createdAt').orderBy(row => row.createdAt.desc()).all()
+  const finalizations = await newestFinalizations(orm, [...heads.keys()])
   const latest = new Map<string, FinalizedReview>()
   const current = await currentReviews(orm, heads, finalizations)
   for (const { extractionId, ...finalization } of finalizations) {
@@ -181,11 +180,9 @@ export async function documentAttempts(orm: DatabaseOrm, sourceDocumentId: strin
 }> {
   const rows = await orm.public.Extraction.where({ sourceDocumentId })
     .select('id', 'schemaRevisionId', 'sourceRepresentationRevisionId', 'createdAt')
-    .all()
+    .orderBy([row => row.admissionOrder.desc(), row => row.createdAt.desc(), row => row.id.desc()]).all()
   const heads = await readRuntimeHeads(orm, rows.map(row => row.id))
   const candidates = rows.filter(row => heads.has(row.id))
-    .sort((left, right) =>
-      right.createdAt.getTime() - left.createdAt.getTime() || right.id.localeCompare(left.id))
   return { heads, candidates }
 }
 
@@ -213,18 +210,10 @@ export async function loadDocumentExtractions(
   const representationId = selected?.sourceRepresentationRevisionId ?? currentRepresentationId
   if (!representationId) return null
   // A named review follows the template of its snapshot, including after a change of inputs.
-  const finalizations = heads.size ? await orm.extraction_runtime.Finalization.where(row => row.extractionId.in([...heads.keys()]))
-    .select('extractionId', 'snapshotVersion', 'feedbackVersion', 'createdAt').orderBy(row => row.createdAt.desc()).all() : []
+  const finalizations = await newestFinalizations(orm, [...heads.keys()])
   const byId = new Map(all.map(row => [row.id, row]))
-  let reviewed: typeof finalizations[number] | undefined
-  for (const cut of finalizations) {
-    if (reviewed && cut.createdAt < reviewed.createdAt) break
-    const row = byId.get(cut.extractionId)!
-    if (family && !family.has(revisionFor(row, cut.snapshotVersion))) continue
-    const previous = reviewed && byId.get(reviewed.extractionId)
-    if (!previous || row.createdAt > previous.createdAt || (+row.createdAt === +previous.createdAt && row.id > previous.id))
-      reviewed = cut
-  }
+  const reviewed = finalizations.find(cut =>
+    !family || family.has(revisionFor(byId.get(cut.extractionId)!, cut.snapshotVersion)))
   const ids = new Set([selected?.id, input.extractionSchemaId ? newest?.id : null, reviewed?.extractionId]
     .filter((id): id is string => !!id))
   const attempts = ids.size ? await deriveAttempts(orm, await readAttemptRows(orm, [...ids])) : new Map<string, DerivedAttempt>()

@@ -29,13 +29,14 @@ const revision: SchemaRevisionRecord = {
   stabilisedAt: null,
 }
 const PROPOSED = { status: 'proposed', fields: {}, additions: [], issues: [] }
-type Store = Pick<ResearcherProjectStore, 'researcherAccountId' | 'getSourceRepresentation' | 'getSchemaRevision'>
+type Store = Pick<ResearcherProjectStore, 'researcherAccountId' | 'getSourceRepresentation' | 'getSchemaRevision' | 'getTemplateRecoveryScope'>
 
 function store(overrides: Partial<Store> = {}): Store {
   return {
     researcherAccountId: ACCOUNT,
     getSourceRepresentation: vi.fn(async () => ({ artifactReference: 'a'.repeat(64), artifactSha256: 'a'.repeat(64), sourceDocumentId: DOCUMENT })),
     getSchemaRevision: vi.fn(async () => revision),
+    getTemplateRecoveryScope: vi.fn(async () => ({ templateRecoveryId: null })),
     ...overrides,
   }
 }
@@ -46,9 +47,9 @@ function operations(output: unknown = { ok: true, baseSchemaRevisionId: SCHEMA_R
     enqueue: vi.fn(async (options: Record<string, unknown>, input: unknown) => { enqueued.push({ options, input }); return {} as never }),
     getWorkflow: vi.fn(async () => {
       const last = enqueued.at(-1)
-      return last ? { workflowName: last.options.workflowName, input: [last.input] } : undefined
+      return last ? { ...last.options, createdAt: 1, input: [last.input] } : undefined
     }),
-    listWorkflows: vi.fn(async () => [{ workflowID: `edit:${OPERATION}`, status: 'SUCCESS', output }]),
+    listWorkflows: vi.fn(async () => enqueued.slice(-1).map(({ options }) => ({ ...options, createdAt: 1, status: 'SUCCESS', output }))),
     cancelWorkflow: vi.fn(async () => {}),
     deleteWorkflows: vi.fn(async () => {}),
   }
@@ -68,12 +69,34 @@ const base = {
 afterEach(() => vi.restoreAllMocks())
 
 describe('POST /api/edit_schema', () => {
+  it('withholds a standalone proposal when its template is deleted while the model answers', async () => {
+    const owned = store()
+    vi.mocked(owned.getSchemaRevision).mockResolvedValueOnce(revision).mockResolvedValue(null)
+    const { client } = operations()
+    const result = await createPostEditSchema(owned, () => client)(form(base))
+    expect(result.status).toBe(404)
+    expect(await result.json()).not.toHaveProperty('fields')
+  })
+
+  it('withholds the proposed edit if its PDF disappeared while the model was answering', async () => {
+    const owned = store()
+    vi.mocked(owned.getSourceRepresentation).mockResolvedValueOnce({
+      artifactReference: 'a'.repeat(64), artifactSha256: 'a'.repeat(64), sourceDocumentId: DOCUMENT,
+    }).mockResolvedValue(null)
+    const { client } = operations()
+    const result = await createPostEditSchema(owned, () => client)(form({ ...base, source_representation_revision_id: SOURCE_REVISION }))
+    expect(result.status).toBe(404)
+    expect(await result.json()).not.toHaveProperty('fields')
+  })
+
   it('starts edit:<operation_id> with the owner, project and schema attributes, and the source keys only for a document-grounded edit', async () => {
     const grounded = operations()
     const owned = store()
     expect((await createPostEditSchema(owned, () => grounded.client)(form({ ...base, source_representation_revision_id: SOURCE_REVISION }))).status).toBe(200)
-    expect(owned.getSchemaRevision).toHaveBeenCalledExactlyOnceWith(PROJECT, SCHEMA, SCHEMA_REVISION)
-    expect(owned.getSourceRepresentation).toHaveBeenCalledExactlyOnceWith(PROJECT, SOURCE_REVISION)
+    expect(vi.mocked(owned.getSchemaRevision).mock.calls).toEqual([
+      [PROJECT, SCHEMA, SCHEMA_REVISION], [PROJECT, SCHEMA, SCHEMA_REVISION],
+    ])
+    expect(vi.mocked(owned.getSourceRepresentation).mock.calls).toEqual([[PROJECT, SOURCE_REVISION], [PROJECT, SOURCE_REVISION]])
     expect(grounded.enqueued).toEqual([{
       options: {
         queueName: 'studio', workflowName: 'proposeSchemaEdit', workflowID: `edit:${OPERATION}`, authenticatedUser: ACCOUNT,

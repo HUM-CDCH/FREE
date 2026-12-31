@@ -51,10 +51,15 @@ def restore(connection, admission):
     if (admission["extraction_runtime.attempt"][0]["outcome"] is not None
             or plan["manifest"]["coverage"]["snapshotId"] is not None):
         raise ValueError("expected an untouched first attempt")
+    # jsonb_populate_recordset supplies NULL for absent columns. Recordings
+    # from before admission ordering must have the same zeroes as migrated
+    # rows. Keep captured positions (and the sealed input) unchanged.
+    legacy = {"public.extractionSchema": {"creationOrder": 0}, "public.extraction": {"admissionOrder": 0}}
     for name in ADMISSION_TABLES:
         table = sql.Identifier(*name.split("."))
+        row = {**legacy.get(name, {}), **admission[name][0]}
         connection.execute(sql.SQL("INSERT INTO {t} SELECT * FROM jsonb_populate_recordset(NULL::{t}, %s::jsonb)")
-                           .format(t=table), (json.dumps(admission[name], ensure_ascii=False),))
+                           .format(t=table), (json.dumps([row], ensure_ascii=False),))
     return head
 
 

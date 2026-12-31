@@ -1,5 +1,6 @@
 import type { DocumentCompareRoute, NavigableRoute, ProjectResource } from '../../studio/src/projectNavigation'
 import type { InspectorView } from './Inspector.tsx'
+import type { DesktopJobSummary } from './session.ts'
 
 export const MAX_ROUTE_HISTORY = 100
 
@@ -62,6 +63,16 @@ function panelFor({ route, panel }: DesktopRouteEntry) {
 
 export function sameRouteEntry(a: DesktopRouteEntry, b: DesktopRouteEntry): boolean {
   return sameNavigableRoute(a.route, b.route) && panelFor(a) === panelFor(b)
+}
+
+/** The return link survives a History switch. Batch actions follow the
+ * inspected Extraction, including legacy jobs with no separate batch ID.
+ * Undefined means the selection is still loading. Null is an unpinned guide. */
+export function guideBatchId(route: NavigableRoute, job: DesktopJobSummary | undefined): string | null | undefined {
+  if (route.kind !== 'document' || (!route.extractionId && !route.fromBatchExtractionId)) return null
+  if (route.extractionId && (job?.id !== route.extractionId || job.documentId !== route.sourceDocumentId)) return undefined
+  if (!job) return route.fromBatchExtractionId ?? null
+  return job.inputs.batchId ?? (job.inputs.mode === 'batch' || job.inputs.mode === 'sample' ? job.id : null)
 }
 
 /** A panel switch on the same PDF keeps the way back to its batch. */

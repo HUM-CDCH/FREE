@@ -4,6 +4,17 @@ import { savedRevision } from './review-values.js'
 type Cut = { extractionId: string; snapshotVersion: number; feedbackVersion: number }
 type ExtractionPin = { id: string; schemaRevisionId: string }
 
+/** Select only public cut metadata. The order is global across the chosen
+ * Extractions, including reviews of a previous result. Older installations
+ * have order zero on existing rows and retain their time and ID tie-breakers. */
+export async function newestFinalizations(orm: DatabaseOrm, extractionIds: readonly string[]) {
+  if (!extractionIds.length) return []
+  return orm.extraction_runtime.Finalization.where(row => row.extractionId.in([...extractionIds]))
+    .select('extractionId', 'snapshotVersion', 'feedbackVersion', 'createdAt')
+    .orderBy([row => row.finalizationOrder.desc(), row => row.createdAt.desc(), row => row.extractionId.desc(),
+      row => row.feedbackVersion.desc(), row => row.snapshotVersion.desc()]).all()
+}
+
 /** Resolve the revision that produced a result. Adopting new inputs does not
  * transfer already published snapshots or their finalizations to a new template. */
 export async function resultRevisions(

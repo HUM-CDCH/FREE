@@ -66,7 +66,27 @@ test('the durable expansion preserves the complete public contract and advances 
   const articleReview=JSON.parse(readFileSync(resolve(root,'20261128T2041_article_review_signals/migration.json'),'utf8'))
   assert.equal(articleReview.from,attemptBound.to)
   assert.equal(articleReview.to,attemptBound.to)
-  assert.equal(ref.hash,articleReview.to)
+  const templateRecovery=JSON.parse(readFileSync(resolve(root,'20261231T1442_template_recovery/migration.json'),'utf8'))
+  assert.equal(templateRecovery.from,articleReview.to)
+  const ordering=JSON.parse(readFileSync(resolve(root,'20261231T1605_admission_order/migration.json'),'utf8'))
+  assert.equal(ordering.from,templateRecovery.to)
+  assert.equal(ref.hash,ordering.to)
+  const columns=JSON.parse(readFileSync(resolve(root,'20261231T1605_admission_order/ops.json'),'utf8'))
+  assert.deepEqual(columns.map(({id}: {id:string})=>id),[
+    'column.extraction_runtime.finalization.finalizationOrder',
+    'column.public.batchExtraction.admissionOrder',
+    'column.public.batchExtraction.trial',
+    'column.public.extraction.admissionOrder',
+    'column.public.extractionSchema.creationOrder',
+  ])
+  for (const {id,execute} of columns) {
+    if (id.endsWith('.trial')) continue
+    assert.match(execute[0].sql,/BIGINT NOT NULL DEFAULT 0$/)
+    assert.match(execute[1].sql,/CREATE SEQUENCE .* OWNED BY /)
+    assert.match(execute[2].sql,/SET DEFAULT nextval/)
+  }
+  const changes=JSON.parse(readFileSync(resolve(root,'20261231T1442_template_recovery/ops.json'),'utf8'))
+  assert.deepEqual(changes.map(({id}: {id:string})=>id),['column.public.projectContext.templateRecoveryId'])
   const required=[...new Set(readdirSync(root).filter(dir=>existsSync(resolve(root,dir,'migration.json')))
     .flatMap(dir=>JSON.parse(readFileSync(resolve(root,dir,'migration.json'),'utf8')).providedInvariants??[]))].sort()
   assert.deepEqual(ref.invariants.toSorted(),required,`Preserve required invariants in refs/db.json: ${required.join(', ')}`)

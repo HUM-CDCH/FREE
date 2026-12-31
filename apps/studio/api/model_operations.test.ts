@@ -10,6 +10,7 @@ const ACCOUNT = '51000000-0000-4000-8009-000000000001'
 const OTHER_ACCOUNT = '51000000-0000-4000-8009-000000000002'
 const PROJECT = '51000000-0000-4000-8000-000000000001'
 const SCHEMA = '51000000-0000-4000-8003-000000000001'
+const DOCUMENT = '51000000-0000-4000-8001-000000000001'
 const SOURCE_REVISION = '51000000-0000-4000-8002-000000000001'
 const R1 = '51000000-0000-4000-8004-000000000001'
 const R2 = '51000000-0000-4000-8004-000000000002'
@@ -52,16 +53,22 @@ function fakeClient(rows: WorkflowStatus[]) {
     enqueue: vi.fn(async () => ({}) as never),
     getWorkflow: vi.fn(async (id: string) => rows.find((candidate) => candidate.workflowID === id)),
     listWorkflows: vi.fn(async (query: Parameters<ModelOperationClient['listWorkflows']>[0] = {}) =>
-      rows.filter(item => !query.workflowIDs || query.workflowIDs.includes(item.workflowID)).slice(0, query.limit)),
+      rows.filter(item => !query.workflowIDs || query.workflowIDs.includes(item.workflowID)).slice(0, query.limit)
+        .map(row => query.loadInput === false ? { ...row, input: undefined, output: undefined } : row)),
     cancelWorkflow: vi.fn<(workflowId: string) => Promise<void>>(async () => {}),
     deleteWorkflows: vi.fn<(workflowIds: string[]) => Promise<void>>(async () => {}),
   }
   return client as unknown as ModelOperationClient & typeof client
 }
 
-type Store = Pick<ResearcherProjectStore, 'researcherAccountId' | 'modelOperationScopeExists'>
+type Store = Pick<ResearcherProjectStore, 'researcherAccountId' | 'modelOperationScopeExists' | 'findSourceDocumentIdsByRevision' | 'getTemplateRecoveryScope'>
 function store(exists: () => Promise<boolean> = async () => true): Store {
-  return { researcherAccountId: ACCOUNT, modelOperationScopeExists: vi.fn(exists) }
+  return {
+    researcherAccountId: ACCOUNT, modelOperationScopeExists: vi.fn(exists),
+    getTemplateRecoveryScope: vi.fn(async () => ({ templateRecoveryId: null })),
+    findSourceDocumentIdsByRevision: vi.fn(async (_project: string, ids: readonly string[]) =>
+      new Map(ids.includes(SOURCE_REVISION) ? [[SOURCE_REVISION, DOCUMENT]] : [])),
+  }
 }
 
 function handlers(rows: WorkflowStatus[], owned: Store = store()) {
@@ -166,10 +173,113 @@ describe('GET /api/model-operations', () => {
     expect(payloadReads[0]![0]?.workflowIDs).toEqual(expected)
   })
 
+  it('finds the newest surviving operations past removed PDFs, preserving edits with no PDF and historical readings', async () => {
+    const deleted = uuid(99)
+    const preserved = row('edit', 2, 'SUCCESS', {
+      attributes: { projectContextId: PROJECT, extractionSchemaId: SCHEMA, sourceDocumentId: DOCUMENT, sourceRepresentationRevisionId: SOURCE_REVISION },
+      input: { sourceRepresentationRevisionId: SOURCE_REVISION }, output: { ok: true, response: PROPOSED },
+    })
+    const removed = Array.from({ length: 22 }, (_, i) => row('edit', i + 3, 'SUCCESS', {
+      attributes: { projectContextId: PROJECT, extractionSchemaId: SCHEMA, sourceDocumentId: uuid(98), sourceRepresentationRevisionId: deleted },
+      input: { sourceRepresentationRevisionId: deleted }, output: { ok: true, response: PROPOSED },
+    }))
+    const noPdf = row('edit', 1, 'PENDING')
+    const legacy = row('edit', 25, 'PENDING', { input: { sourceRepresentationRevisionId: deleted } })
+    const mismatch = row('edit', 26, 'PENDING', {
+      attributes: { ...preserved.attributes, sourceDocumentId: uuid(98) }, input: { sourceRepresentationRevisionId: SOURCE_REVISION },
+    })
+    const { GET, client } = handlers([noPdf, preserved, ...removed, legacy, mismatch])
+    const response = await GET(get(`?projectContextId=${PROJECT}&extractionSchemaId=${SCHEMA}`))
+    expect(response.status).toBe(200)
+    const body = modelOperationListingSchema.parse(await response.json())
+    expect(body.operations.map(o => o.workflowId)).toEqual([preserved.workflowID, noPdf.workflowID])
+    const payloads = client.listWorkflows.mock.calls.flatMap(([query]) => query?.workflowIDs ?? [])
+    expect(payloads).not.toContain(removed[0]!.workflowID)
+    expect(payloads).toHaveLength(3)
+  })
+
+  it('rechecks the first page when a PDF disappears while the next page is being loaded', async () => {
+    const source = row('edit', 21, 'PENDING', {
+      attributes: { projectContextId: PROJECT, extractionSchemaId: SCHEMA, sourceDocumentId: DOCUMENT, sourceRepresentationRevisionId: SOURCE_REVISION },
+      input: { sourceRepresentationRevisionId: SOURCE_REVISION },
+    })
+    const removed = Array.from({ length: 19 }, (_, i) => row('edit', i + 2, 'PENDING', {
+      input: { sourceRepresentationRevisionId: uuid(99) },
+    }))
+    const kept = row('edit', 1, 'PENDING')
+    const owned = store()
+    const { GET, client } = handlers([source, ...removed, kept], owned)
+    vi.mocked(owned.findSourceDocumentIdsByRevision).mockImplementation(async () =>
+      new Map(client.listWorkflows.mock.calls.some(([query]) => query?.workflowIDs?.includes(kept.workflowID))
+        ? [] : [[SOURCE_REVISION, DOCUMENT]]))
+    const response = await GET(get(`?projectContextId=${PROJECT}&extractionSchemaId=${SCHEMA}`))
+    const body = modelOperationListingSchema.parse(await response.json())
+    expect(body.operations.map(o => o.workflowId)).toEqual([kept.workflowID])
+  })
+
+  it('returns 404 if the project disappears between the owner and conversation reads', async () => {
+    const owned = store()
+    vi.mocked(owned.getTemplateRecoveryScope).mockResolvedValue(null)
+    const { GET } = handlers([row('edit', 1, 'PENDING')], owned)
+    expect((await GET(get(`?projectContextId=${PROJECT}&extractionSchemaId=${SCHEMA}`))).status).toBe(404)
+  })
+
+  it('checks the source and the same admission again after fetching payloads', async () => {
+    const source = row('suggestion', 1, 'PENDING', {
+      attributes: { projectContextId: PROJECT, extractionSchemaId: null, sourceDocumentId: DOCUMENT, sourceRepresentationRevisionId: SOURCE_REVISION },
+    })
+    const old = row('edit', 2, 'PENDING')
+    const owned = store()
+    vi.mocked(owned.findSourceDocumentIdsByRevision).mockResolvedValueOnce(new Map([[SOURCE_REVISION, DOCUMENT]])).mockResolvedValue(new Map())
+    const { GET, client } = handlers([source, old], owned)
+    client.listWorkflows.mockResolvedValueOnce([old, source]).mockResolvedValueOnce([source, { ...old, createdAt: old.createdAt + 1 }])
+    const response = await GET(get(`?projectContextId=${PROJECT}`))
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ operations: [] })
+  })
+
+  it('does not disclose results or permit changes when the source lookup fails', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const owned = store()
+      vi.mocked(owned.findSourceDocumentIdsByRevision).mockRejectedValue(new Error('offline'))
+      const target = row('suggestion', 1, 'PENDING')
+      const { GET, DELETE, client } = handlers([target], owned)
+      expect((await GET(get(`?projectContextId=${PROJECT}`))).status).toBe(503)
+      expect((await DELETE(del(target.workflowID))).status).toBe(503)
+      expect(client.cancelWorkflow).not.toHaveBeenCalled()
+    } finally { errors.mockRestore() }
+  })
+
+  it('only reopens work after the latest clear and drops a listing overtaken by a second clear', async () => {
+    const old = row('edit', 2, 'PENDING')
+    const visible = row('edit', 1, 'PENDING', { attributes: { ...old.attributes, templateRecoveryId: R1 } })
+    const owned = store()
+    const active = vi.mocked(owned.getTemplateRecoveryScope).mockResolvedValue({ templateRecoveryId: R1 })
+    const { GET, DELETE, client } = handlers([old, visible], owned)
+    const query = get(`?projectContextId=${PROJECT}&extractionSchemaId=${SCHEMA}`)
+    const body = modelOperationListingSchema.parse(await (await GET(query)).json())
+    expect(body.operations.map(o => o.workflowId)).toEqual([visible.workflowID])
+    expect((await DELETE(del(old.workflowID))).status).toBe(404)
+    expect(client.cancelWorkflow).not.toHaveBeenCalled()
+    active.mockResolvedValueOnce({ templateRecoveryId: R1 }).mockResolvedValue({ templateRecoveryId: R2 })
+    expect(await (await GET(query)).json()).toEqual({ operations: [] })
+  })
+
   it('an empty scope does not send an empty ID filter to DBOS', async () => {
     const { GET, client } = handlers([])
     expect(await (await GET(get(`?projectContextId=${PROJECT}`))).json()).toEqual({ operations: [] })
     expect(client.listWorkflows).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not deliver the payload of a template deleted after the metadata query', async () => {
+    const owned = store()
+    vi.mocked(owned.modelOperationScopeExists).mockResolvedValueOnce(true).mockResolvedValue(false)
+    const { GET, client } = handlers([row('edit', 1, 'SUCCESS', { output: { ok: true, response: PROPOSED } })], owned)
+    const response = await GET(get(`?projectContextId=${PROJECT}&extractionSchemaId=${SCHEMA}`))
+    expect(client.listWorkflows).toHaveBeenCalledTimes(2)
+    expect(response.status).toBe(404)
+    expect(await response.json()).not.toHaveProperty('operations')
   })
 
   it('an unowned or deleted scope is 404 and lists nothing', async () => {
@@ -214,6 +324,65 @@ describe('GET /api/model-operations', () => {
 })
 
 describe('DELETE /api/model-operations/<workflow ID>', () => {
+  it('does not stop or discard work of a deleted PDF or retire a surviving proposal through its ID', async () => {
+    const deleted = uuid(99)
+    const inaccessible = { input: { sourceRepresentationRevisionId: deleted } }
+    const proposed = { ok: true, response: PROPOSED }
+    const kept = row('edit', 1, 'SUCCESS', { output: proposed })
+    const gone = row('edit', 2, 'SUCCESS', { ...inaccessible, output: proposed })
+    const current = row('edit', 3, 'SUCCESS', { output: proposed })
+    const pending = row('suggestion', 4, 'PENDING', inaccessible)
+    const { DELETE, client } = handlers([kept, gone, current, pending])
+    expect((await DELETE(del(gone.workflowID))).status).toBe(404)
+    expect((await DELETE(del(pending.workflowID + '?stopOnly=1'))).status).toBe(404)
+    expect(client.deleteWorkflows).not.toHaveBeenCalled()
+    expect(client.cancelWorkflow).not.toHaveBeenCalled()
+    expect((await DELETE(del(current.workflowID))).status).toBe(204)
+    expect([...client.deleteWorkflows.mock.calls[0]![0]].sort()).toEqual([kept.workflowID, current.workflowID])
+  })
+
+  it('refuses to stop a pinned correction after its source or its conversation disappears', async () => {
+    const attributes = { projectContextId: PROJECT, extractionId: uuid(2), sourceDocumentId: DOCUMENT, sourceRepresentationRevisionId: SOURCE_REVISION }
+    const running = { ...row('edit', 1, 'PENDING'), workflowID: 'correct:' + uuid(1), attributes, input: [{ extractionId: uuid(2) }] }
+    const owned = store()
+    const { DELETE, client } = handlers([running], owned)
+    vi.mocked(owned.findSourceDocumentIdsByRevision).mockResolvedValueOnce(new Map())
+    expect((await DELETE(del(running.workflowID))).status).toBe(404)
+    vi.mocked(owned.getTemplateRecoveryScope).mockResolvedValueOnce({ templateRecoveryId: R1 })
+    expect((await DELETE(del(running.workflowID))).status).toBe(404)
+    expect(client.cancelWorkflow).not.toHaveBeenCalled()
+  })
+
+  it('still cancels a correction bound to an extraction rather than to a PDF revision', async () => {
+    const running = { ...row('edit', 1, 'PENDING'), workflowID: 'correct:' + uuid(1),
+      attributes: { projectContextId: PROJECT, extractionId: uuid(2) }, input: [{ extractionId: uuid(2) }] }
+    const { DELETE, client } = handlers([running])
+    expect((await DELETE(del(running.workflowID))).status).toBe(204)
+    expect(client.cancelWorkflow).toHaveBeenCalledExactlyOnceWith(running.workflowID)
+  })
+
+  it('does not stop a replacement, a completed request or an operation of a deleted template', async () => {
+    const original = row('edit', 2, 'PENDING', {
+      attributes: { projectContextId: PROJECT, extractionSchemaId: SCHEMA, admissionOrder: 1 },
+    })
+    for (const later of [
+      undefined,
+      { ...original, status: 'SUCCESS' },
+      { ...original, attributes: { ...original.attributes, admissionOrder: 2 } },
+      { ...original, authenticatedUser: OTHER_ACCOUNT },
+      { ...original, createdAt: original.createdAt + 1 },
+      original,
+    ]) {
+      const owned = store()
+      if (later === original) vi.mocked(owned.modelOperationScopeExists).mockResolvedValueOnce(true).mockResolvedValue(false)
+      const { DELETE, client } = handlers([original], owned)
+      client.getWorkflow.mockResolvedValueOnce(original).mockResolvedValueOnce(later)
+      expect((await DELETE(del(original.workflowID + '?stopOnly=1'))).status).toBe(204)
+      expect(client.cancelWorkflow).not.toHaveBeenCalled()
+      expect(client.deleteWorkflows).not.toHaveBeenCalled()
+    }
+  })
+
   it('cancels a live operation', async () => {
     for (const status of ['ENQUEUED', 'PENDING']) {
       const { DELETE, client } = handlers([row('edit', 1, status)])
@@ -251,7 +420,7 @@ describe('DELETE /api/model-operations/<workflow ID>', () => {
     const response = await DELETE(del(encodeURIComponent(`edit:${uuid(2)}`)))
 
     expect(response.status).toBe(204)
-    expect(owned.modelOperationScopeExists).toHaveBeenCalledExactlyOnceWith(PROJECT, SCHEMA)
+    expect(vi.mocked(owned.modelOperationScopeExists).mock.calls).toEqual([[PROJECT, SCHEMA], [PROJECT, SCHEMA]])
     const filter = {
       workflow_id_prefix: 'edit:', attributes: { projectContextId: PROJECT, extractionSchemaId: SCHEMA },
       authenticatedUser: ACCOUNT, status: 'SUCCESS',

@@ -445,7 +445,7 @@ test('overlapping pilots create independent jobs, including on an already paused
   assert.equal(ctx.q.get(last).state, 'stopped')
 })
 
-test('batch history pages equal timestamps and resolves an older selection only within the owning project', async t => {
+test('batch history and replay follow admission order across ties and backwards clock changes in the owning project', async t => {
   const ctx = await setupWorkspace(t, { runJob() { throw Error('provider_unavailable') } })
   const { id: projectId } = await ctx.call('createProject', { name: 'History' })
   const source = await ctx.lib.importPDF(projectId, ctx.file)
@@ -461,6 +461,12 @@ test('batch history pages equal timestamps and resolves an older selection only 
   }
   ctx.q.db.prepare('UPDATE batch_extraction SET createdAt=? WHERE projectId=?').run('2026-01-01T00:00:00.000Z', projectId)
   const ids = (rows: { batchExtractionId: string }[]) => rows.map(row => row.batchExtractionId)
+  const stamp = ctx.q.db.prepare('UPDATE batch_extraction SET createdAt=? WHERE id=?')
+  stamp.run('2026-01-01T00:10:00.000Z', created[51])
+  stamp.run('2025-12-31T23:50:00.000Z', created[0])
+  const replay = await ctx.call('openBatchExtraction', input)
+  assert.equal(replay.disposition, 'replayed')
+  assert.equal(replay.batchExtraction.batchExtractionId, created[0])
   const first = await ctx.call('listProjectExtractions', { projectId })
   assert.deepEqual(ids(first.batchExtractions), created.slice(0, 50))
   const beforeBatchExtractionId = created[49]
@@ -783,7 +789,7 @@ test('a finalized empty or mixed-revision batch member never counts as a reviewe
     ctx.q.resume(head.id)
     return ctx.q.claim()!
   }
-  const { schemaRevisionId: otherRevision } = await ctx.call('initializeSchemaRevision', {
+  const { schemaRevisionId: otherRevision, extractionSchemaId: otherTemplate } = await ctx.call('initializeSchemaRevision', {
     projectId, name: 'Other revision', definition,
   })
   const other = adopt(otherRevision)
@@ -827,6 +833,16 @@ test('a finalized empty or mixed-revision batch member never counts as a reviewe
   assert.equal(after.batchExtractions[0]!.members[0]!.resultReviewed, false)
   const covered = after.coveredSourceRevisions!.filter(pair => pair.sourceDocumentId === mixed!.sourceDocumentId)
   assert.deepEqual(new Set(covered.map(pair => pair.schemaRevisionId)), new Set([schemaRevisionId, otherRevision]))
+  // The result moved to another template. Membership and Stop still belong to the initial one.
+  await ctx.call('selectProjectTemplate', { projectId, extractionSchemaId: otherTemplate })
+  const switched = await ctx.call('state', { projectId })
+  assert.equal(switched.projects[0].summary.runningBatch, null)
+  const member = switched.jobs.find((job: { id: string }) => job.id === partial.id)
+  assert.equal(member.extractionSchemaId, otherTemplate)
+  assert.deepEqual(member.batchTemplate, { extractionSchemaId: batchExtraction.extractionSchemaId, schemaRevisionId })
+  await ctx.call('selectProjectTemplate', { projectId, extractionSchemaId: batchExtraction.extractionSchemaId })
+  assert.deepEqual((await ctx.call('state', { projectId })).projects[0].summary.runningBatch,
+    { batchId: batchExtraction.batchExtractionId, completedMemberCount: 1, memberCount: 2 })
   ctx.q.finish(partial)
 })
 
@@ -1898,7 +1914,7 @@ test('H3 & M10: immutable Finalized Reviews survive edits, newer snapshots, and 
   })
   const fbBeforeFin2 = (await ctx.call<any>('durablePage', { id: job2, snapshotVersion: 1 })).feedbackVersion
   await ctx.call('durableFinalize', { id: job2, snapshotVersion: 1, feedbackVersion: fbBeforeFin2 })
-  // Ensure distinct finalization timestamp / rowid ordering: finalize older job1 snapshot 2 AFTER job2.
+  // Finalize older job1 snapshot 2 after job2, even though its wall time is earlier.
   const fbBeforeFin1v2 = (await ctx.call<any>('durablePage', { id: job1, snapshotVersion: 2 })).feedbackVersion
   await ctx.call('durableSaveCorrection', {
     id: job1,
@@ -1914,6 +1930,8 @@ test('H3 & M10: immutable Finalized Reviews survive edits, newer snapshots, and 
     snapshotVersion: 2,
     feedbackVersion: fbBeforeFin1v2 + 1,
   })
+  ctx.q.db.prepare('UPDATE finalization SET createdAt=? WHERE job=?').run('2026-03-01T11:10:00.000Z', job2)
+  ctx.q.db.prepare('UPDATE finalization SET createdAt=? WHERE job=?').run('2026-03-01T11:00:00.000Z', job1)
   const listOutOfOrder = projectExtractionsResponseSchema.parse(
     await ctx.call('listProjectExtractions', { projectId: proj.id }),
   )

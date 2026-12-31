@@ -1095,7 +1095,8 @@ test('HIGH #6: stoppableActiveBatchJobs scopes Stop batch extraction strictly to
   assert.deepEqual(stoppableActiveBatchJobs(mixed, 'pilot-1').map(j => j.id), ['pilot1-paused', 'pilot1-interrupted'])
 
   const onlyPaused = jobs.filter(j => j.inputs.batchId !== 'batch-2')
-  assert.deepEqual(stoppableActiveBatchJobs(onlyPaused), [])
+  assert.deepEqual(stoppableActiveBatchJobs(onlyPaused).map(j => j.id), ['pilot1-paused', 'pilot1-interrupted'])
+  assert.deepEqual(stoppableActiveBatchJobs(onlyPaused, 'batch-0'), [])
 
   // Round 2 HIGH #3: Two independent legacy 1-doc batches lacking batchId (same mode + schemaRevisionId) MUST NOT be lumped together!
   const legacySoloA = mkJob('solo-batch-new', 'doc-a', 'running', 'RUN', 'batch')
@@ -1212,6 +1213,17 @@ test('HIGH #7: multi-template selection honors explicit template A over higher-o
   const explicitSummaryA = projectSummaryForTemplate(baseSummary, { sources, jobs }, explicitA)
   assert.equal(explicitSummaryA.currentSchemaRevisionId, REV_A)
   assert.equal(explicitSummaryA.schemaStabilised, true)
+  const open = { ...jobs[0]!, inputs: { ...jobs[0]!.inputs, mode: 'batch' as const, batchId: 'earlier' },
+    state: 'paused' as const, intent: 'PAUSE' as const, reviewed: false }
+  const mixed = [open, { ...open, id: 'failed', state: 'failed' as const, intent: 'RUN' as const },
+    { ...open, id: 'stopped', state: 'stopped' as const, intent: 'STOP' as const }]
+  const moved = mixed.map((job, i) => i ? job : { ...job, extractionSchemaId: SCHEMA_B, resultSchemaRevisionId: REV_B,
+    batchTemplate: { extractionSchemaId: SCHEMA_A, schemaRevisionId: REV_A } })
+  assert.equal(projectSummaryForTemplate(baseSummary, { sources, jobs: moved }, defaultWithDraftB).runningBatch, null)
+  const pending = projectSummaryForTemplate(baseSummary, { sources, jobs: mixed }, explicitA)
+  assert.deepEqual(projectSummaryForTemplate(baseSummary, { sources, jobs: moved }, explicitA).runningBatch, pending.runningBatch)
+  assert.deepEqual(pending.runningBatch, { batchId: 'earlier', completedMemberCount: 2, memberCount: 3,
+    estimateBasis: 'paused', estimatedCompletionAt: null })
 
   // Rendering Project with selectedSchemaId = SCHEMA_A renders Run extraction and Active template selector with A selected.
   const wsMulti: DesktopWorkspaceState = {
@@ -6432,6 +6444,10 @@ test('Round 19 #3, #6 & #10: keyring_unavailable recovery guidance, current sour
     )?.id,
     SCHEMA_B,
   )
+  // Backend creation order survives a backwards clock correction even with no saved preference.
+  assert.equal(resolveSelectedProjectTemplate([
+    { ...untouchedDraftB, createdAt: '2026-11-01T10:00:00.000Z' }, editedDraftA,
+  ], null)?.id, SCHEMA_B)
   // Older archives can omit the revision ordinal.
   assert.equal(
     resolveSelectedProjectTemplate(

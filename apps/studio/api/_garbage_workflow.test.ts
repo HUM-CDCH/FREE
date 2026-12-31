@@ -15,7 +15,7 @@ const NOW = Date.parse('2026-09-26T12:00:00Z')
 const SCHEDULED = new Date(NOW)
 const emptyScopes = {
   projectContexts: new Set<string>(), sourceDocuments: new Set<string>(),
-  sourceRepresentationRevisions: new Set<string>(), extractionSchemas: new Set<string>(),
+  sourceRepresentationRevisions: new Set<string>(), extractionSchemas: new Set<string>(), extractions: new Set<string>(),
   suggestions: new Map(),
 }
 

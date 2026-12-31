@@ -6,6 +6,7 @@ import {
 import { authenticatedFetch } from '../auth/authenticatedFetch.ts'
 import type { z } from 'zod'
 import {
+  RUNNING_BATCH_ID_HEADER,
   canonicalUuidSchema,
   documentReopenResponseSchema,
   documentSearchResponseSchema,
@@ -177,11 +178,9 @@ export function toProjectContextFailure(error: unknown): ProjectContextFailure {
 
 /** The list plus the researcher's latest persisted activity in one read. */
 export async function listProjectContexts(signal: AbortSignal) {
-  return request(
-    '/api/project-contexts',
-    projectContextListResponseSchema,
-    signal,
-  )
+  return projectContextListResponseSchema.parse(await read('/api/project-contexts', {
+    signal, headers: { [RUNNING_BATCH_ID_HEADER]: '1' },
+  }))
 }
 
 // No signal: branch reads fill an id-keyed cache and intentionally outlive

@@ -9,8 +9,10 @@ const url = (suffix = '') => `http://test/api/project-contexts/${projectContextI
 const record = (overrides: Partial<ProjectChatEntryRecord> = {}): ProjectChatEntryRecord =>
   ({ projectChatEntryId: entryId, position: 1, entry: { kind: 'message', role: 'user', text: 'Add a recipient' }, createdAt: now, ...overrides })
 
-function handlers(store: Partial<ResearcherProjectStore>) {
-  return createResearcherApiHandlers(store as ResearcherProjectStore)
+function handlers(store: Partial<ResearcherProjectStore>, listWorkflows = vi.fn().mockResolvedValue([])) {
+  return createResearcherApiHandlers({
+    researcherAccountId: 'owner', getTemplateRecoveryScope: async () => ({ templateRecoveryId: null }), ...store,
+  } as ResearcherProjectStore, () => ({ listWorkflows }) as never)
 }
 
 describe('project chat API', () => {
@@ -59,6 +61,28 @@ describe('project chat API', () => {
     expect((await clear()).status).toBe(204)
     expect((await clear()).status).toBe(404)
     expect(clearProjectChatEntries).toHaveBeenCalledWith(projectContextId)
+  })
+
+  it('requires an owned project with no active chat or template request before clearing', async () => {
+    const clearProjectChatEntries = vi.fn().mockResolvedValue(1)
+    const list = vi.fn()
+    const clear = (owned = true) => handlers({
+      clearProjectChatEntries, getTemplateRecoveryScope: async () => owned ? { templateRecoveryId: null } : null,
+    }, list).DELETE!(new Request(url(), { method: 'DELETE' }))
+    expect((await clear(false)).status).toBe(404)
+    expect(list).not.toHaveBeenCalled()
+    for (const prefix of ['edit', 'suggestion', 'chat', 'correct']) {
+      list.mockResolvedValueOnce([{ workflowID: prefix + ':' + entryId }])
+      expect((await clear()).status).toBe(409)
+    }
+    expect(list).toHaveBeenLastCalledWith({
+      authenticatedUser: 'owner', attributes: { projectContextId }, loadInput: false, loadOutput: false,
+      workflow_id_prefix: ['edit:', 'suggestion:', 'chat:', 'correct:'], status: ['PENDING', 'ENQUEUED', 'DELAYED'],
+    })
+    expect(clearProjectChatEntries).not.toHaveBeenCalled()
+    list.mockResolvedValueOnce([{ workflowID: 'batch:' + entryId }])
+    expect((await clear()).status).toBe(204)
+    expect(clearProjectChatEntries).toHaveBeenCalledExactlyOnceWith(projectContextId)
   })
 
   it('needs canonical IDs, and an entry for neither GET nor POST', async () => {

@@ -909,7 +909,7 @@ export class DurableStore {
       }
     })
     const finalizations = this.q.db
-      .prepare('SELECT id,version,revision,decisionDigest,createdAt FROM finalization WHERE job=? ORDER BY createdAt ASC')
+      .prepare('SELECT id,version,revision,decisionDigest,createdAt FROM finalization WHERE job=? ORDER BY rowid ASC')
       .all(id)
       .map(row => ({
         id: String(row.id),
@@ -1105,6 +1105,8 @@ export class DurableStore {
     sourceRevs.forEach((r, idx) => revRankById.set(String(r.id), idx + 1))
     const latestSourceId = sourceRevs.length ? String(sourceRevs.at(-1)!.id) : null
 
+    // Queue admission and the workspace use insertion order. Resolve the public cursor in
+    // this document so equal timestamps or a backwards clock cannot move runs between pages.
     const rows = this.q.db
       .prepare(
         `SELECT j.id, j.source, j.createdAt, j.state, j.intent, j.selection, j.pendingSelection, j.version,
@@ -1113,10 +1115,10 @@ export class DurableStore {
          JOIN source_revision r ON r.id = j.source
          JOIN selection s ON s.job = j.id AND s.id = j.selection
          WHERE j.project=? AND r.documentId=?
-           AND (? IS NULL OR (j.createdAt, j.rowid) < (
-             SELECT b.createdAt, b.rowid FROM job b JOIN source_revision br ON br.id = b.source
+           AND (? IS NULL OR j.rowid < (
+             SELECT b.rowid FROM job b JOIN source_revision br ON br.id = b.source
              WHERE b.project=j.project AND br.documentId=r.documentId AND b.id=?))
-         ORDER BY j.createdAt DESC, j.rowid DESC
+         ORDER BY j.rowid DESC
          LIMIT ?`,
       )
       .all(projectId, sourceDocumentId, before ?? null, before ?? null, DOCUMENT_HISTORY_LIMIT + 1)
@@ -1150,7 +1152,7 @@ export class DurableStore {
       SELECT documentId, extractionId, sourceRevisionId, version, revision FROM (
         SELECT r.documentId, j.id AS extractionId, j.source AS sourceRevisionId, f.version, f.revision,
           row_number() OVER (PARTITION BY r.documentId
-            ORDER BY f.createdAt DESC, j.createdAt DESC, j.id DESC, f.rowid DESC) AS position
+            ORDER BY f.rowid DESC) AS position
         FROM finalization f JOIN job j ON j.id=f.job
         JOIN checkpoint c ON c.job=f.job AND c.version=f.version
         JOIN selection s ON s.job=f.job AND s.id=c.selection
@@ -1205,7 +1207,7 @@ export class DurableStore {
     const finRows = this.q.db
       .prepare(
         `SELECT job, version, revision, createdAt FROM finalization
-         WHERE job IN (${placeholders}) ORDER BY createdAt DESC, rowid DESC`,
+         WHERE job IN (${placeholders}) ORDER BY rowid DESC`,
       )
       .all(...ids)
     const finsByJob = new Map<string, Array<{ snapshotVersion: number; feedbackVersion: number; createdAt: string }>>()

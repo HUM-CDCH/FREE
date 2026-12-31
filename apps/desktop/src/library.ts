@@ -317,7 +317,7 @@ export class Library {
     }))
   }
 
-  delete(id: string) {
+  delete(id: string, onCommitted?: () => void) {
     const { db } = this.q
     if (
       db.isTransaction ||
@@ -341,6 +341,7 @@ export class Library {
       if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'").get())
         db.prepare('DELETE FROM preference WHERE key=?').run('activeTemplate:' + id)
     })
+    onCommitted?.()
     this.collect(false)
   }
 
@@ -359,7 +360,7 @@ export class Library {
       LEFT JOIN job j ON j.source=sr.id WHERE sr.documentId=? ORDER BY sr.ordinal, j.id`).all(sourceDocumentId))
   }
 
-  deleteSourceDocument(projectId: string, sourceDocumentId: string, expectedScope?: string) {
+  deleteSourceDocument(projectId: string, sourceDocumentId: string, expectedScope?: string, onCommitted?: () => void) {
     const { db } = this.q
     if (db.isTransaction) throw Error('document_busy')
     this.q.write(() => {
@@ -394,6 +395,7 @@ export class Library {
         `).run(projectId)
       }
     })
+    onCommitted?.()
     this.collect(false)
   }
 

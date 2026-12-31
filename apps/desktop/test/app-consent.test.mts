@@ -544,7 +544,14 @@ async function openFirstExtraction(t: TestContext, scenario: 'reprocess' | 'reru
   if (scenario === 'only-b-current') source = await ws.call('reprocess', { id: source.id, ocr: true })
   const b = await ws.call('initializeSchemaRevision', { projectId, name: 'Second template', definition })
   const third = await extract(b.id)
-  if (scenario === 'reprocess') await ws.call('reprocess', { id: source.id, ocr: true })
+  if (scenario === 'reprocess') {
+    // The local clock moved backwards after the first extraction.
+    const stamp = q.db.prepare('UPDATE job SET createdAt=? WHERE id=?')
+    stamp.run('2026-03-01T11:10:00.000Z', first)
+    stamp.run('2026-03-01T11:00:00.000Z', second)
+    stamp.run('2026-03-01T11:00:00.000Z', third)
+    await ws.call('reprocess', { id: source.id, ocr: true })
+  }
   const replacing = scenario === 'restart' || scenario === 'pending' || scenario === 'overlap'
   let otherBatchId: string | undefined
   let paused: ReturnType<typeof q.get> | undefined

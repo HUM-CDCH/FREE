@@ -163,16 +163,23 @@ async function documentWindow(client: PoolClient, owner: string, projectId: stri
     FROM public.extraction e JOIN extraction_runtime.head h ON h.id=e.id AND NOT h.deleted
     JOIN public."sourceRepresentationRevision" r ON r.id=e."sourceRepresentationRevisionId"
     WHERE e."sourceDocumentId"=$1
-      AND ($3::uuid IS NULL OR (e."createdAt", e.id) < (
-        SELECT b."createdAt", b.id FROM public.extraction b
+      AND ($3::uuid IS NULL OR (e."admissionOrder", e."createdAt", e.id) < (
+        SELECT b."admissionOrder", b."createdAt", b.id FROM public.extraction b
         JOIN extraction_runtime.head bh ON bh.id=b.id AND NOT bh.deleted
         WHERE b."sourceDocumentId"=$1 AND b.id=$3))
-    ORDER BY e."createdAt" DESC,e.id DESC LIMIT $2`,[sourceDocumentId,DOCUMENT_HISTORY_LIMIT+1,before ?? null])).rows
+    ORDER BY e."admissionOrder" DESC,e."createdAt" DESC,e.id DESC LIMIT $2`,[sourceDocumentId,DOCUMENT_HISTORY_LIMIT+1,before ?? null])).rows
   const shown=rows.slice(0,DOCUMENT_HISTORY_LIMIT)
   const heads=new Map((await client.query('SELECT * FROM extraction_runtime.head WHERE id=ANY($1)',[shown.map(row=>row.id)])).rows
     .map(row=>{const head=durableHeadSchema.parse(row);return [head.id,head] as const}))
   return {truncated:rows.length>DOCUMENT_HISTORY_LIMIT,shown,heads}
 }
+// Keep internal sequence values out of the audit and History responses.
+async function historyFinalizations(client: PoolClient, id: string) {
+  return (await client.query(`SELECT id,"extractionId","snapshotVersion","feedbackVersion","decisionDigest","createdAt"
+    FROM extraction_runtime.finalization WHERE "extractionId"=$1
+    ORDER BY "finalizationOrder","createdAt","feedbackVersion","snapshotVersion"`,[id])).rows
+}
+
 /** No connection outlives this short transaction. READ COMMITTED plus the
  * locked feedback head gives admission its latest committed publication. */
 export async function runtimeTransaction<T>(source: Pool, work: (client: PoolClient) => Promise<T>, isolation:'READ COMMITTED'|'REPEATABLE READ'='READ COMMITTED'): Promise<T> {
@@ -681,7 +688,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
       selections:(await client.query('SELECT * FROM extraction_runtime.selection WHERE "extractionId"=$1 ORDER BY ordinal',[id])).rows,
       snapshots:(await client.query('SELECT * FROM extraction_runtime.snapshot WHERE "extractionId"=$1 ORDER BY version',[id])).rows,
       corrections:(await client.query('SELECT * FROM extraction_runtime.correction WHERE "extractionId"=$1 ORDER BY "feedbackVersion"',[id])).rows,
-      finalizations:(await client.query('SELECT * FROM extraction_runtime.finalization WHERE "extractionId"=$1 ORDER BY "createdAt"',[id])).rows,
+      finalizations:await historyFinalizations(client,id),
       effective:(await client.query('SELECT e.* FROM extraction_runtime.effective e JOIN extraction_runtime.selection s ON s.id=e.id WHERE s."extractionId"=$1',[id])).rows,
       plans:(await client.query('SELECT * FROM extraction_runtime.plan WHERE "extractionId"=$1 ORDER BY generation,stage',[id])).rows,
       captures:(await client.query(`SELECT c.*,i.digest AS "inputDigest",i.request,o."outputDigest",o.output FROM extraction_runtime.capture c
@@ -697,7 +704,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
       schemaRevisions:await resultSchemaRevisions(client,head),
       selections:(await client.query('SELECT * FROM extraction_runtime.selection WHERE "extractionId"=$1 ORDER BY ordinal',[id])).rows,
       snapshots:(await client.query('SELECT id,version,jsonb_array_length(values) AS "valueCount" FROM extraction_runtime.snapshot WHERE "extractionId"=$1 ORDER BY version',[id])).rows,
-      finalizations:(await client.query('SELECT * FROM extraction_runtime.finalization WHERE "extractionId"=$1 ORDER BY "createdAt"',[id])).rows,
+      finalizations:await historyFinalizations(client,id),
       effective:(await client.query('SELECT e.* FROM extraction_runtime.effective e JOIN extraction_runtime.selection s ON s.id=e.id WHERE s."extractionId"=$1',[id])).rows,
     }},'REPEATABLE READ') },
     /** The document History list: its live Extractions newest first, at most DOCUMENT_HISTORY_LIMIT, each with its
@@ -715,7 +722,8 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         FROM extraction_runtime.snapshot WHERE "extractionId"=ANY($1)`,[ids])).rows
       const finalizations=(await client.query<{extractionId:string;snapshotVersion:number;feedbackVersion:number;createdAt:Date}>(
         `SELECT "extractionId","snapshotVersion","feedbackVersion","createdAt" FROM extraction_runtime.finalization
-        WHERE "extractionId"=ANY($1) ORDER BY "createdAt" DESC`,[ids])).rows
+        WHERE "extractionId"=ANY($1) ORDER BY "finalizationOrder" DESC,"createdAt" DESC,"extractionId" DESC,
+          "feedbackVersion" DESC,"snapshotVersion" DESC`,[ids])).rows
       return {truncated,extractions:shown.map(row=> {
         const head=heads.get(row.id)!
         const revisions = historyRevisions(head, published.filter(each=>each.extractionId===row.id).map(each=>each.selectionId),

@@ -21,7 +21,7 @@ export type GuidedWorkflow = {
   steps: readonly GuidedStep[]
   /** The one way forward: the earliest step with work left, else the current one. Null once everything is done. */
   next: { step: WorkflowPhase; label: string; action: GuidedAction } | null
-  /** Why Next cannot be taken yet, while its work runs. */
+  /** Current progress in place of the next-step notice. */
   waiting: string | null
   /** The step before the current position, for "Back". */
   previous: WorkflowPhase | null
@@ -126,7 +126,7 @@ export function guidedWorkflow(
     ? runningBatchEtaFragment(summary.runningBatch, nowMs ?? Date.now())
     : null
   const waiting = summary.runningBatch
-    ? `Extraction running · ${summary.runningBatch.completedMemberCount}/${summary.runningBatch.memberCount}${runningEta ? ` · ${runningEta}` : ''}`
+    ? `Extraction ${summary.runningBatch.estimateBasis === 'paused' ? 'paused' : 'running'} · ${summary.runningBatch.completedMemberCount}/${summary.runningBatch.memberCount}${runningEta ? ` · ${runningEta}` : ''}`
     : nextStep === 'upload' && sourcesInFlight
       ? 'Parsing documents…'
       : null

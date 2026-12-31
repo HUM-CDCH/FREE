@@ -269,10 +269,16 @@ launcher's secret: `export FREE_SESSION_SECRET=$(cat .dev/session-secret)`.
   invariant even when the contract hash is already current. `prisma-next ref set`,
   `migrate --advance-ref`, and `db init`/`db update` without `--db` write
   `invariants: []`: restore the invariants after running them. The migration
-  chain guard test names any missing invariant. While the self-edge is the tip,
-  `migration new` and a snapshot-based `migration plan` need `--from <hash>`;
-  otherwise `findLeaf` throws `MIGRATION.NO_TARGET`, as does migrate's
-  marker-mismatch branch. The next ordinary contract migration clears this.
+  chain guard test names any missing invariant. If a self-edge is the tip,
+  `migration new` and a snapshot-based `migration plan` need `--from <hash>`.
+  Otherwise `findLeaf` throws `MIGRATION.NO_TARGET`, as does migrate's
+  marker-mismatch branch. The ordinary migration adding `templateRecoveryId`
+  follows the last self-edge and preserves the earlier invariants. The next
+  migration adds owned sequences for templates, Extractions, batches and
+  finalizations. Existing rows keep order zero and their time and ID fallback.
+  The migration captures the trial status of each existing batch before
+  future approvals. Reapply the Studio role grants after updating a split-role
+  database so it can use the new sequences.
 - `pnpm --filter db db:init` replays authored forward migrations against
   `DATABASE_URL`. It does not reset or seed data and may deliberately target a
   deployment database.

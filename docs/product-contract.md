@@ -88,12 +88,19 @@ can send one separately recorded recovery with a stricter grammar. Both
 calls may be billed. A second loop stops the attempt. An ordinary reply
 length cutoff can still trigger the Article method's usual subdivision.
 
-On reopening the same PDF revision, Desktop can recover the latest finished
-template generation or proposed edit for the unchanged base revision.
+Reopen a template from any PDF in its project to recover the latest eligible
+generation or proposed edit. A request that used a PDF keeps the original
+reading even after reprocessing. Deleting its PDF ends recovery of that work.
+A finished generation may be saved only on its unchanged base revision.
 A generation without a base can initialize a first template only while
 the editor still has no template or draft. Proposed edits require review.
-Discard and clearing the project conversation retire the corresponding
-proposals. Local recovery never repeats an inference request.
+Discard retires the chosen proposal and earlier finished edits on that base.
+Local recovery never repeats an inference request.
+
+Clearing the project conversation also retires its outstanding proposals
+and generations awaiting recovery. The confirmation explains that saved
+templates and extractions survive. Finish or stop live conversation requests
+first. See [ADR 0029](adr/0029-the-researcher-clears-the-project-chat.md).
 
 Starting or retrying a Batch Schema Suggestion uses the selected PDF
 revisions and the assigned model directly. Desktop checks the destination,
@@ -559,6 +566,14 @@ pins. An explicit Run again creates a new batch. A repeated single request
 replays what it admitted. The same identity with a different request is a
 conflict. The Parsing Service refuses a document-scope
 result that is not exactly one record.
+
+Use creation order for templates, admission order for Extractions and
+batches, and finalization order for reviewed results. Keep timestamps for
+display. Changing the system clock must not change which result opens,
+which batch Stop targets or which review a project exports. A batch retains
+the trial status it had at admission. For records predating persisted order
+on Web, preserve the timestamp and ID fallback and the trial status visible
+when upgrading.
 
 Before stopping a paused or failed Extraction to start over, check that
 the replacement still uses the current PDF and Template Revision, that

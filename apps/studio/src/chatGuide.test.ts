@@ -274,12 +274,28 @@ describe('nextStep in a project', () => {
     const b = { ...a, batchExtractionId: 'other', extractionSchemaId: 'other-schema', createdAt: '2026-11-03T00:00:00.000Z' }
     const again = { ...a, batchExtractionId: 'again', createdAt: '2026-11-02T00:00:00.000Z' }
     const guide = { summary: summary({ runningBatch: { completedMemberCount: 0, memberCount: 1 } }),
-      extractionSchemaId: 'schema', batches: [b, a, again] }
+      extractionSchemaId: 'schema', batches: [b, { ...again, createdAt: '2026-10-30T00:00:00.000Z' }, a] }
     expect(step(guide)?.options[0]?.batchExtractionId).toBe('again')
     expect(step({ ...guide, runningBatchId: a.batchExtractionId })?.options[0]?.batchExtractionId).toBe(a.batchExtractionId)
     expect(step({ ...guide, roundId: a.batchExtractionId })?.options[0]?.batchExtractionId).toBe(a.batchExtractionId)
     expect(step({ ...guide, roundId: 'missing' })?.options).toEqual([])
     expect(step({ ...guide, batches: [b] })?.options).toEqual([])
+  })
+
+  it('shows the progress and pause of the pinned round while another one runs', () => {
+    const paused = batch([member('a'), { ...member('b'), executionStatus: 'PAUSED', completed: false },
+      { ...member('c'), executionStatus: 'FAILED', completed: false }, { ...member('d'), executionStatus: 'STOPPED', completed: false }])
+    const current = { ...batch([{ ...member('d'), executionStatus: 'RUNNING', completed: false }]), batchExtractionId: 'current' }
+    const active = { summary: summary({ runningBatch: { completedMemberCount: 0, memberCount: 1 } }),
+      runningBatchId: current.batchExtractionId, batches: [paused, current] }
+    expect(step({ ...active, roundId: paused.batchExtractionId })).toMatchObject({
+      notice: 'Extraction paused · 3/4', options: [{ action: 'stop-batch', batchExtractionId: paused.batchExtractionId }],
+    })
+    expect(step({ ...active, runningBatchId: undefined })?.options[0]?.batchExtractionId).toBe('current')
+    expect(step({ ...active, runningBatchId: undefined, batches: [paused] })?.options[0]?.batchExtractionId).toBe(paused.batchExtractionId)
+    expect(step(active)).toMatchObject({
+      notice: 'Extraction running · 0/1', options: [{ action: 'stop-batch', batchExtractionId: current.batchExtractionId }],
+    })
   })
 
   it('stops a running Batch Extraction from the chat while a member is at work', () => {
@@ -496,7 +512,7 @@ describe('nextStep in a project', () => {
         }),
         { nowMs: now },
       ).waiting,
-    ).toBe('Extraction running · 1/3')
+    ).toBe('Extraction paused · 1/3')
     // Its results are reviewed in the grid there, and a finished project is exported there.
     const reviewingBatch = summary({ phase: 'review', schemaStabilised: true, currentSchemaRevisionReviewed: true, pendingExtractionSourceDocumentCount: 0,
       extractedSourceDocumentCount: 4, reviewedSourceDocumentCount: 2 })
@@ -538,7 +554,8 @@ describe('nextStep in a project', () => {
     const pilot = { ...batch([member('a', true), member('b', true)]), batchExtractionId: 'pilot', createdAt: '2026-11-01T00:00:00.000Z' }
     const later = { ...batch([{ ...member('b'), extractionId: 'b-again' }, member('c', true)]), batchExtractionId: 'later', createdAt: '2026-11-02T00:00:00.000Z' }
     // b's newer result is not reviewed: its reviewed pilot result is exported.
-    const results = exportableResults(project({ summary: done, batches: [pilot, later] }))
+    const results = exportableResults(project({ summary: done,
+      batches: [{ ...later, createdAt: '2026-10-31T00:00:00.000Z' }, pilot] }))
     expect([...results].map(([id, { extractionId, batchExtractionId }]) => [id, extractionId, batchExtractionId])).toEqual([
       ['c', 'extraction-c', 'later'], ['a', 'extraction-a', 'pilot'], ['b', 'extraction-b', 'pilot']])
   })

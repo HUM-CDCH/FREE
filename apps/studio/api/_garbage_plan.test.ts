@@ -49,6 +49,7 @@ function scopes(
     documents?: readonly string[]
     revisions?: readonly string[]
     schemas?: readonly string[]
+    extractions?: readonly string[]
     suggestions?: Readonly<Record<string, { attempt: number; settled: boolean }>>
   } = {},
 ): ScopeSnapshot {
@@ -57,6 +58,7 @@ function scopes(
     sourceDocuments: new Set(input.documents ?? []),
     sourceRepresentationRevisions: new Set(input.revisions ?? []),
     extractionSchemas: new Set(input.schemas ?? []),
+    extractions: new Set(input.extractions ?? []),
     suggestions: new Map(Object.entries(input.suggestions ?? {})),
   }
 }
@@ -100,6 +102,7 @@ describe('rules shared by every plan', () => {
         row('extract:e1', 'PENDING'),
         row('suggest:s1:3', 'PENDING'),
         row('edit:o1', 'SUCCESS'),
+        row('correct:c1', 'PENDING', { attributes: { extractionId: 'e2' } }),
         row('ingest:p1:a', 'SUCCESS', {
           attributes: {
             projectContextId: 'p1',
@@ -116,6 +119,7 @@ describe('rules shared by every plan', () => {
       sourceDocumentIds: ['d1'],
       sourceRepresentationRevisionIds: ['r1'],
       extractionSchemaIds: ['x1'],
+      extractionIds: ['e2'],
       batchSchemaSuggestionIds: ['s1', 's2'],
     })
   })
@@ -125,6 +129,16 @@ describe('cancellation repair', () => {
   const repair = (liveStudio: WorkflowRow[], snapshot: ScopeSnapshot, liveKei: WorkflowRow[] = [],
     parents: ReadonlyMap<string, WorkflowRow> = new Map()) =>
     planCancellationRepair({ liveStudio, liveKei, parents, scopes: snapshot })
+
+  it('repairs only the orphaned correction after deleting a template and keeping its PDF', () => {
+    const gone = row(`correct:${uuid('a')}`, 'PENDING', { attributes: { projectContextId: PROJECT, extractionId: uuid('d') } })
+    const kept = row(`correct:${uuid('b')}`, 'PENDING', { attributes: { ...SCOPE, extractionId: uuid('e') } })
+    const snapshot = scopes({ ...EVERY_SCOPE, extractions: [uuid('e')] })
+    expect(repair([gone, kept], snapshot)).toEqual({ studio: [gone.workflowID], kei: [] })
+    const old = [gone, kept].map(status => ({ ...status, status: 'SUCCESS', completedAt: NOW - HOUR }))
+    const due = planStudioHistory({ rows: old, scopes: snapshot, nowMs: NOW, boot: workflowBoot(BOOT, old), policy: GC_POLICY })
+    expect(due).toEqual([gone.workflowID])
+  })
 
   it('never cancels an extract: workflow on domain grounds: Studio owns no such Extraction workflow', () => {
     const id = uuid('a')
@@ -258,6 +272,13 @@ describe('Studio history', () => {
       boot: workflowBoot(options.bootTimestampMs ?? BOOT, rows),
       policy: options.policy ?? GC_POLICY,
     })
+
+  it('keeps corrections for the same 24 hours as questions, including legacy corrections with only a project', () => {
+    const expired = row(`correct:${uuid('a')}`, 'SUCCESS', { completedAt: NOW - 25 * HOUR, attributes: SCOPE })
+    const legacy = row(`correct:${uuid('b')}`, 'ERROR', { completedAt: NOW - DAY, attributes: { projectContextId: PROJECT } })
+    const fresh = row(`correct:${uuid('c')}`, 'SUCCESS', { completedAt: NOW - DAY + 1, attributes: SCOPE })
+    expect(history([expired, legacy, fresh], scopes(EVERY_SCOPE)).sort()).toEqual([expired.workflowID, legacy.workflowID].sort())
+  })
 
   it('deletes settled interactive history after 24 h and background history after 30 days', () => {
     const [young, old] = [uuid('a'), uuid('b')]

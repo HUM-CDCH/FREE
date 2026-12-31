@@ -24,10 +24,10 @@ export default function ProjectStatus({
       summary={summary}
       batch={batch && {
         upload: batch.upload,
-        controls: ({ next, waiting }, lead) => (
+        controls: ({ next }, lead) => (
           <>
             {next?.step === 'batch' && (
-              <Button variant={lead === 'extract' ? 'positive' : 'secondary'} size="md" disabled={!!waiting} onClick={batch.extract}>
+              <Button variant={lead === 'extract' ? 'positive' : 'secondary'} size="md" onClick={batch.extract}>
                 {next.label}
               </Button>
             )}

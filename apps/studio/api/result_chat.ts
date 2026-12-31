@@ -2,14 +2,16 @@ import { createDurableRepository, DurableNotFound } from 'extraction/durable'
 import type { ResearcherProjectStore } from '../../../packages/db/src/project-store.js'
 import { studioDbos } from '../server/dbos.js'
 import { ApiError, apiErrorResponse, assertFormFields, json, parseFormRequest, parseTemperature } from './_http.js'
-import { awaitOperation, expectedModelRoutes, startOrJoinOperation, type ModelOperationClient } from './_model_operation.js'
+import { expectedModelRoutes, runProjectOperation, type ModelOperationClient } from './_model_operation.js'
 import { PROPOSE_RESULT_CORRECTIONS, type ResultCorrectionInput, type ResultCorrectionProposed } from './_result_correction_workflow.js'
 import { formChatHistory, formChatMessage, formContextIdentity } from './_schema_edit.js'
 import { chatViewSchema, type ChatView } from '../shared/schemaChat.contract.js'
 
 const FIELDS = ['extraction_id', 'snapshot_version', 'operation_id', 'message', 'history', 'temperature', 'view', 'expected_models'] as const
 
-type ResultHead = Readonly<{ projectId: string; snapshotVersion: number; feedbackVersion: number }>
+type ResultHead = Readonly<{
+  projectId: string; sourceRevisionId: string; sourceDocumentId?: string; snapshotVersion: number; feedbackVersion: number
+}>
 
 /** The snapshot named, or the latest one; refused while there is none. */
 function snapshotOf(form: FormData, head: ResultHead): number {
@@ -39,8 +41,8 @@ function formView(form: FormData): ChatView | null {
  * under the client-minted operation ID, so a repeated POST joins it. The reply is the proposal; nothing is saved.
  */
 export function createPostResultChat(
-  owner: string,
-  readHead: (extractionId: string) => Promise<ResultHead> = (id) => createDurableRepository(owner).read(id),
+  store: Pick<ResearcherProjectStore, 'researcherAccountId' | 'getTemplateRecoveryScope'>,
+  readHead: (extractionId: string) => Promise<ResultHead> = (id) => createDurableRepository(store.researcherAccountId).read(id),
   operations: () => ModelOperationClient = () => studioDbos().admission,
 ) {
   return async function POST(request: Request): Promise<Response> {
@@ -50,14 +52,15 @@ export function createPostResultChat(
       const message = formChatMessage(form, 'message')
       const extractionId = formContextIdentity(form, 'extraction_id')
       const operationId = formContextIdentity(form, 'operation_id')
-      const head = await readHead(extractionId).catch((error: unknown) => {
+      const readOwnedHead = () => readHead(extractionId).catch((error: unknown) => {
         if (error instanceof DurableNotFound) throw new ApiError(404, 'not_found', 'That Extraction was not found.')
         throw error
       })
+      const head = await readOwnedHead()
       const input: ResultCorrectionInput = {
         operationId,
         ...expectedModelRoutes(form),
-        owner,
+        owner: store.researcherAccountId,
         extractionId,
         snapshotVersion: snapshotOf(form, head),
         feedbackVersion: head.feedbackVersion,
@@ -67,15 +70,15 @@ export function createPostResultChat(
         view: formView(form),
       }
       const workflowID = `correct:${operationId}`
-      await startOrJoinOperation(operations(), {
+      const result = await runProjectOperation<ResultCorrectionProposed>(operations(), store, request.signal, {
         workflowName: PROPOSE_RESULT_CORRECTIONS,
         workflowID,
-        owner,
         input,
-        attributes: { projectContextId: head.projectId, extractionId },
-      })
-      const result = await awaitOperation<ResultCorrectionProposed>(operations(), workflowID, request.signal)
-      if (!result.ok) throw new ApiError(result.status, result.code, result.message)
+        attributes: {
+          projectContextId: head.projectId, extractionId, sourceRepresentationRevisionId: head.sourceRevisionId,
+          ...(head.sourceDocumentId && { sourceDocumentId: head.sourceDocumentId }),
+        },
+      }, readOwnedHead)
       return json(result.proposal)
     } catch (error) {
       return apiErrorResponse(error)
@@ -86,5 +89,5 @@ export function createPostResultChat(
 export function createResearcherApiHandlers(
   store: ResearcherProjectStore,
 ): Readonly<Record<string, (request: Request) => Response | Promise<Response>>> {
-  return { POST: createPostResultChat(store.researcherAccountId) }
+  return { POST: createPostResultChat(store) }
 }

@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises'
-import type { DBOSClient } from '@dbos-inc/dbos-sdk'
+import type { DBOSClient, WorkflowStatus } from '@dbos-inc/dbos-sdk'
 
 const TERMINAL = new Set(['SUCCESS', 'ERROR', 'CANCELLED', 'MAX_RECOVERY_ATTEMPTS_EXCEEDED'])
 
@@ -14,14 +14,19 @@ export type AwaitedWorkflow<T> =
 export async function awaitWorkflowOutcome<T>(
   client: Pick<DBOSClient, 'listWorkflows'>,
   workflowId: string,
-  options: { timeoutMs: number; signal?: AbortSignal; intervalMs?: number; now?: () => number },
+  options: {
+    timeoutMs: number; signal?: AbortSignal; intervalMs?: number; now?: () => number
+    /** A discarded operation can release its ID while an earlier handler is still waiting. */
+    matches?: (status: WorkflowStatus) => boolean
+  },
 ): Promise<AwaitedWorkflow<T>> {
-  const now = options.now ?? Date.now
+  const now = options.now ?? (() => performance.now())
   const deadline = now() + options.timeoutMs
   for (;;) {
     options.signal?.throwIfAborted()
     const [status] = await client.listWorkflows({ workflowIDs: [workflowId], loadInput: false, loadOutput: true })
     if (!status) return { state: 'stopped', status: 'MISSING' }
+    if (options.matches && !options.matches(status)) return { state: 'stopped', status: 'REPLACED' }
     if (status.status === 'SUCCESS') return { state: 'finished', output: status.output as T }
     if (TERMINAL.has(status.status)) return { state: 'stopped', status: status.status }
     const remaining = deadline - now()

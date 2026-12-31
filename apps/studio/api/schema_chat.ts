@@ -1,13 +1,12 @@
 import type { ResearcherProjectStore } from '../../../packages/db/src/project-store.js'
 import { studioDbos } from '../server/dbos.js'
 import {
-  ApiError,
   apiErrorResponse,
   assertFormFields,
   parseFormRequest,
 } from './_http.js'
 import { json, parseTemperature } from './_http.js'
-import { awaitOperation, expectedModelRoutes, startOrJoinOperation, type ModelOperationClient } from './_model_operation.js'
+import { expectedModelRoutes, runProjectOperation, type ModelOperationClient } from './_model_operation.js'
 import { formChatHistory, formChatMessage, formChatOffer, formContextIdentity, ownedSourceScope } from './_schema_edit.js'
 import { ANSWER_SCHEMA_CHAT, type SchemaChatAnswered, type SchemaChatInput } from './_schema_chat_workflow.js'
 
@@ -22,7 +21,7 @@ const FIELDS = [
   'expected_models',
 ] as const
 
-type SchemaChatStore = Pick<ResearcherProjectStore, 'researcherAccountId' | 'getSourceRepresentation'>
+type SchemaChatStore = Pick<ResearcherProjectStore, 'researcherAccountId' | 'getSourceRepresentation' | 'getTemplateRecoveryScope'>
 
 /**
  * A chat message before the first schema as a durable operation: ownership is checked here, in PostgreSQL; the model
@@ -56,15 +55,12 @@ export function createPostSchemaChat(
         temperature,
       }
       const workflowID = `chat:${operationId}`
-      await startOrJoinOperation(operations(), {
+      const result = await runProjectOperation<SchemaChatAnswered>(operations(), store, request.signal, {
         workflowName: ANSWER_SCHEMA_CHAT,
         workflowID,
-        owner: input.owner,
         input,
         attributes: { projectContextId, sourceDocumentId, sourceRepresentationRevisionId },
-      })
-      const result = await awaitOperation<SchemaChatAnswered>(operations(), workflowID, request.signal)
-      if (!result.ok) throw new ApiError(result.status, result.code, result.message)
+      }, () => ownedSourceScope(store, projectContextId, sourceRepresentationRevisionId))
       return json(result.reply)
     } catch (error) {
       return apiErrorResponse(error)
