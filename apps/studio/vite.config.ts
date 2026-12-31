@@ -254,6 +254,8 @@ export default defineConfig(({ command, mode }) => {
     ],
     build: {
       outDir: 'dist/client',
+      // Include the font licenses in the assets served under any Studio base path.
+      license: { fileName: 'assets/licenses.json' },
       emptyOutDir: true,
     },
     // Signed-out pages load the shared browser configuration without a

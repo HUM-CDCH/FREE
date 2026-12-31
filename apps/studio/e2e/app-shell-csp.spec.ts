@@ -13,6 +13,28 @@ test('the app shell policy runs the PDF viewer and its worker, and refuses inlin
   })
   await routeBundledDocument(page)
   await gotoAuthenticated(page, '/')
+  const missingFonts = await page.evaluate(async () => {
+    const variants = [
+      ['Albert Sans Variable', 500, 'normal'],
+      ['Source Serif 4 Variable', 600, 'normal'],
+      ['Source Serif 4 Variable', 400, 'italic'],
+      ['IBM Plex Mono', 400, 'normal'],
+      ['IBM Plex Mono', 500, 'normal'],
+      ['IBM Plex Mono', 600, 'normal'],
+    ] as const
+    const missing: string[] = []
+    for (const [family, weight, style] of variants) {
+      const font = `${style} ${weight} 16px "${family}"`
+      const faces = await document.fonts.load(font, 'Studio')
+      // load() may return the nearest weight or a non-italic substitute.
+      if (!faces.some((face) => {
+        const [min, max = min] = face.weight.split(' ').map(Number)
+        return face.status === 'loaded' && face.style === style && min <= weight && weight <= max
+      })) missing.push(font)
+    }
+    return missing
+  })
+  expect(missingFonts).toEqual([])
   await openBundledDocument(page)
   await expect(page.locator('.pdfViewer .page')).toHaveCount(6)
   await expect(page.locator('.pdfViewer .page canvas').first()).toBeVisible()

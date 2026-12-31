@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 import {
-  completeMockOidcLogin,
+  loginFrom,
   E2E_ORIGIN,
   loginResearcher,
   SECOND_E2E_ENTRA_OBJECT_ID,
@@ -27,7 +27,13 @@ async function openAccountMenu(page: import('@playwright/test').Page) {
 test('mock OIDC sign-in establishes a real Studio session @deterministic', async ({
   page,
 }) => {
+  const externalFonts: string[] = []
+  await page.route((url) => url.hostname === 'fonts.googleapis.com', (route) => {
+    externalFonts.push(new URL(route.request().url()).pathname)
+    return route.abort()
+  })
   await loginResearcher(page)
+  expect(externalFonts).toEqual([])
 
   const session = await page.request.get('/api/auth/session')
   await expect(session.json()).resolves.toMatchObject({ authenticated: true })
@@ -83,8 +89,7 @@ test('deep-link Entra sign-in and keyboard logout clear local authority @determi
     }),
   )
 
-  await page.goto('/projects?view=all#top')
-  await completeMockOidcLogin(page)
+  await loginFrom(page, '/projects?view=all#top')
   await expect(page).toHaveURL(/\/projects\?view=all#top$/)
   await expect(page.getByText('Development Researcher')).toBeVisible()
   await expect(
@@ -126,6 +131,15 @@ test('deep-link Entra sign-in and keyboard logout clear local authority @determi
   ).toHaveCount(0)
 })
 
+
+test('interactive sign-in restores a nested project link with its query and fragment @deterministic', async ({
+  page,
+}) => {
+  const path = '/projects/75000000-0000-4000-8000-000000000841/schemas?view=all#top'
+  await loginFrom(page, path)
+  await expect(page).toHaveURL(path)
+  await expect(page.getByRole('heading', { name: 'That project no longer exists' })).toBeVisible()
+})
 
 test('switching Entra accounts does not retain the previous project rail @deterministic', async ({
   page,

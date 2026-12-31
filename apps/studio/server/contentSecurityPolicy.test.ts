@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import {
   APP_SHELL_CONTENT_SECURITY_POLICY,
@@ -29,6 +30,14 @@ describe('app shell Content-Security-Policy', () => {
       expect(source).not.toMatch(/^'sha(256|384|512)-/)
     }
     expect(policy.has('form-action')).toBe(false)
+  })
+
+  it('starts without an external stylesheet or font host', () => {
+    const shell = readFileSync(new URL('../index.html', import.meta.url), 'utf8')
+    expect(shell).not.toMatch(/<link\b[^>]*\bhref=["'](?:https?:)?\/\//i)
+    const policy = directives(APP_SHELL_CONTENT_SECURITY_POLICY)
+    expect(policy.get('style-src')).toEqual(["'self'", "'unsafe-inline'"])
+    expect(policy.get('font-src')).toEqual(["'self'", 'data:'])
   })
 
   it("development adds only Vite's own inline scripts, by hash, and its HMR socket", () => {

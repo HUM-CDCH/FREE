@@ -105,12 +105,33 @@ function e2eIdentity(objectId: string): E2eIdentity {
   }
 }
 
-export async function completeMockOidcLogin(
+export async function loginFrom(
   page: Page,
+  path: string,
   objectId: string = DEVELOPMENT_ENTRA_OBJECT_ID,
 ): Promise<void> {
   const selected = e2eIdentity(objectId)
-  await page.locator('input[name="username"]').fill(selected.displayName)
+  const entry = new URL(path, E2E_ORIGIN)
+  if (entry.origin !== E2E_ORIGIN) throw new Error('Expected a local Studio URL.')
+  const destination = entry.pathname === e2eStudioPath('/auth/login')
+    ? e2eStudioPath('/projects')
+    : entry.pathname
+  // The mock server's interactive form links to Google Fonts. Keep the form,
+  // both redirects and Studio's own asset requests on their normal paths.
+  const fontHost = (url: URL) => url.hostname === 'fonts.googleapis.com'
+  await page.route(fontHost, (route) => {
+    const request = route.request()
+    if (request.resourceType() !== 'stylesheet' ||
+        new URL(request.frame().url()).pathname !== '/dev/authorize')
+      return route.fallback()
+    return route.fulfill({ contentType: 'text/css', body: '' })
+  })
+  try {
+    await page.goto(entry.href)
+    await page.locator('input[name="username"]').fill(selected.displayName)
+  } finally {
+    if (!page.isClosed()) await page.unroute(fontHost)
+  }
   await page.locator('textarea[name="claims"]').fill(
     JSON.stringify({
       tid: DEVELOPMENT_ENTRA_TENANT_ID,
@@ -128,17 +149,17 @@ export async function completeMockOidcLogin(
     page.locator('input[type="submit"]').click(),
   ])
   expect(callback.status(), 'Studio sign-in callback must redirect').toBe(302)
-  await page.waitForURL((url) => url.origin === E2E_ORIGIN && url.pathname === e2eStudioPath('/projects'))
+  await page.waitForURL((url) => url.origin === E2E_ORIGIN && url.pathname === destination)
 }
-
 export async function loginResearcher(
   page: Page,
   objectId: string = DEVELOPMENT_ENTRA_OBJECT_ID,
 ): Promise<void> {
-  await page.goto(
+  await loginFrom(
+    page,
     `${e2eStudioPath('/auth/login')}?${new URLSearchParams({
       fragmentCaptured: '1',
     })}`,
+    objectId,
   )
-  await completeMockOidcLogin(page, objectId)
 }
