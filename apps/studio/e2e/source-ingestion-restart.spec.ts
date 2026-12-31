@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { DBOSClient } from '@dbos-inc/dbos-sdk'
 import { expect, test, type Page } from '@playwright/test'
 import { spawnKeiStandIn, type KeiStandInProcess } from 'extraction/kei-stand-in-client'
+import pg from 'pg'
 import { STUDIO_APPLICATION, STUDIO_SCHEMA } from '../server/dbos.js'
 import { blankPdf } from '../test/support/pdf.js'
 import { E2E_ORIGIN, e2eStudioPath, loginResearcher } from './auth.js'
@@ -75,7 +76,31 @@ test('an admitted upload survives a Studio kill, stays on the page, and publishe
   expect((await opened.json()).sourceDocuments.map((document: { name: string }) => document.name)).toEqual(['restart.pdf'])
 })
 
-test('a failure stopped before a Studio restart can be dismissed after it', async ({ page }) => {
+// Move only this test's cancelled row. DBOS uses PostgreSQL time, which can step
+// backwards between the cancellation and the next Studio process.
+async function dateCancellation(workflowId: string, offsetMs: number) {
+  const connectionString = process.env.DATABASE_URL!
+  const url = new URL(connectionString)
+  if (!databaseReady() || url.hostname !== '127.0.0.1' || url.username !== 'free_e2e' || url.search ||
+      url.port !== process.env.FREE_PLAYWRIGHT_POSTGRES_PORT ||
+      url.pathname !== `/${process.env.FREE_PLAYWRIGHT_DATABASE_NAME}` || !/^\/free_test_[a-z0-9_]+$/.test(url.pathname))
+    throw new Error('Expected the disposable Playwright database.')
+  const client = new pg.Client({ connectionString })
+  await client.connect()
+  try {
+    const { rowCount } = await client.query(
+      `UPDATE dbos.workflow_status
+       SET updated_at = floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint + $2::bigint
+       WHERE current_database() ~ '^free_test_[a-z0-9_]+$' AND workflow_uuid = $1 AND status = 'CANCELLED'`,
+      [workflowId, offsetMs],
+    )
+    expect(rowCount).toBe(1)
+  } finally {
+    await client.end()
+  }
+}
+
+test('a stopped upload needs a Studio boot later than its cancellation before dismissal', async ({ page }) => {
   test.setTimeout(240_000)
   const project = await createProject(page, `Restart dismissal ${randomUUID()}`)
   await standIn!.policy({ convert: 'hold' })
@@ -94,10 +119,21 @@ test('a failure stopped before a Studio restart can be dismissed after it', asyn
   const dismiss = () => page.request.delete(
     `/api/project-contexts/${project}/source-ingestions/${encodeURIComponent(workflowId)}`, { headers })
 
-  const refused = await dismiss()
-  expect(refused.status(), await refused.text()).toBe(409)
-  expect((await refused.json()).error.code).toBe('ingestion_stopping')
+  const expectProtected = async () => {
+    const refused = await dismiss()
+    expect(refused.status(), await refused.text()).toBe(409)
+    expect((await refused.json()).error.code).toBe('ingestion_stopping')
+  }
+  await expectProtected()
 
+  // A new PID alone is insufficient if its database clock was behind the stop.
+  await dateCancellation(workflowId, 300_000)
+  await killStudio()
+  await expectProtected()
+
+  // An old timestamp alone is also insufficient without a matching boot snapshot.
+  await dateCancellation(workflowId, -300_000)
+  await expectProtected()
   await killStudio()
   const dismissed = await dismiss()
   expect(dismissed.status(), await dismissed.text()).toBe(204)

@@ -2,7 +2,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createServer, loadEnv, type Plugin } from 'vite'
+import { createServer, loadEnv, normalizePath, type Plugin } from 'vite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { currentDevelopmentProviders } from './server/developmentProviders.js'
 import studioConfig, {
@@ -285,7 +285,7 @@ function configureServerHook(plugin: Plugin) {
 }
 
 describe('Vite Hono integration', () => {
-  it('awaits the real SSR Codex provider when Vite closes, even before listen', async () => {
+  async function createSsrFixture() {
     const dbos = studioDbosModule()
     const stub = developmentServer({
       dbos,
@@ -307,6 +307,51 @@ describe('Vite Hono integration', () => {
         },
       }, apiFunctions('/')],
     })
+    return { server, dbos }
+  }
+
+  it('keeps key handoffs, logout and rotation in sync with already registered workflows on SSR reload', async () => {
+    const { server } = await createSsrFixture()
+    const account = 'researcher'
+    const address = { provider: 'openai-compatible', baseUrl: 'https://model.example/v1' } as const
+    const connection = { id: 'connection', ...address }
+    const loadKeys = async () =>
+      await server.ssrLoadModule('/api/_model_keys.ts') as typeof import('./api/_model_keys.js')
+    try {
+      const first = await loadKeys()
+      const workflow = first.studioProcess
+      const old = workflow.keys.handoff(account)
+      workflow.keys.put(account, connection.id, address, 'first')
+      server.environments.ssr.moduleGraph.onFileChange(normalizePath(join(import.meta.dirname, 'shared/modelKeys.contract.ts')))
+      const second = await loadKeys()
+      expect(second).not.toBe(first)
+      const http = second.studioProcess
+      http.keys.forgetAccount(account)
+      expect(workflow.keys.read(account, connection)).toBeNull()
+      expect(old.put(connection.id, address, 'late')).toBe(false)
+      expect(http).toBe(workflow)
+
+      const waiting = workflow.keys.wait(account, connection, undefined, 1_000)
+      http.keys.put(account, connection.id, address, 'replacement')
+      expect(await waiting).toBe('replacement')
+      server.environments.ssr.moduleGraph.onFileChange(normalizePath(join(import.meta.dirname, 'api/_model_keys.ts')))
+      const third = await loadKeys()
+      expect(third).not.toBe(second)
+      expect(third.studioProcess).toBe(workflow)
+      third.studioProcess.keys.remove(account, connection.id)
+      expect(workflow.keys.read(account, connection)).toBeNull()
+      const pending = http.keys.handoff(account)
+      http.keys.put(account, connection.id, address, 'last')
+      await server.close()
+      expect(workflow.keys.read(account, connection)).toBeNull()
+      expect(pending.put(connection.id, address, 'after shutdown')).toBe(false)
+    } finally {
+      await server.close()
+    }
+  }, 20_000)
+
+  it('awaits the real SSR Codex provider when Vite closes, even before listen', async () => {
+    const { server, dbos } = await createSsrFixture()
     const gate = Promise.withResolvers<void>()
     let provider: typeof import('./api/_provider.js') | undefined
     try {
@@ -583,6 +628,15 @@ describe('Vite Hono integration', () => {
     development.change(portsModule)
     await vi.advanceTimersByTimeAsync(100)
     expect(development.logger.warn).toHaveBeenCalledTimes(3)
+
+    // Both handlers and registered workflows keep the original model key cache.
+    for (const file of ['api/_model_keys.ts', 'shared/modelKeys.contract.ts']) {
+      const keysModule = `/workspace/apps/studio/${file}`
+      development.serverModules.add(keysModule)
+      development.change(keysModule)
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    expect(development.logger.warn).toHaveBeenCalledTimes(5)
   })
 
   it('a restarted dev server adopts the running DBOS, and closing the server it replaced leaves DBOS running', async () => {

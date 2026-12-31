@@ -5,12 +5,10 @@ import { adoptDevelopmentProviders, detachDevelopmentProviders } from './develop
 
 const RELOAD_COALESCE_MS = 50
 
-// A registered workflow keeps the module instances it was registered from (its
-// ports included), and the
-// running DBOS the configuration and queues it launched with, so
-// recomposition cannot adopt an edit to one of these.
+// A registered workflow keeps its ports and key cache. DBOS also retains the
+// configuration and queues it launched with until the process restarts.
 const RESTART_MODULE =
-  /(^|\/)(api\/_[a-z_]*_workflow\.ts|api\/_extractions\.ts|server\/(dbos|workflowOutcome|workflows)\.ts|packages\/extraction\/src\/workflows\.ts)$/
+  /(^|\/)(api\/_[a-z_]*_workflow\.ts|api\/_(extractions|model_keys)\.ts|shared\/modelKeys\.contract\.ts|server\/(dbos|workflowOutcome|workflows)\.ts|packages\/extraction\/src\/workflows\.ts)$/
 
 // Vite restarts a dev server by configuring the new server, whose host adopts
 // the running DBOS, before it closes the old one. Only the newest configured
@@ -95,7 +93,7 @@ export async function createDevelopmentHost<T>(
     if (!ssr.getModulesByFile(changed)) return
     if (RESTART_MODULE.test(changed))
       server.config.logger.warn(
-        'A DBOS workflow module changed: restart Studio to run the new workflow code (Compose restarts it on every server edit).',
+        'A module used by running workflows changed. Please restart Studio to load its new code (Compose restarts it on every server edit).',
       )
     ssr.onFileChange(changed)
     current = null

@@ -1,6 +1,10 @@
+import type { StudioProcess } from '../api/_model_keys.js'
+
 // The Vite configuration and each generation of its SSR graph are separate
-// modules. Share only providers that actually acquired a process or a sandbox.
+// modules. They share the running workflows' key cache and track providers
+// that actually acquired a process or a sandbox.
 type DevelopmentProviders = {
+  studioProcess?: StudioProcess
   stopping?: Promise<void>
   active: Set<{ close(): Promise<void> }>
 }
@@ -21,5 +25,6 @@ export function adoptDevelopmentProviders(): DevelopmentProviders {
 }
 
 export function detachDevelopmentProviders(providers: DevelopmentProviders) {
+  providers.studioProcess?.keys.clear()
   if (state[KEY] === providers) delete state[KEY]
 }

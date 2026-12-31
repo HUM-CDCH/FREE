@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { DBOS } from '@dbos-inc/dbos-sdk'
+import { currentDevelopmentProviders } from '../server/developmentProviders.js'
 import type { ModelConnection } from '../shared/modelConfig.contract.js'
 import {
   compareModelKeyRevisions,
@@ -58,7 +59,7 @@ export type ModelKeyCache = {
 
 const slot = (accountId: string, connectionId: string) => `${accountId}\u0000${connectionId}`
 
-export function createModelKeyCache(): ModelKeyCache {
+export function createModelKeyCache(isStopping?: () => boolean): ModelKeyCache {
   const held = new Map<string, Held>()
   const latestRevisions = new Map<string, { rev: string; kind: 'put' | 'remove' }>()
   const waiters = new Map<string, Set<() => void>>()
@@ -71,6 +72,8 @@ export function createModelKeyCache(): ModelKeyCache {
     key: string,
     revision?: string,
   ): boolean => {
+    // A handoff already waiting on I/O cannot refill a stopped development host.
+    if (isStopping?.()) return false
     const at = slot(accountId, connectionId)
     const current = latestRevisions.get(at)
     if (revision !== undefined) {
@@ -238,11 +241,15 @@ export async function requireModelKey(
   return key
 }
 
-/**
- * This Studio process's key cache and the boot ID that names it: a page that sees a new boot ID knows the keys it sent
- * are gone and sends them again. One process (decision 2), so one map; it empties when the process exits.
- */
-export const studioProcess: Readonly<{ bootId: string; keys: ModelKeyCache }> = {
+export type StudioProcess = Readonly<{ bootId: string; keys: ModelKeyCache }>
+
+// Registered workflows keep their imports when Vite reloads an HTTP handler.
+// Keep sign-out, handoff and the ID advertised to pages tied to the same map.
+const development = currentDevelopmentProviders()
+const createStudioProcess = (): StudioProcess => ({
   bootId: randomUUID(),
-  keys: createModelKeyCache(),
-}
+  keys: createModelKeyCache(development ? () => !!development.stopping : undefined),
+})
+export const studioProcess: StudioProcess = development
+  ? (development.studioProcess ??= createStudioProcess())
+  : createStudioProcess()
