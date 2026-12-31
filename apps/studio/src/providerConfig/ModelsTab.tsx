@@ -56,6 +56,7 @@ type Props = {
   setIngestionModel: (role: IngestionModelRole, key: string) => void
   extractionModelCopy?: ProviderConfigExtractionModelCopy
   ingestionSourceCopy?: string
+  localIngestion?: boolean
   extractionRouteMode?: 'listing' | 'connections'
   extractionRoutes?: ProviderConfigExtractionRoutes
   setExtractionRoute?: (role: ExtractionModelRole, route: Route | null) => void
@@ -74,6 +75,7 @@ export function ModelsTab({
   setIngestionModel,
   extractionModelCopy,
   ingestionSourceCopy,
+  localIngestion = false,
   extractionRouteMode = 'listing',
   extractionRoutes,
   setExtractionRoute,
@@ -85,6 +87,16 @@ export function ModelsTab({
   )
   const ingestionLabel = (role: IngestionModelRole, key: string) =>
     ingestionListing?.models[role].find((model) => model.key === key)?.label ?? key
+  const missing = localIngestion && ingestionListing
+    ? INGESTION_ROLES.flatMap(({ role }) => {
+        const key = draft.ingestionModels[role] ?? ingestionListing.defaults[role]
+        const selected = ingestionListing.models[role].find(model => model.key === key)
+        return selected?.serving ? [] : [selected?.label ?? key]
+      })
+    : []
+  const readingNotice = missing.length
+    ? `Missing PDF models — ${missing.join(', ')}. Manage them in PDF models.`
+    : localIngestion && !ingestionListing ? 'Could not list local PDF models.' : undefined
   const extractionRepo = (key: string) => extractionListing?.models.find((model) => model.key === key)?.repo ?? key
   const routeMode = extractionRouteMode === 'connections' && Boolean(setExtractionRoute)
   const fieldsRoute = extractionRoutes?.fields ?? null
@@ -115,15 +127,21 @@ export function ModelsTab({
           onOpen={() => setEditing(1)}
           onClose={() => setEditing(null)}
           onReset={() => INGESTION_ROLES.forEach(({ role }) => setIngestionModel(role, ''))}
+          note={readingNotice}
           summary={
-            ingestionListing ? (
+            readingNotice ?? (ingestionListing ? (
               <>
                 Scanned pages are read by <Model>{ingestionLabel('ocr', draft.ingestionModels.ocr ?? ingestionListing.defaults.ocr)}</Model>, page regions found
                 by <Model>{ingestionLabel('layout', draft.ingestionModels.layout ?? ingestionListing.defaults.layout)}</Model>.
               </>
+            ) : draft.ingestionModels.ocr || draft.ingestionModels.layout ? (
+              <>
+                <Model>{draft.ingestionModels.ocr ?? 'Deployment default'}</Model> selected for text recognition,{' '}
+                <Model>{draft.ingestionModels.layout ?? 'deployment default'}</Model> for page regions. Availability unknown.
+              </>
             ) : (
               "Scanned pages are read and their page regions found by the deployment's default models."
-            )
+            ))
           }
         >
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -131,11 +149,14 @@ export function ModelsTab({
               <Labeled key={role} label={label} hint={hint}>
                 <ListingPicker
                   ariaLabel={label}
-                  group={group}
+                  group={localIngestion ? (role === 'ocr' ? 'Local OCR engines' : 'Local layout detectors') : group}
                   value={draft.ingestionModels[role] ?? ''}
+                  resetLabel={localIngestion
+                    ? ingestionListing ? `Device default · ${ingestionLabel(role, ingestionListing.defaults[role])}` : 'Device default'
+                    : undefined}
                   defaultKey={ingestionListing?.defaults[role]}
                   choices={ingestionListing?.models[role].map(({ key, label: name, serving }) => ({ key, name, serving })) ?? null}
-                  unserved={unserved}
+                  unserved={localIngestion ? 'Not installed' : unserved}
                   onChange={(key) => setIngestionModel(role, key)}
                 />
               </Labeled>
@@ -201,12 +222,19 @@ export function ModelsTab({
                     : <><Model>{routeLabel(effectiveReasoningRoute)}</Model> reasons over the source.</>}
                 </>
               ) : (
-                extractionModelCopy?.empty ?? 'No extraction model is configured yet.'
+                routable.length
+                  ? 'Choose a model for field values from your connections.'
+                  : extractionModelCopy?.empty ?? 'No extraction model is configured yet.'
               )
             ) : extractionListing ? (
               <>
                 <Model>{extractionRepo(draft.extractionModels.fields ?? extractionListing.defaults.fields)}</Model> reads field values,{' '}
                 <Model>{extractionRepo(draft.extractionModels.reasoning ?? extractionListing.defaults.reasoning)}</Model> reasons over the source.
+              </>
+            ) : draft.extractionModels.fields || draft.extractionModels.reasoning ? (
+              <>
+                <Model>{draft.extractionModels.fields ?? 'Deployment default'}</Model> selected for field values,{' '}
+                <Model>{draft.extractionModels.reasoning ?? 'deployment default'}</Model> for reasoning. Availability unknown.
               </>
             ) : (
               extractionModelCopy?.empty ?? "The deployment's default models read field values and reason over the source."

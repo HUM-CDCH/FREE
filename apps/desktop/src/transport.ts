@@ -25,12 +25,13 @@ import {
   templateGenerationRequest,
   THINKING_OFF,
 } from '../../studio/shared/providerTransport.ts'
-import { FieldStream } from './field-stream.ts'
+import { FieldStream, JsonWhitespace, parseExtractionJson, repeatedCatalogItems } from './field-stream.ts'
 import { format, nuextractTemplate } from './format.ts'
 import {
   containsAuthUrl,
   httpBaseUrl,
   isValidModelId,
+  nativeFieldProtocol,
   validateConfig,
   type ClaudeAccountPin,
   type CodexAccountPin,
@@ -52,11 +53,18 @@ export type Request = {
   timeoutMs?: number
   /** Extend the worker's independent inactivity clock even before a complete field is available. */
   onProviderData?: () => void
+  /** Reader-only, after a checkpointed vLLM decoding loop. */
+  whitespaceGrammar?: string
+  /** Pre-preview selections keep the buffered field transport. */
+  bufferedFields?: boolean
   onFieldText?: (delta: string) => void
 }
 export type Reply = {
   text: string; inputTokens: number; outputTokens: number; finish?: 'length'
   reviewTokens?: [number, number | null][]
+  whitespaceLoop?: 'length'
+  /** A length cutoff dominated by whitespace, with no eligible recovery left. */
+  terminalWhitespace?: true
 }
 export type BeforeRetry = () => Promise<void> | void
 export type HttpModelInfo = { id: string; label?: string }
@@ -71,6 +79,9 @@ class Failure extends Error {
   }
 }
 function reject(code = 'incompatible_schema', unbilled = false): never { throw new Failure(code, unbilled) }
+export function isWhitespaceLoop(error: unknown): boolean {
+  return error instanceof Failure && error.message === 'whitespace_loop'
+}
 export function isUnbilledFailure(error: unknown): boolean {
   return error instanceof Failure && error.unbilled
 }
@@ -121,10 +132,10 @@ export function rejectEcho(text: string, key?: string, decodedStrings?: string[]
   }
 }
 
-function object(text: string) {
+function object(text: string, reader = false) {
   if (typeof text !== 'string') reject()
   let value
-  try { value = JSON.parse(text) } catch { reject() }
+  try { value = reader ? parseExtractionJson(text) : JSON.parse(text) } catch { reject() }
   if (value === null || typeof value !== 'object' || Array.isArray(value)) reject()
   return value
 }
@@ -989,9 +1000,9 @@ async function fetchWithCallTimeout(
       ...init, redirect: 'error', signal: combined,
       ...(onProviderData ? { dispatcher: extractionAgent } : {}),
     })
-    if (!response.ok || !response.body || !onProviderData) return { response, clear, abort, wasTimeout }
-    // Count actual bytes for ordinary JSON and streaming responses alike. Do not retain or
-    // publish any chunk here. The bounded reader still enforces the full response limit.
+    if (!response.body || !onProviderData) return { response, clear, abort, wasTimeout }
+    // A format refusal can precede an authorized fallback under the same worker timer.
+    // Count its bytes too. The bounded reader still enforces each response's size limit.
     const progress = new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
         if (chunk.byteLength && !combined.aborted) {
@@ -1096,7 +1107,7 @@ export async function tokenize(
   const system = schemaSystem(request.system, hidden ? undefined : schema)
   const promptOnly = promptOnlyCache.has(capabilityCacheKey(providerId, baseUrl, id, apiKey, responseFormat))
   const extra = !noExtraKwargsCache.has(capabilityCacheKey(providerId, baseUrl, id, apiKey))
-  const native = usesNuextractProtocol(providerDescriptors[providerId], id)
+  const native = nativeFieldProtocol(config)
   const init = providerJsonRequest(providerId, apiKey, native ? {
     model: id, add_generation_prompt: true, ...nuextractPrompt(request),
   } : {
@@ -1157,20 +1168,29 @@ function chosenTokens(text: unknown, content: unknown, limit: number): Reply['re
   if (offset === payload.length && result.some(([, p]) => p !== null)) return result
 }
 
-function fieldListener(request: Request) {
-  return typeof request.onFieldText === 'function' && request.schema &&
-    ['entry', 'document', 'record'].includes(request.stage) ? request.onFieldText : undefined
+function fieldListener(request: Request, nativeFields = false) {
+  if (request.onFieldText && request.schema && ['entry', 'document', 'record'].includes(request.stage)) {
+    return request.onFieldText
+  }
+  // Discovery and native Catalog entries still need provider progress when no preview is mounted.
+  if (request.onProviderData && (request.stage === 'discovery' || (nativeFields && request.stage === 'entry'))) {
+    return () => {}
+  }
 }
 
 async function completionBody(
   response: Response, abort: () => void, config: ModelConfig, listener?: Request['onFieldText'],
+  repeats?: (text: string) => boolean, whitespace?: JsonWhitespace,
 ) {
   const { providerId, apiKey } = config
   const type = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
   if (listener && (type === 'text/event-stream' ||
       (providerId === 'ollama' && (type === 'application/x-ndjson' || type === 'application/ndjson')))) {
     const kind = providerId === 'ollama' || providerId === 'anthropic' || providerId === 'google' ? providerId : 'openai'
-    const stream = new FieldStream(kind, listener, raw => rejectEcho(raw, apiKey))
+    const stream = new FieldStream(kind, listener, raw => rejectEcho(raw, apiKey), delta => {
+      if (repeats?.(delta)) reject('invalid_answer')
+      if (whitespace?.feed(delta).loop) reject('whitespace_loop')
+    })
     try {
       await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES, false, abort, bytes => stream.feed(bytes))
       return stream.result()
@@ -1183,7 +1203,10 @@ async function completionBody(
   // An endpoint can ignore stream=true and answer in one ordinary response.
   const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES, false, abort)
   rejectEcho(raw, apiKey)
-  return object(raw)
+  const body = object(raw)
+  const text = body.choices?.[0]?.message?.content
+  if (typeof text === 'string' && repeats?.(text)) reject('invalid_answer')
+  return body
 }
 
 function rejectsOption(body: string, option: 'logprobs' | 'stream'): boolean {
@@ -1226,87 +1249,33 @@ async function http(
   // P4R5-1: Verify live credential/pin state BEFORE initial HTTP dispatch (not only on retries).
   await runVerifyRetry(beforeRetry, signal)
 
-  // Native field extraction and template generation both require a single user message.
-  // Never downgrade to a generic JSON prompt if the native request fails.
-  if (nativeFields || (request.nuextractMode === true && usesNuextractProtocol(providerDescriptors[providerId], id))) {
-    const combinedPrompt = system.trim() ? `${system.trim()}\n\n${user}` : user
-    const payload = nativeFields
-      ? { model: id, temperature: 0, max_tokens, ...nativeFields }
-      : templateGenerationRequest(id, combinedPrompt, { maxTokens: max_tokens })
-    const endpoint = appendProviderResource(baseUrl, 'chat/completions')
-    const init = providerJsonRequest(providerId, apiKey, payload)
-    runVerifyDispatchSync(config, signal)
-    const { response, clear, abort, wasTimeout } = await fetchWithCallTimeout(
-      endpoint,
-      init,
-      signal,
-      timeoutMs,
-      request.onProviderData,
-    )
-    try {
-      if (!response.ok) {
-        const errBody = await readBoundedText(response, HTTP_ERROR_MAX_BYTES, false, abort).catch(() => '')
-        if ([401, 403].includes(response.status)) reject('credential_rejected', true)
-        if (response.status === 429) reject('provider_unavailable', true)
-        if (response.status >= 500) reject('provider_unavailable')
-        if (response.status === 404) reject('model_not_found', true)
-        if (/model.{0,64}(not[_ ]found|does not exist)/i.test(errBody)) reject('model_not_found')
-        if ((response.status === 400 || response.status === 422) && classifyHttp4xxError(errBody, id) === 'context_exceeded') {
-          reject('context_exceeded', true)
-        }
-        reject()
-      }
-      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES, false, abort)
-      rejectEcho(raw, apiKey)
-      const body = object(raw)
-      const choice = body.choices?.[0]
-      const finish = choice?.finish_reason
-      if (
-        body.choices?.length !== 1 ||
-        (finish !== 'stop' && finish !== 'length') ||
-        choice.message?.refusal ||
-        choice.message?.tool_calls?.length ||
-        choice.message?.function_call
-      ) {
-        reject()
-      }
-      const inputTokens = body.usage?.prompt_tokens
-      const outputTokens = body.usage?.completion_tokens
-      if (finish === 'length') {
-        return {
-          text: typeof choice.message?.content === 'string' ? choice.message.content : '',
-          inputTokens,
-          outputTokens,
-          finish: 'length',
-          promptOnly: true,
-        }
-      }
-      return { text: choice.message?.content, inputTokens, outputTokens, promptOnly: true }
-    } catch (error) {
-      if (signal?.aborted) reject('cancelled')
-      if (wasTimeout()) reject(request.onProviderData ? 'inference_timeout' : 'provider_unavailable', false)
-      throw error
-    } finally {
-      clear()
-    }
-  }
-
-  let capture = (providerId === 'vllm' || providerId === 'openai-compatible') &&
+  // Native fields and template generation use a single user message. A pre-inference
+  // stream refusal may remove streaming, never the required native protocol.
+  const native = nativeFields
+    ? { model: id, temperature: 0, max_tokens, ...nativeFields }
+    : request.nuextractMode && usesNuextractProtocol(providerDescriptors[providerId], id)
+      ? templateGenerationRequest(id, system.trim() ? `${system.trim()}\n\n${user}` : user, { maxTokens: max_tokens })
+      : null
+  let capture = !native && (providerId === 'vllm' || providerId === 'openai-compatible') &&
     id === REVIEW_MODEL && ['entry', 'record', 'document'].includes(request.stage) &&
     responseFormat === 'json_schema' && !request.nuextractMode && !noLogprobsCache.has(extraKey)
-  let listener = noFieldStreamCache.has(extraKey) ? undefined : fieldListener(request)
-  let sendExtraKwargs =
+  const grammar = request.whitespaceGrammar
+  const canRecover = !native && !config.legacyNuExtract && providerId === 'vllm' && request.onProviderData &&
+    (request.stage === 'record' || request.stage === 'entry') && responseFormat === 'json_schema'
+  let listener = noFieldStreamCache.has(extraKey) || (native && !nativeFields)
+    ? undefined : fieldListener(request, !!nativeFields) ?? (canRecover && !request.bufferedFields ? () => {} : undefined)
+  let sendExtraKwargs = !native &&
     (providerId === 'openai-compatible' || providerId === 'vllm') && !noExtraKwargsCache.has(extraKey)
-  let useStructuredFormat = responseFormat !== 'text' && !promptOnlyCache.has(promptKey)
+  let useStructuredFormat = !native && !grammar && responseFormat !== 'text' && !promptOnlyCache.has(promptKey)
 
   for (;;) {
-    const promptOnly = responseFormat !== 'text' && !useStructuredFormat
-    const effectiveSystem = promptOnly ? promptOnlySystem(system, responseFormat, hiddenPromptSchema) : system
-
-    const payload: Record<string, unknown> = {
+    const promptOnly = !!native || (!grammar && responseFormat !== 'text' && !useStructuredFormat)
+    const effectiveSystem = !native && promptOnly ? promptOnlySystem(system, responseFormat, hiddenPromptSchema) : system
+    const streaming = listener ? { stream: true, stream_options: { include_usage: true } } : {}
+    const payload: Record<string, unknown> = native ? { ...native, ...streaming } : {
       model: id,
       messages: [{ role: 'system', content: effectiveSystem }, { role: 'user', content: user }],
-      ...(listener ? { stream: true, stream_options: { include_usage: true } } : {}),
+      ...streaming,
       ...(capture && !promptOnly ? { logprobs: true, top_logprobs: 5 } : {}),
       ...(providerId === 'openai'
         ? { max_completion_tokens: max_tokens, store: false }
@@ -1324,7 +1293,9 @@ async function http(
                 : {}),
             }),
     }
-    if (useStructuredFormat) {
+    if (grammar) {
+      payload.structured_outputs = { grammar }
+    } else if (useStructuredFormat) {
       if (responseFormat === 'json_schema') {
         payload.response_format = { type: 'json_schema', json_schema: { name: 'reply', strict: true, schema } }
       } else if (responseFormat === 'json_object') {
@@ -1384,7 +1355,9 @@ async function http(
         }
         reject()
       }
-      const body = await completionBody(response, abort, config, listener)
+      const repeats = nativeFields && request.stage === 'entry' ? repeatedCatalogItems(user) : undefined
+      const guarded = canRecover && useStructuredFormat
+      const body = await completionBody(response, abort, config, listener, repeats, guarded ? new JsonWhitespace() : undefined)
       const choice = body.choices?.[0]
       const finish = choice?.finish_reason
       if (
@@ -1399,8 +1372,14 @@ async function http(
       const inputTokens = body.usage?.prompt_tokens
       const outputTokens = body.usage?.completion_tokens
       if (finish === 'length') {
+        const text = typeof choice.message?.content === 'string' ? choice.message.content : ''
+        // Distinguish the nature of the cutoff from eligibility for a recovery.
+        // A second loop must not look like a short budget and trigger Article subdivision.
+        const loop = providerId === 'vllm' && request.onProviderData && ['entry', 'record'].includes(request.stage)
+          && new JsonWhitespace().feed(text).dominated
         return {
-          text: typeof choice.message?.content === 'string' ? choice.message.content : '',
+          text,
+          ...(loop && (guarded ? { whitespaceLoop: 'length' as const } : { terminalWhitespace: true as const })),
           inputTokens,
           outputTokens,
           finish: 'length',
@@ -3027,6 +3006,33 @@ export function resolveClaudeExecutable(explicit?: ClaudeExecutableInput): { bin
   return null
 }
 
+// Extraction runs in prompt-only mode. Protocol chatter, empty deltas and echoed
+// assistant messages must not keep the call alive or become the final answer.
+function claudeExtractionEvent(line: string): 'result' | 'delta' | null {
+  const event = object(line)
+  if (event.type === 'result') return 'result'
+  if (event.type === 'system') {
+    if (event.subtype === 'compact_boundary' || (event.subtype === 'init' &&
+        (event.tools?.length || event.mcp_servers?.length))) reject()
+    return null
+  }
+  const allowedBlock = (block: { type?: string }) =>
+    block?.type === 'text' || block?.type === 'thinking' || block?.type === 'redacted_thinking'
+  if (event.type === 'assistant') {
+    const content = event.message?.content
+    if (!Array.isArray(content) || !content.every(allowedBlock)) reject()
+    return null
+  }
+  if (event.type !== 'stream_event') return null
+  const part = event.event
+  if (part?.type === 'content_block_start' && !allowedBlock(part.content_block)) reject()
+  const delta = part?.delta
+  const value = delta?.type === 'text_delta' ? delta.text
+    : delta?.type === 'thinking_delta' ? delta.thinking
+      : delta?.type === 'input_json_delta' ? delta.partial_json : null
+  return typeof value === 'string' && value.length ? 'delta' : null
+}
+
 async function runBoundedProcess(
   bin: string,
   args: string[],
@@ -3076,6 +3082,8 @@ async function runBoundedProcess(
     spawnError = err as NodeJS.ErrnoException
   })
   child.stdin!.on('error', () => kill())
+  const progress = options.onProviderData
+  let invalidStream = false
   child.stdout!.on('data', (chunk: Buffer) => {
     outBytes += chunk.byteLength
     if (outBytes > options.maxStdoutBytes) {
@@ -3083,12 +3091,27 @@ async function runBoundedProcess(
       kill()
       return
     }
-    if (chunk.byteLength && options.onProviderData && !combined.aborted) {
-      timer.refresh()
-      options.onProviderData()
-    }
-    outChunks.push(chunk)
+    if (!progress) outChunks.push(chunk)
   })
+  if (progress) {
+    // Count all wire bytes above, but retain only one validated result line.
+    const lines = createInterface({ input: child.stdout!, crlfDelay: Infinity })
+    const invalid = () => { invalidStream = true; kill() }
+    lines.on('error', invalid)
+    lines.on('line', line => {
+      if (combined.aborted || invalidStream || outOverflow || !line.trim()) return
+      try {
+        const output = claudeExtractionEvent(line)
+        if (!output) return
+        if (outChunks.length) return invalid()
+        if (output === 'result') outChunks.push(Buffer.from(line))
+        timer.refresh()
+        progress()
+      } catch {
+        invalid()
+      }
+    })
+  }
   child.stderr!.on('data', (chunk: Buffer) => {
     if (errBytes >= options.maxStderrBytes) return
     const keep = chunk.subarray(0, Math.max(0, options.maxStderrBytes - errBytes))
@@ -3107,6 +3130,7 @@ async function runBoundedProcess(
   })
   clearTimeout(timer)
   combined.removeEventListener('abort', onAbort)
+  if (invalidStream && !combined.aborted) reject()
   if (outOverflow) {
     return {
       stdout: '',
@@ -3277,7 +3301,9 @@ async function claudeCode(
   const args = [
     ...resolved.prefixArgs,
     '-p',
-    '--output-format', 'json',
+    '--output-format', ...(request.onProviderData
+      ? ['stream-json', '--verbose', '--include-partial-messages']
+      : ['json']),
     '--model', model,
     '--tools', '',
     '--permission-mode', 'dontAsk',
@@ -3363,6 +3389,11 @@ export async function complete(
   config = { ...config }
   validateConfig(config)
   const responseFormat: ResponseFormat = request.responseFormat ?? (request.schema ? 'json_schema' : 'json_object')
+  if (request.whitespaceGrammar !== undefined && (
+    !request.whitespaceGrammar || config.providerId !== 'vllm' || !request.onProviderData ||
+    responseFormat !== 'json_schema' || !['entry', 'record'].includes(request.stage) || request.nuextractMode ||
+    usesNuextractProtocol(providerDescriptors.vllm, config.id)
+  )) reject('incompatible_schema', true)
   const hiddenSchema = Boolean(request.schema?.['x-free-hidden'])
   let schema: Record<string, unknown> | undefined
   let decoding: Record<string, unknown> | undefined
@@ -3410,8 +3441,8 @@ export async function complete(
     } else if (config.providerId === 'google') {
       reply = await httpGoogle(config, body, hiddenSchema ? schema : undefined, signal, beforeRetry)
     } else {
-      const nativeFields = responseFormat === 'json_schema' && ['document', 'record', 'entry'].includes(request.stage)
-        && usesNuextractProtocol(providerDescriptors[config.providerId], config.id)
+      const nativeFields = responseFormat === 'json_schema' && ['probe', 'document', 'record', 'entry'].includes(request.stage)
+        && nativeFieldProtocol(config)
         ? nuextractPrompt(request)
         : undefined
       reply = await http(config, body, hiddenSchema ? schema : undefined, signal, beforeRetry, nativeFields)
@@ -3425,19 +3456,23 @@ export async function complete(
       if (request.stage === 'chat' || request.stage === 'schema' || request.stage === 'schema-edit' || request.stage === 'result-correction') {
         reject('model_output_truncated')
       }
-      return { text: '', inputTokens: reply.inputTokens, outputTokens: reply.outputTokens, finish: 'length' }
+      return { text: '', inputTokens: reply.inputTokens, outputTokens: reply.outputTokens, finish: 'length',
+        ...(reply.whitespaceLoop && { whitespaceLoop: reply.whitespaceLoop }),
+        ...(reply.terminalWhitespace && { terminalWhitespace: true }) }
     }
     if (typeof reply.text !== 'string') reject()
     rejectEcho(reply.text, config.apiKey)
     if (responseFormat === 'json_schema' && schema) {
       let text = reply.text
       let result: Record<string, unknown>
+      const reader = !!request.onProviderData &&
+        ['document', 'record', 'entry', 'discovery', 'grounding', 'arbitration', 'verification'].includes(request.stage)
       try {
-        result = object(text)
+        result = object(text, reader)
       } catch (err) {
         if (!reply.promptOnly) throw err
         text = stripOuterJsonFraming(text)
-        result = object(text)
+        result = object(text, reader)
       }
       if (Array.isArray(schema.required) && schema.required.some(k => !Object.hasOwn(result, k))) reject()
       if (schema.additionalProperties === false && Object.keys(result).some(k => !Object.hasOwn((schema.properties ?? {}) as Record<string, unknown>, k))) reject()

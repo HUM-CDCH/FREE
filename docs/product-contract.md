@@ -22,9 +22,11 @@ is absent. Tauri locks its private archive and starts one TypeScript writer over
 inherited pipes. There is no HTTP listener for project data. The local writer uses SQLite with WAL and full synchronization, persisting projects, source revisions, multi-template revisions (`extraction_schema` and `schema_revision`), project chat (`project_chat`), extractions, and review decisions locally. A committed turn binds the attempt, input selection, result version, values, evidence and coverage. Following an unclean exit the researcher must request resumption. Resume explicitly retries unresolved requests and can incur another charge. There is no automatic retry after interruption. A stopped extraction cannot be resumed.
 
 The desktop uses the same Article and Unified Catalog readers, schema and
-durable value contracts as the web service. New Desktop Article extractions use
-`source_spans` with `document_overflow: "batches"`, `batches_version: 2` and
-`row_blocks: "auto"` and `object_batches: "split"`.
+durable value contracts as the web service. New Desktop Article extractions pin
+`document_overflow: "batches"` and `object_batches: "split"`. The default
+`source_spans` reader also pins `batches_version: 2` and `row_blocks: "auto"`.
+Desktop uses the literal-field reader without these two pins for bounded
+context, structured rendering or verification other than source labels.
 New Desktop Catalog extractions also pin `document_links: "lexical"`.
 Resume and edits that keep the reader preserve the original
 pins, including selections that omit `row_blocks` or both `row_blocks` and
@@ -79,7 +81,12 @@ a read-only preview scoped to the current running attempt and selection.
 The writer screens partial text before projection and projected fields
 before display. Only completed source selections resolve to pinned text.
 Previews remain in memory. Replay, review and export use committed data.
-An interrupted stream cannot trigger automatic inference replay.
+A transport interruption never triggers automatic inference replay. A
+recognized whitespace loop in a schema-constrained vLLM record or catalog
+entry is a classified result. After saving that outcome, Web and Desktop
+can send one separately recorded recovery with a stricter grammar. Both
+calls may be billed. A second loop stops the attempt. An ordinary reply
+length cutoff can still trigger the Article method's usual subdivision.
 
 On reopening the same PDF revision, Desktop can recover the latest finished
 template generation or proposed edit for the unchanged base revision.
@@ -267,8 +274,12 @@ FREE's normative product and safety contract is:
    Extraction Method Settings: per Extraction Strategy, how future Extractions
    run (the Model Configuration page's Advanced tab). Unset settings keep the
    service defaults. Article records the shared Studio and Parsing Service
-   default explicitly: the whole source, source selections in batches on supported instruction models,
-   and large checks in windows. The `source_spans` reader hydrates quoted, unrestricted verbatim record fields
+   default explicitly. It reads the whole source, uses source selections in batches on supported
+   instruction models and checks large inputs in windows. Advanced settings also support windowed
+   context, text quotations and disabling verification. Declared calculations require full-source
+   Article, plain text, semantic verification and the source reader. Historical `source_batch`
+   selections keep their reader. Catalog reserves `_item_text` as a direct child of a list.
+   The `source_spans` reader hydrates quoted, unrestricted verbatim record fields
    from the selected OCR slices (LF between blocks), including in its bounded fallback. A foreign or ambiguous
    address cannot supply a value. For a quoted date returned as a full ISO day, this reader locates every
    valid ISO or full-month spelling in the verified passage or cell (primary in `location.spans` and any repeated
@@ -549,6 +560,13 @@ replays what it admitted. The same identity with a different request is a
 conflict. The Parsing Service refuses a document-scope
 result that is not exactly one record.
 
+Before stopping a paused or failed Extraction to start over, check that
+the replacement still uses the current PDF and Template Revision, that
+pending input changes have been resolved, and that another unfinished
+Extraction would not prevent the new single start. Stop and replacement
+admission commit together. Refusing or rolling back the replacement leaves
+the previous Extraction open.
+
 Pause drains admitted calls and saves their output before the Extraction
 becomes Paused; Stop is terminal and keeps saved values and corrections; Retry
 continues a failed Extraction with its saved work and may repeat the same model
@@ -574,7 +592,10 @@ it stays openable and exportable when paused, failed or stopped. A Batch
 Extraction's review grid shows side by side the latest values of each member
 that has saved some and has completed once or is paused, stopped or failed;
 each decision there is a correction of one value, and each member's
-review is finalized on its own (ADR 0030). Batch JSON and the XLSX Members
+review is finalized on its own (ADR 0030). When members have revised
+inputs, a shared column and its bulk approval cover the same field ID
+and producing definition. Renamed, retyped or differently scoped fields
+appear separately. Batch JSON and the XLSX Members
 sheet include members without a published result or saved records. CSV and
 the Results sheet contain only saved records. A spreadsheet export follows each field
 that has a Value Disagreement with a review column and an alternatives column;

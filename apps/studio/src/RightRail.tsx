@@ -5,6 +5,7 @@ import type { SelectionChannel } from './selectionChannel'
 import DocumentRail from './DocumentRail'
 import { RailPanel, type RailView } from './RailLayout'
 import { Button } from './ui'
+import { TemplateExitWarning } from './projectContexts/TemplateExit'
 import type { SchemaPanelProps } from './SchemaPanel'
 import { useCallback, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type { SchemaEditorController } from './currentSchemaRevision'
@@ -12,6 +13,7 @@ import type { PinnedExtractionSource, DurableReviewProgress } from './durableExt
 import { DurableResults } from './DurableResults'
 import { createCellDrafts } from './cellDrafts'
 import { durableRailModel, reviewState, statusLine, type ReviewEvidenceLink } from './durableRailModel'
+import type { ControlTarget } from './chatGuide'
 import type { RailChatProps } from './RailChat'
 import { continuation, PAUSE_DESCRIPTION } from './extractionControl'
 import { useSchemaChat, type ChatScope } from './useSchemaChat'
@@ -89,7 +91,10 @@ type RightRailProps = {
   onReviewProgress?:(progress:DurableReviewProgress|null)=>void
   onReviewFinalized?:()=>void
   /** Run extraction from the chat's step, where the workspace offers it. */
-  run?: { start: () => void; available: boolean; restartUnavailableReason?: string | null } | null
+  run?: Omit<NonNullable<RailChatProps['run']>, 'unavailableReason' | 'restart'> & {
+    restart?: (target: ControlTarget) => void
+  } | null
+  onHistoryResultOpened?: () => void
   /** Commands for the extraction displayed in Results. */
   control?: { command: (action: 'pause' | 'resume' | 'retry' | 'stop') => void; busy: boolean } | null
   /** The project's workflow, which the chat's steps lead. */
@@ -144,6 +149,7 @@ function RightRail({
   onPinnedDocument,
   onReviewProgress,
   onReviewFinalized,
+  onHistoryResultOpened,
   run = null,
   control = null,
   project = null,
@@ -174,15 +180,23 @@ function RightRail({
   const shownReader = inspection.reader
   const inspectedReading = useDurableReading(shownReader === latestReader ? null : shownReader)
   const shownReading = shownReader === latestReader ? latestReading : inspectedReading
+  const resume = continuation(shownReading?.state)
+  const executionStatus = shown?.extractionId === latestAttempt?.extractionId
+    ? shown?.executionStatus : shownReading?.state?.status ?? shown?.executionStatus
   // The chat corrects the result Results actually displays (including local History cuts), never read-only cuts (ADR 0035).
   const shownExtractionId = shown?.extractionId ?? null
   // R23-4: Explicit reset nonce so requesting a live (or different) cut of the already-displayed
   // extraction from Compare remounts DurableResults and clears any local History cut override.
   const [resultsResetNonce, setResultsResetNonce] = useState(0)
-  const { activeDisplayedCut, handleDisplayedCut, localHistoricalCutReadOnly, shownReadOnly, resultsKey, shownCut } = useDisplayedReview({
+  const { activeDisplayedCut, handleDisplayedCut, localHistoricalCutReadOnly, shownReadOnly, resultsKey, shownCut,
+    openingHistory, trackHistoryRead, historyVisit } = useDisplayedReview({
     extractionId: shownExtractionId, initialCut: inspection.cut, readOnly: inspection.readOnly, nonce: resultsResetNonce,
     onLive: next => onOpenExtraction?.(next.extractionId),
   })
+  const state = shownReading?.state
+  const target = state?.selection?.id && state.extractionId === shownExtractionId
+    ? { selectionId: state.selection.id, controlVersion: state.controlVersion } : undefined
+  const restart = run?.restart
   const shownPage = shownReading?.latestPage?.extractionId === shownExtractionId
     ? shownReading.latestPage
     : null
@@ -236,7 +250,7 @@ function RightRail({
     ? statusLine(shownReading.state, shownModel, shown.strategy === 'ARTICLE', reviewState(shownPage) === 'reviewed')
     : null
 
-  return (
+  const rail = (
     <DocumentRail
       open={open}
       onToggle={onToggle}
@@ -255,19 +269,27 @@ function RightRail({
       template={{ schema, onClearDraft, sourceDocumentName, sourceRepresentationId, schemaName, onRenameSchema, recordScope }}
       guidance={{
         chat, corrections, readOnly: shownReadOnly || !!pendingTemplate, recipients,
-        readOnlyReason: pendingTemplate ? 'Finish the previous template edit to continue in chat.' : undefined,
+        readOnlyReason: openingHistory ? 'Opening saved results…'
+          : pendingTemplate ? 'Finish the previous template edit to continue in chat.' : undefined,
         onGenerate: shownReadOnly || (recipients !== undefined && !recipients?.template) ? undefined : onGenerateInstructions,
-        run: localHistoricalCutReadOnly ? null : run && { ...run, unavailableReason: runUnavailableReason ?? null },
-        control: localHistoricalCutReadOnly ? null : control && (() => {
-          const { blocked, description } = continuation(shownReading?.state)
-          return { ...control, continueBlocked: blocked, continueDescription: description, pauseDescription: PAUSE_DESCRIPTION }
-        })(),
+        run: localHistoricalCutReadOnly ? null : run && {
+          ...run, unavailableReason: runUnavailableReason ?? null,
+          restart: restart && target ? () => restart(target) : undefined,
+          restartUnavailableReason: resume.blocked ?? run.restartUnavailableReason,
+        },
+        control: localHistoricalCutReadOnly ? null : control && {
+          ...control, continueBlocked: resume.blocked, continueDescription: resume.description, pauseDescription: PAUSE_DESCRIPTION,
+        },
         monitored: latestAttempt && { extractionId: latestAttempt.extractionId, status: latestAttempt.executionStatus },
         latest: shown ? {
           extractionId: shown.extractionId,
+          target: target && { ...target, historyVisit },
           previousExtractionId: shown.extractionId === latestAttempt?.extractionId ? previousExtractionId : null,
-          schemaRevisionId: shown.schemaRevisionId,
-          status: shown.extractionId === latestAttempt?.extractionId ? shown.executionStatus : shownReading?.state?.status ?? shown.executionStatus,
+          // Resume uses the adopted selection, even before its first publication.
+          schemaRevisionId: executionStatus === 'PAUSED' || executionStatus === 'FAILED'
+            ? shownReading?.state?.selection?.schemaRevisionId ?? shown.schemaRevisionId
+            : shown.schemaRevisionId,
+          status: executionStatus ?? shown.executionStatus,
           progress: shownStatus && `${shownStatus.word} ${shownStatus.rest}`.trim(),
           toCheck: shownModel?.counts.toCheck ?? null,
         } : null,
@@ -276,6 +298,7 @@ function RightRail({
       alerts={<>
         {pendingTemplate && <p role="status" className="border-b border-line px-3 py-2 text-compact">
           Finish or cancel the open edit or proposal on {schemaName ?? 'the previous template'} to switch to {pendingTemplate}.
+          {chat.proposalReview.pending && <button type="button" className="ml-1 text-accent underline" onClick={chat.proposalReview.discard}>Discard proposal</button>}
         </p>}
         {open && onOpenBlockingExtraction && <div className="flex flex-col items-start gap-2 border-b border-line px-3 py-3 text-compact">
           <p role="status">{runUnavailableReason}</p>
@@ -328,7 +351,12 @@ function RightRail({
           historySlot={historySlot}
           headerSlot={headerSlot}
           historyShown={open && activeView === 'history'}
-          onShowResults={() => handleViewChange('results')}
+          onShowResults={read => {
+            trackHistoryRead(read)
+            // Invalidate a pending restart at the click, before the saved page loads.
+            onHistoryResultOpened?.()
+            handleViewChange('results')
+          }}
           onShowHistory={() => handleViewChange('history')}
           nextReview={nextReview}
           proposed={shownReadOnly ? null : proposed}
@@ -384,6 +412,17 @@ function RightRail({
       ) : undefined}
     />
   )
+  return <>
+    <TemplateExitWarning
+      schema={schema}
+      pendingProposal={!!chat.proposalReview.pending}
+      onReturn={() => {
+        if (!open) onToggle()
+        handleViewChange(chat.proposalReview.pending ? 'chat' : 'schema')
+      }}
+    />
+    {rail}
+  </>
 }
 
 export default RightRail

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { copyFileSync, existsSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { strFromU8, unzipSync } from 'fflate'
 import { activeMethod, REFERENCE_ARTICLE } from 'extraction/extraction-method'
@@ -12,16 +13,20 @@ import {
   projectExtractionsResponseSchema,
 } from '../../studio/shared/batchExtraction.contract.ts'
 import { sourceIngestionListingSchema } from '../../studio/shared/sourceDocumentIngestion.contract.ts'
-import type { ExportBatchMemberPin } from '../src/batch.ts'
+import { backup, migrate, restore } from '../src/archive.ts'
+import { BatchStore, type ExportBatchMemberPin } from '../src/batch.ts'
 import { Connections } from '../src/connections.ts'
+import { DefinitionStore } from '../src/definition.ts'
 import { directory } from '../src/directory.ts'
+import { DurableStore } from '../src/durable.ts'
 import { Engine } from '../src/engine.ts'
 import { IngestionQueue } from '../src/ingestion.ts'
 import { render } from '../src/export.ts'
 import { Library, type SourceLayout } from '../src/library.ts'
+import { fingerprint, Queue } from '../src/queue.ts'
 import { Reviews } from '../src/reviews.ts'
 import { Workspace } from '../src/workspace.ts'
-import { definition, fixture } from './archive.mts'
+import { definition, fixture, restorePreV11Index } from './archive.mts'
 
 function makeValue(
   id: string,
@@ -108,6 +113,8 @@ test('new batches refuse stale saved settings before dispatch, including on an e
   }
   const stale = activeMethod(null, { article: { ...REFERENCE_ARTICLE, grounding_overflow: null } }, 'ARTICLE')
   for (const force of [false, true]) {
+    const expectedCredentialGenerations = { [ctx.target.id]: ctx.conns.credentialGeneration(ctx.target.id) + 1 }
+    await assert.rejects(ctx.call('openBatchExtraction', { ...input, force, expectedCredentialGenerations }), /connection_changed/)
     await assert.rejects(ctx.call('openBatchExtraction', { ...input, force, method: stale }), /method_changed/)
   }
   assert.equal(ctx.q.db.prepare('SELECT count(*) n FROM batch_extraction').get()?.n, 0)
@@ -157,6 +164,49 @@ test('Catalog calculations are rejected on save and admission but a historical t
   const fixed = await ctx.call('appendSchemaRevision', { ...append, definition: catalog })
   assert.deepEqual(ctx.lib.schema(fixed.schemaRevisionId).definition, catalog)
 })
+
+for (const reason of ['stale_schema', 'invalid_extraction_method']) {
+  test(`reopening an admitted batch bypasses ${reason} only for an exact replay`, async t => {
+    let dispatches = 0
+    const ctx = await setupWorkspace(t, { runJob() { dispatches++; throw Error('provider_unavailable') } })
+    const { id: projectId } = await ctx.call('createProject', { name: 'Historic template' })
+    const source = await ctx.lib.importPDF(projectId, ctx.file)
+    const catalog = { ...definition, recordScope: 'records' }
+    const { extractionSchemaId, schemaRevisionId } = await ctx.call('initializeSchemaRevision', {
+      projectId, name: 'Test', definition: catalog,
+    })
+    const input = {
+      projectId, schemaRevisionId, strategy: 'CATALOG', trial: true, sourceDocumentIds: [source.documentId],
+      expectedSourceRevisionIds: [source.id], target: ctx.target,
+    }
+    const first = await ctx.call('openBatchExtraction', input)
+    await ctx.engine.idle()
+    if (reason === 'stale_schema') {
+      await ctx.call('appendSchemaRevision', {
+        projectId, extractionSchemaId, baseRevisionId: schemaRevisionId,
+        definition: { ...catalog, recordDescription: 'Revised' },
+      })
+    } else {
+      // Simulate a Catalog calculation admitted by a build predating the reader check.
+      const legacy = { ...catalog, schemaNodes: [
+        { id: 'net', name: 'net', type: 'number', calculation: 'difference', evidencePolicy: 'derived' },
+      ] }
+      const job = ctx.q.get(first.batchExtraction.members[0].extractionId)
+      const inputs = { ...job.inputs, schema: legacy }
+      ctx.db.prepare('UPDATE schema_revision SET definition=? WHERE id=?').run(JSON.stringify(legacy), schemaRevisionId)
+      ctx.db.prepare('UPDATE selection SET inputs=? WHERE job=? AND ordinal=1').run(JSON.stringify(inputs), job.id)
+      ctx.db.prepare('UPDATE job SET fingerprint=? WHERE id=?').run(fingerprint(inputs), job.id)
+    }
+    const reopened = await ctx.call('openBatchExtraction', input)
+    assert.equal(reopened.disposition, 'replayed')
+    assert.equal(reopened.batchExtraction.batchExtractionId, first.batchExtraction.batchExtractionId)
+    await assert.rejects(ctx.call('openBatchExtraction', { ...input, force: true }), new RegExp(reason))
+    await assert.rejects(ctx.call('openBatchExtraction', { ...input, startPage: 2 }), new RegExp(reason))
+    await ctx.engine.idle()
+    assert.equal(dispatches, 1)
+    assert.equal(ctx.db.prepare('SELECT count(*) AS n FROM job').get()?.n, 1)
+  })
+}
 
 test('completed pilots reopen in either document order and after reprocessing, until an explicit fresh run', async (t) => {
   const dispatches: string[] = []
@@ -213,6 +263,156 @@ test('completed pilots reopen in either document order and after reprocessing, u
   assert.equal((await ctx.call('listProjectExtractions', { projectId })).batchExtractions.length, 2)
 })
 
+test('editing one Catalog member preserves the newest admission without redispatching either PDF', async t => {
+  const dispatched: string[] = []
+  const ctx = await setupWorkspace(t, {
+    runJob(job, q) {
+      dispatched.push(job.inputs.sourceRevisionId)
+      q.publish(job, 1, {
+        answers: {},
+        snapshot: {
+          records: [{ title: 'Saved' }],
+          values: [makeValue('v', job.inputs.selectionId, job.inputs.schemaRevisionId, 'Saved')],
+          coverage: { processingComplete: true },
+        },
+      }, true)
+    },
+  })
+  const { id: projectId } = await ctx.call('createProject', { name: 'Catalog changes' })
+  const other = join(dirname(ctx.file), 'Other.pdf')
+  writeFileSync(other, '%PDF-1.6\nother\n%%EOF')
+  const a = await ctx.lib.importPDF(projectId, ctx.file)
+  const b = await ctx.lib.importPDF(projectId, other)
+  const { schemaRevisionId } = await ctx.call('initializeSchemaRevision', {
+    projectId, name: 'Catalog', definition: { ...definition, recordScope: 'records' },
+  })
+  const open = async (ids: string[], force = false) => batchExtractionOpenResponseSchema.parse(
+    await ctx.call('openBatchExtraction', {
+      projectId, schemaRevisionId, strategy: 'CATALOG', trial: true, sourceDocumentIds: ids, target: ctx.target, force,
+    }),
+  )
+  const docs = [a.documentId, b.documentId]
+  const older = await open(docs)
+  await ctx.engine.idle()
+  const { batchExtraction: newest } = await open(docs, true)
+  await ctx.engine.idle()
+  assert.notEqual(newest.batchExtractionId, older.batchExtraction.batchExtractionId)
+  assert.equal(dispatched.length, 4)
+  const id = newest.members[0]!.extractionId
+  const staged = await ctx.call('durableSaveSelection', {
+    id, expectedVersion: ctx.q.get(id).controlVersion, schemaRevisionId, startPage: 2,
+  })
+  const pending = await open(docs)
+  assert.equal(pending.batchExtraction.batchExtractionId, newest.batchExtractionId)
+  assert.ok(!pending.batchExtraction.members.some(member => member.inputsRevised))
+  await ctx.call('durableAdoptSelection', { id, expectedVersion: staged.controlVersion, selectionId: staged.selectionId })
+  const reopened = await open([b.documentId, a.documentId])
+  await ctx.engine.idle()
+  assert.equal(reopened.disposition, 'replayed')
+  assert.equal(reopened.batchExtraction.batchExtractionId, newest.batchExtractionId)
+  assert.deepEqual(reopened.batchExtraction.members.filter(m => m.inputsRevised).map(m => m.extractionId), [id])
+  assert.equal(ctx.q.get(id).inputs.startPage, 2)
+  assert.equal(ctx.q.get(id).state, 'paused')
+  const state = await ctx.call('state', { projectId })
+  assert.deepEqual(state.jobs.find((job: { id: string }) => job.id === id)?.completedSchemaRevisionIds, [schemaRevisionId])
+  assert.equal(dispatched.length, 4)
+
+  // Reindexing after a deletion must also use the surviving member's original selection.
+  await ctx.call('deleteSourceDocument', { projectId, sourceDocumentId: b.documentId })
+  const survivor = await open([a.documentId])
+  assert.equal(survivor.disposition, 'replayed')
+  assert.equal(survivor.batchExtraction.batchExtractionId, newest.batchExtractionId)
+  assert.equal(survivor.batchExtraction.members[0]!.inputsRevised, true)
+  await ctx.engine.idle()
+  assert.equal(dispatched.length, 4)
+  const fresh = await open([a.documentId], true)
+  await ctx.engine.idle()
+  assert.equal(fresh.disposition, 'created')
+  assert.ok(!fresh.batchExtraction.members[0]!.inputsRevised)
+  assert.deepEqual(dispatched.slice(4), [a.id])
+})
+
+for (const version of [10, 11]) {
+  test(`v${version} batches shortened before upgrade reopen after migration and restore without a new dispatch`, async t => {
+    let dispatches = 0
+    const ctx = await setupWorkspace(t, {
+      runJob(job, q) {
+        dispatches++
+        if (job.inputs.sourceRevisionId === b.id) throw Error('provider_unavailable')
+        q.publish(job, 1, {
+          answers: {},
+          snapshot: {
+            records: [{ title: 'Saved' }],
+            values: [makeValue('v', job.inputs.selectionId, job.inputs.schemaRevisionId, 'Saved')],
+            coverage: { processingComplete: true },
+          },
+        }, true)
+      },
+    })
+    const { id: projectId } = await ctx.call('createProject', { name: 'Previous archive' })
+    const other = join(dirname(ctx.file), 'Other.pdf')
+    writeFileSync(other, '%PDF-1.6\nother\n%%EOF')
+    const a = await ctx.lib.importPDF(projectId, ctx.file)
+    const b = await ctx.lib.importPDF(projectId, other)
+    const { schemaRevisionId } = await ctx.call('initializeSchemaRevision', { projectId, name: 'Test', definition })
+    const common = { projectId, schemaRevisionId, strategy: 'ARTICLE' as const, target: ctx.target, trial: true }
+    if (version === 10) {
+      await ctx.call('openBatchExtraction', { ...common, sourceDocumentIds: [a.documentId, b.documentId] })
+    } else {
+      await ctx.call('admit', {
+        projectId, schemaId: schemaRevisionId, sourceIds: [a.id, b.id],
+        mode: 'sample', request: randomUUID(), target: ctx.target,
+      })
+    }
+    await ctx.engine.idle()
+    const { id, selectionDigest } = ctx.db.prepare('SELECT id, selectionDigest FROM batch_extraction').get()!
+    assert.equal(ctx.db.prepare('SELECT state FROM job WHERE source=?').get(a.id)?.state, 'complete')
+    const second = ctx.db.prepare('SELECT id FROM job WHERE source=?').get(b.id)!
+    ctx.q.command(String(second.id), 'PAUSE')
+    // Old releases cascaded the member but left the original two-document digest.
+    // Losing the last member leaves no gap in the ordinals.
+    const [removed, kept] = version === 10 ? [a, b] : [b, a]
+    ctx.lib.deleteSourceDocument(projectId, removed.documentId)
+    ctx.db.prepare('UPDATE batch_extraction SET selectionDigest=? WHERE id=?').run(selectionDigest, id)
+    if (version === 10) {
+      restorePreV11Index(ctx.db)
+      ctx.db.exec('PRAGMA user_version=10')
+    }
+    const copy = join(dirname(ctx.root), 'copy'), out = join(dirname(ctx.root), 'restored')
+    backup(ctx.db, ctx.root, copy)
+    migrate(ctx.db)
+    const input = { ...common, sourceDocumentIds: [kept.documentId] }
+    for (let i = 0; i < 2; i++) {
+      const result = await ctx.call('openBatchExtraction', input)
+      await ctx.engine.idle()
+      assert.equal(result.disposition, 'replayed')
+      assert.equal(result.batchExtraction.batchExtractionId, id)
+    }
+    assert.equal(dispatches, 2)
+    if (version === 10) assert.equal(ctx.q.get(String(second.id)).state, 'paused')
+
+    restore(copy, out)
+    const db = new DatabaseSync(join(out, 'archive.sqlite'))
+    try {
+      migrate(db)
+      const q = new Queue(db)
+      const lib = new Library(q, out, ctx.parse)
+      const engine = new Engine(q, lib, async () => assert.fail('Unexpected dispatch'))
+      const store = new BatchStore(q, lib, new DefinitionStore(q), new DurableStore(q), engine)
+      const open = () => store.openBatchExtraction({
+        ...input, currentSettings() { throw Error('Unexpected fresh admission') },
+      })
+      const before = db.prepare('SELECT inputs FROM selection').get()
+      if (version === 11) assert.equal(JSON.parse(String(before!.inputs)).cleanRestartAfterVersion, 1)
+      assert.equal(open().batchExtraction.batchExtractionId, id)
+      assert.deepEqual(db.prepare('SELECT inputs FROM selection').get(), before)
+      assert.equal(db.prepare('SELECT selectionDigest FROM batch_extraction').get()?.selectionDigest, selectionDigest)
+      db.exec("UPDATE job SET fingerprint='changed'")
+      assert.throws(open, /Unexpected fresh admission/)
+    } finally { db.close() }
+  })
+}
+
 test('overlapping pilots create independent jobs, including on an already paused or failed PDF', async t => {
   const ctx = await setupWorkspace(t, { runJob() { throw Error('provider_unavailable') } })
   const { id: projectId } = await ctx.call('createProject', { name: 'Overlap' })
@@ -243,6 +443,35 @@ test('overlapping pilots create independent jobs, including on an already paused
   assert.equal(ctx.q.get(shared).state, 'paused')
   assert.equal(ctx.q.get(original).state, 'failed')
   assert.equal(ctx.q.get(last).state, 'stopped')
+})
+
+test('batch history pages equal timestamps and resolves an older selection only within the owning project', async t => {
+  const ctx = await setupWorkspace(t, { runJob() { throw Error('provider_unavailable') } })
+  const { id: projectId } = await ctx.call('createProject', { name: 'History' })
+  const source = await ctx.lib.importPDF(projectId, ctx.file)
+  const { schemaRevisionId } = await ctx.call('initializeSchemaRevision', { projectId, name: 'Test', definition })
+  const input = {
+    projectId, schemaRevisionId, strategy: 'ARTICLE', trial: true, sourceDocumentIds: [source.documentId], target: ctx.target,
+  }
+  const created: string[] = []
+  for (let index = 0; index < 52; index++) {
+    const { batchExtraction } = await ctx.call('openBatchExtraction', { ...input, force: true })
+    await ctx.engine.idle()
+    created.unshift(batchExtraction.batchExtractionId)
+  }
+  ctx.q.db.prepare('UPDATE batch_extraction SET createdAt=? WHERE projectId=?').run('2026-01-01T00:00:00.000Z', projectId)
+  const ids = (rows: { batchExtractionId: string }[]) => rows.map(row => row.batchExtractionId)
+  const first = await ctx.call('listProjectExtractions', { projectId })
+  assert.deepEqual(ids(first.batchExtractions), created.slice(0, 50))
+  const beforeBatchExtractionId = created[49]
+  const batchExtractionId = created[51]
+  assert.deepEqual(ids(await ctx.call('listProjectExtractions', { projectId, beforeBatchExtractionId })), created.slice(50))
+  assert.deepEqual(ids(await ctx.call('listProjectExtractions', { projectId, batchExtractionId })), [batchExtractionId])
+  assert.deepEqual(await ctx.call('listProjectExtractions', { projectId, beforeBatchExtractionId: batchExtractionId }), [])
+  const other = await ctx.call('createProject', { name: 'Other' })
+  assert.deepEqual(await ctx.call('listProjectExtractions', { projectId: other.id, batchExtractionId }), [])
+  assert.deepEqual(await ctx.call('listProjectExtractions', { projectId: other.id, beforeBatchExtractionId }), [])
+  await assert.rejects(ctx.call('listProjectExtractions', { projectId, beforeBatchExtractionId: 'invalid' }))
 })
 
 test('openBatchExtraction enforces trial/selection/consent and single-run limits, replays existing batches, and listProjectExtractions + estimateBatchExtraction match Studio contracts', async (t) => {
@@ -564,6 +793,9 @@ test('a finalized empty or mixed-revision batch member never counts as a reviewe
     answers: {}, snapshot: { records: [{ note: 'Retained' }], values: [note], coverage: { processingComplete: true } },
   }, true)
   const original = adopt(schemaRevisionId)
+  const retained = projectExtractionsResponseSchema.parse(await ctx.call('listProjectExtractions', { projectId }))
+  assert.equal(retained.batchExtractions[0]!.members[0]!.resultSchemaRevisionId, otherRevision,
+    'adoption alone does not change the producer of the latest publication')
   ctx.q.publish(original, 1, {
     answers: {},
     snapshot: {
@@ -581,7 +813,21 @@ test('a finalized empty or mixed-revision batch member never counts as a reviewe
   await ctx.call('durableFinalize', { id: empty!.extractionId, snapshotVersion: 1, feedbackVersion: 2 })
   const listing = projectExtractionsResponseSchema.parse(await ctx.call('listProjectExtractions', { projectId }))
   assert.deepEqual(listing.batchExtractions[0]!.members.map(member => member.currentReview), [null, null])
+  assert.equal(listing.batchExtractions[0]!.members[0]!.resultSchemaRevisionId, schemaRevisionId)
+  assert.equal(listing.batchExtractions[0]!.members[0]!.resultReviewed, true)
   assert.equal(listing.reviewedExtractions.length, 2, 'both finalized reviews remain available in project history')
+
+  const partial = adopt(otherRevision)
+  ctx.q.publish(partial, 1, {
+    answers: {}, snapshot: { records: [{}], values: [], coverage: { processingComplete: false } },
+  })
+  assert.deepEqual(new Set(directory(ctx.q.db, projectId).completedJobs.get(partial.id)), new Set([schemaRevisionId, otherRevision]))
+  const after = projectExtractionsResponseSchema.parse(await ctx.call('listProjectExtractions', { projectId }))
+  assert.equal(after.batchExtractions[0]!.members[0]!.resultSchemaRevisionId, otherRevision)
+  assert.equal(after.batchExtractions[0]!.members[0]!.resultReviewed, false)
+  const covered = after.coveredSourceRevisions!.filter(pair => pair.sourceDocumentId === mixed!.sourceDocumentId)
+  assert.deepEqual(new Set(covered.map(pair => pair.schemaRevisionId)), new Set([schemaRevisionId, otherRevision]))
+  ctx.q.finish(partial)
 })
 
 test('incomplete Article batches export each cut, including version zero and an empty publication, without invented rows', async t => {

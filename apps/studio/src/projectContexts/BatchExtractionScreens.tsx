@@ -416,7 +416,7 @@ export function BatchExtractionMembers({
       <ul className="divide-y divide-line" aria-label="Batch Extraction members">
         {byMostMissing(batch.members).map((member) => {
           const memberState = memberStatus(member)
-          // A document run again since: said here, and opened on that newer run, the one to review.
+          // The newer run is available for comparison. Open the member the researcher selected.
           const superseded = supersededMember(member, newest)
           const message = superseded ? 'A newer run exists. Open this batch’s extraction to review it.' : memberState.message
           return (

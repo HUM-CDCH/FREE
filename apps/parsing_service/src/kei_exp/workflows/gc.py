@@ -8,9 +8,9 @@ heads included) out of its request, and their own history goes with their graph 
 history goes only once its run is gone, because that history is the only index through which Studio can name the run;
 other kei history Studio names goes once its workflow can no longer write.
 SUCCESS and ERROR ended with their steps. CANCELLED (explicit or deadline) and MAX_RECOVERY_ATTEMPTS_EXCEEDED can
-leave a native step writing until the kei process that ran it exits: such a workflow counts only once its updated_at
-(database clock) precedes this process's boot timestamp (boot.py). Every status is read before anything is deleted,
-so a failed read deletes nothing and ends the workflow ERROR; Studio's next schedule asks again.
+leave a native step writing until the kei process that ran it exits. Its exact stop must predate this boot and
+have been observed before launch (boot.py). Every status is read before anything is deleted, so a failed read
+deletes nothing and ends the workflow ERROR. Studio's next schedule asks again.
 """
 from __future__ import annotations
 
@@ -29,31 +29,31 @@ from kei_exp.workflows.contracts import DeleteRunsInput, DeleteRunsOk, failure
 
 logger = logging.getLogger(__name__)
 ENDED = frozenset({"SUCCESS", "ERROR"})
-STOPPED = frozenset({"CANCELLED", "MAX_RECOVERY_ATTEMPTS_EXCEEDED"})
 LIVE = ("ENQUEUED", "PENDING", "DELAYED")
 MIN_AGE_SECONDS = 24 * 3600
 PREPARE, DELETING = ".prepare-", ".deleting-"  # convert.prepare_run's staging; a run being removed
 UNREADABLE = (OSError, ValueError)  # a corrupt params.json, a file gone during the walk
 
 
-def eligible(status, boot_ms: int) -> bool:
+def eligible(status, boundary: boot.Boundary) -> bool:
     """Whether a kei workflow can no longer write. An absent one (history already deleted) cannot."""
     if status is None or status.status in ENDED:
         return True
-    if status.status in STOPPED:
-        return status.updated_at is not None and status.updated_at < boot_ms
+    if status.status in boot.STOPPED:
+        return (status.updated_at is not None and status.updated_at < boundary.timestamp_ms
+                and (status.workflow_id, status.status, status.updated_at) in boundary.stopped)
     return False
 
 
-def _may_write(name: str, boot_ms: int) -> list:
+def _may_write(name: str, boundary: boot.Boundary) -> list:
     """The `name` workflows that may still write: live, or stopped at or after this boot."""
-    found = DBOS.list_workflows(name=name, status=[*LIVE, *STOPPED], load_input=False, load_output=False)
-    return [status for status in found if not eligible(status, boot_ms)]
+    found = DBOS.list_workflows(name=name, status=[*LIVE, *boot.STOPPED], load_input=False, load_output=False)
+    return [status for status in found if not eligible(status, boundary)]
 
 
-def _still_converting(boot_ms: int) -> set[str]:
+def _still_converting(boundary: boot.Boundary) -> set[str]:
     """Runs a `convert` workflow that may still write prepares: its `.prepare-<run>` staging is still in use."""
-    return {runs.run_id_for(status.workflow_id) for status in _may_write("convert", boot_ms)}
+    return {runs.run_id_for(status.workflow_id) for status in _may_write("convert", boundary)}
 
 
 def _writers(directory: Path) -> list[str]:
@@ -97,7 +97,7 @@ def _unreadable(run_id: str) -> None:
 
 @DBOS.step(name="delete_runs")
 def delete_runs(request: dict) -> dict:
-    boot_ms = boot.timestamp_ms()
+    boundary = boot.boundary()
     conversions = list(dict.fromkeys(request["conversions"]))
     history = list(dict.fromkeys(request["history"]))
     run_of = {conversion: runs.run_id_for(conversion) for conversion in conversions}
@@ -106,7 +106,7 @@ def delete_runs(request: dict) -> dict:
     # belongs to a conversion that is live now, and is never in this list. A run whose directory cannot be read is
     # kept and never stops the others: Studio asks for it again on every schedule.
     staged = sorted(runs.RUNS.glob(f"{PREPARE}*"))
-    converting = _still_converting(boot_ms)
+    converting = _still_converting(boundary)
     writers, unreadable = {}, set()
     for run_id in requested:
         if (runs.RUNS / run_id).exists():
@@ -131,7 +131,7 @@ def delete_runs(request: dict) -> dict:
             kept_runs.append(run_id)
             continue
         if run_id in writers:
-            if not all(eligible(statuses.get(wid), boot_ms) for wid in writers[run_id]):
+            if not all(eligible(statuses.get(wid), boundary) for wid in writers[run_id]):
                 kept_runs.append(run_id)  # a kei workflow may still write it; checked before the walk below
                 continue
             try:
@@ -150,10 +150,10 @@ def delete_runs(request: dict) -> dict:
                 kept_runs.append(run_id)
                 continue
         deleted_runs.append(run_id)
-    deleted_history = [wid for wid in history if eligible(statuses.get(wid), boot_ms)]
+    deleted_history = [wid for wid in history if eligible(statuses.get(wid), boundary)]
     # A conversion's history is its run's only index (Studio never derives a run ID), so it goes only once the run is.
     deleted_history += [conversion for conversion in conversions
-                        if not (runs.RUNS / run_of[conversion]).exists() and eligible(statuses.get(conversion), boot_ms)]
+                        if not (runs.RUNS / run_of[conversion]).exists() and eligible(statuses.get(conversion), boundary)]
     kept_history = [wid for wid in [*history, *conversions] if wid not in deleted_history]
     if deleted_history:
         DBOS.delete_workflows(deleted_history)

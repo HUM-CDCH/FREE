@@ -40,6 +40,7 @@ describe('Batch selection contracts', () => {
     ).toBe(true)
     expect(
       batchSchemaSuggestionCreateRequestSchema.safeParse({
+        expectedModels: 'displayed routes',
         projectContextId,
         sourceDocumentIds: selected,
       }).success,
@@ -62,6 +63,7 @@ describe('Batch selection contracts', () => {
       ).toBe(false)
       expect(
         batchSchemaSuggestionCreateRequestSchema.safeParse({
+          expectedModels: 'displayed routes',
           projectContextId,
           sourceDocumentIds: sourceDocumentSelection,
         }).success,

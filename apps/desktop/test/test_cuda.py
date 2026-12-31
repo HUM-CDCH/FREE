@@ -1,4 +1,5 @@
 """Verify the optional CUDA installation without importing a driver or using the network."""
+from contextlib import chdir
 import hashlib
 import json
 import os
@@ -8,12 +9,24 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import tomllib
 import unittest
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 import free_cuda
-from cuda_release import describe
+from cuda_release import describe, project
+
+
+class ReleaseProject(unittest.TestCase):
+    def test_cpu_grammar_exclusion_does_not_remove_gpu_kernels_from_the_cuda_overlay(self):
+        with chdir(Path(__file__).resolve().parents[1]):
+            base = tomllib.loads(Path("python/pyproject.toml").read_text(encoding="utf-8"))
+            self.assertEqual(base["tool"]["uv"]["exclude-dependencies"], ["triton"])
+            for platform in ("linux", "win32"):
+                overlay = tomllib.loads(project(platform))
+                self.assertNotIn("exclude-dependencies", overlay["tool"]["uv"])
+                self.assertEqual(overlay["project"]["dependencies"], base["project"]["dependencies"])
 
 
 @unittest.skipUnless(sysconfig.get_platform() in ("win-amd64", "linux-x86_64"), "no CUDA package")

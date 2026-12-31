@@ -9,6 +9,7 @@ import {
   Connections,
   containsAuthUrl,
   credentialFingerprint,
+  nativeFieldProtocol,
   normalizeLegacyTarget,
   sameCompatBaseUrl,
   sameModelConfig,
@@ -327,6 +328,7 @@ function open(db: DatabaseSync, profile: string) {
       const basePin = loaded.claudeAccountPin
       return {
         ...loaded,
+        ...(!job.inputs.nuExtractVersion && nativeFieldProtocol(loaded) ? { legacyNuExtract: true } : {}),
         verifyBeforeDispatchSync: verifyDispatchSync,
         ...(basePin
           ? {

@@ -3,14 +3,17 @@ import type { DBOSClient } from '@dbos-inc/dbos-sdk'
 import { CONVERSION_OVERHEAD_MS, estimateConversionLane, expectedConversionMs } from 'extraction/conversion-estimate'
 import { keiConvertWorkflowId } from 'extraction/kei-handoff'
 import type { ResearcherProjectStore } from '../../../packages/db/src/project-store.js'
+import { canonicalPackageStore } from '../../../packages/db/src/artifact-store.js'
 import { studioDbos } from '../server/dbos.js'
+import { isQuiescent, type WorkflowBoot } from '../server/workflowQuiescence.js'
+import { packagePageCount, type PackageStore } from './_kei_conversion.js'
 import { canonicalUuidSchema } from '../shared/projectContext.contract.js'
 import { MAX_NAMED_INGESTIONS, type SourceIngestion } from '../shared/sourceDocumentIngestion.contract.js'
 import { ApiError, json, noStore, noStoreError, persistenceUnavailable } from './_http.js'
 import { createConversionQueueReader, type ConversionQueue } from './_conversion_queue.js'
 import { INGEST_SOURCE } from './_ingestion_workflow.js'
 import { readStagedSource, removeStagedSource, sourceInboxRoot, stagedSourceExists } from './_source_inbox.js'
-import { attemptOf, classifyOutcome, isQuiescent, type IngestionAttempt } from './_source_ingestion_outcome.js'
+import { attemptOf, classifyOutcome, type IngestionAttempt } from './_source_ingestion_outcome.js'
 import { admitUpload, type Dependencies as AdmissionDependencies } from './source_documents.js'
 
 export const RECENT_SUCCESS_MS = 15 * 60 * 1000
@@ -20,7 +23,7 @@ const TERMINAL = ['SUCCESS', 'ERROR', 'CANCELLED', 'MAX_RECOVERY_ATTEMPTS_EXCEED
 
 type SourceIngestionStore = Pick<
   ResearcherProjectStore,
-  'researcherAccountId' | 'modelOperationScopeExists' | 'findSourceDocumentIdsByContent'
+  'researcherAccountId' | 'modelOperationScopeExists' | 'findSourceDocumentIdsByContent' | 'findSourceDocumentByContent'
 >
 
 const notFound = () => new ApiError(404, 'not_found', 'Source Ingestion was not found.')
@@ -62,8 +65,33 @@ export function projectIngestions(input: {
 }): SourceIngestion[] {
   const attempts = [...input.attempts].sort((a, b) =>
     a.status.createdAt - b.status.createdAt || a.status.workflowID.localeCompare(b.status.workflowID))
+  // A monotonic timestamp orders requests within one Studio process only.
+  // Compare the winners across restarts and legacy rows in DBOS order.
+  // An explicit retry supersedes its own predecessor even after a restore
+  // on another host whose wall clock or transaction IDs have gone backwards.
+  const retried = new Set<string>()
+  const lastInProcess = new Map<string, number>()
+  const submission = ({ status, input }: IngestionAttempt) => {
+    const { studioStartedAt, submittedAfterMs } = status.attributes ?? {}
+    return typeof studioStartedAt === 'number' && Number.isFinite(studioStartedAt)
+      && typeof submittedAfterMs === 'number' && Number.isFinite(submittedAfterMs)
+      ? { key: `${input.sourceSha256}:${studioStartedAt}`, elapsed: submittedAfterMs } : null
+  }
+  for (const attempt of attempts) {
+    const stamp = submission(attempt)
+    if (stamp) lastInProcess.set(stamp.key, Math.max(stamp.elapsed, lastInProcess.get(stamp.key) ?? -Infinity))
+    const predecessor = attempt.status.attributes?.retryOf
+    if (typeof predecessor === 'string') retried.add(predecessor)
+  }
   const newestOfContent = new Map<string, string>()
-  for (const attempt of attempts) newestOfContent.set(attempt.input.sourceSha256, attempt.status.workflowID)
+  const reportedDocuments = new Set<string>()
+  for (const attempt of attempts) {
+    const stamp = submission(attempt)
+    if (!retried.has(attempt.status.workflowID) && (!stamp || lastInProcess.get(stamp.key) === stamp.elapsed))
+      newestOfContent.set(attempt.input.sourceSha256, attempt.status.workflowID)
+    const outcome = classifyOutcome(attempt.status)
+    if (outcome.kind === 'succeeded') reportedDocuments.add(outcome.sourceDocumentId)
+  }
   const estimates = liveEstimates(attempts, input.nowMs, input.queue ?? null)
   return attempts.flatMap(({ status, input: recorded }): SourceIngestion[] => {
     const common = { workflowId: status.workflowID, name: recorded.originalName, createdAt: new Date(status.createdAt).toISOString() }
@@ -76,6 +104,9 @@ export function projectIngestions(input: {
     if (outcome.kind === 'failed' && !named && newestOfContent.get(recorded.sourceSha256) !== status.workflowID) return []
     // A stopped attempt whose content is a Source Document (a crash after publication) is the success it was.
     const published = outcome.kind === 'succeeded' ? outcome.sourceDocumentId : input.published.get(recorded.sourceSha256)
+    // A retry can sort before its failure when clocks disagree or admission
+    // timestamps tie. Prefer the actual publication over a second inferred one.
+    if (!named && outcome.kind === 'failed' && published && reportedDocuments.has(published)) return []
     if (published)
       return named || input.nowMs - completedMs <= RECENT_SUCCESS_MS
         ? [{ ...common, status: 'succeeded', completedAt, sourceDocumentId: published }]
@@ -148,6 +179,7 @@ export function createSourceIngestionListing(
   now: () => number = Date.now,
   readConversionQueue: () => Promise<ConversionQueue> = conversionQueue,
   isStaged: (relative: string) => Promise<boolean> = (relative) => stagedSourceExists(sourceInboxRoot(), relative),
+  packages: Pick<PackageStore, 'read'> = canonicalPackageStore,
 ) {
   const unavailable = (cause: unknown) => persistenceUnavailable(cause, 'Source Document ingestion status is unavailable.')
   return async function getSourceIngestions(request: Request): Promise<Response> {
@@ -193,8 +225,20 @@ export function createSourceIngestionListing(
         const staged = stagedOf(attempt)
         return staged && await isStaged(staged).catch(() => false) ? [attempt.status.workflowID] : []
       }))).flat())
-      const published = await store.findSourceDocumentIdsByContent(projectId, failedContent)
-        .catch((cause) => { throw unavailable(cause) })
+      const published = new Map(await store.findSourceDocumentIdsByContent(projectId, failedContent)
+        .catch((cause) => { throw unavailable(cause) }))
+      // A database row cannot prove that its package has recovered. Verify
+      // only failed reads, once per hash, independently of inbox cleanup.
+      const unreadable = new Set(failed.flatMap(attempt => {
+        const outcome = classifyOutcome(attempt.status)
+        return outcome.kind === 'failed' && outcome.failure.code === 'source_artifact_unavailable'
+          ? [attempt.input.sourceSha256] : []
+      }))
+      for (const hash of unreadable) {
+        if (!published.has(hash)) continue
+        const current = await store.findSourceDocumentByContent(projectId, hash).catch((cause) => { throw unavailable(cause) })
+        if (!current || !await packagePageCount(current.descriptor, packages).catch(() => null)) published.delete(hash)
+      }
       const attemptList = [...byId.values()]
       // The lanes only refine an estimate: unreadable, the listing still answers, from this project alone.
       const queue = attemptList.some((attempt) => classifyOutcome(attempt.status).kind === 'live')
@@ -220,7 +264,7 @@ export function createSourceIngestionListing(
 export function createSourceIngestionDismissal(
   store: Pick<ResearcherProjectStore, 'researcherAccountId' | 'modelOperationScopeExists'>,
   admission: () => Pick<DBOSClient, 'getWorkflow' | 'listWorkflows' | 'deleteWorkflows'> = () => studioDbos().admission,
-  bootTimestampMs: () => number = () => studioDbos().bootTimestampMs,
+  processBoot: () => WorkflowBoot = studioDbos,
   inboxRoot: () => string = sourceInboxRoot,
 ) {
   const unavailable = (cause: unknown) => persistenceUnavailable(cause, 'Source Document ingestion status is unavailable.')
@@ -251,9 +295,9 @@ export function createSourceIngestionDismissal(
         .filter((status) => attemptOf(status, projectId)?.input.sourceSha256 === attempt.input.sourceSha256)
         .filter((status) => classifyOutcome(status).kind === 'failed')
       // M6: a stopped attempt's history goes only once nothing in this process can still write it.
-      const boot = bootTimestampMs()
+      const boot = processBoot()
       if (chain.some((status) => !isQuiescent(status, boot)))
-        throw new ApiError(409, 'ingestion_stopping', 'This Source Ingestion is still stopping. Try again shortly.')
+        throw new ApiError(409, 'ingestion_stopping', 'Studio is protecting the files of an interrupted import. Try again after the Studio server restarts.')
       await client.deleteWorkflows(chain.map((status) => status.workflowID).sort())
         .catch((cause) => { throw unavailable(cause) })
       // The chain is quiescent, so no step reads its PDFs; one left behind goes with garbage collection.
@@ -277,7 +321,7 @@ export function createSourceIngestionDismissal(
 export function createSourceIngestionRetry(
   store: Pick<ResearcherProjectStore, 'researcherAccountId' | 'modelOperationScopeExists' | 'findSourceDocumentByContent'>,
   admission: () => Pick<DBOSClient, 'getWorkflow'> = () => studioDbos().admission,
-  bootTimestampMs: () => number = () => studioDbos().bootTimestampMs,
+  processBoot: () => WorkflowBoot = studioDbos,
   dependencies: AdmissionDependencies = {},
 ) {
   const unavailable = (cause: unknown) => persistenceUnavailable(cause, 'Source Document ingestion status is unavailable.')
@@ -293,8 +337,8 @@ export function createSourceIngestionRetry(
       if (classifyOutcome(recorded).kind !== 'failed')
         throw new ApiError(409, 'ingestion_not_retryable', 'Only a failed Source Ingestion can be retried.')
       // As for dismissal (M6): a stopping attempt may still remove the file this retry would read.
-      if (!isQuiescent(recorded, bootTimestampMs()))
-        throw new ApiError(409, 'ingestion_stopping', 'This Source Ingestion is still stopping. Try again shortly.')
+      if (!isQuiescent(recorded, processBoot()))
+        throw new ApiError(409, 'ingestion_stopping', 'Studio is protecting the files of an interrupted import. Try again after the Studio server restarts.')
       const root = dependencies.inboxRoot ?? sourceInboxRoot()
       const gone = () => new ApiError(410, 'source_not_retained', 'Studio no longer holds this PDF. Upload it again.')
       const staged = stagedOf(attempt)
@@ -305,7 +349,7 @@ export function createSourceIngestionRetry(
       })
       if (createHash('sha256').update(pdf).digest('hex') !== attempt.input.sourceSha256) throw gone()
       const admitted = await admitUpload(store, dependencies, projectId, {
-        pdf, originalName: attempt.input.originalName, pageSource: attempt.input.pageSource === 'ingest' ? 'ingest' : 'pdf',
+        pdf, originalName: attempt.input.originalName, retryOf: workflowId, pageSource: attempt.input.pageSource === 'ingest' ? 'ingest' : 'pdf',
       })
       // Admitted again, or already a Source Document: this attempt's copy is no longer anyone's input.
       if (admitted.ok) await removeStagedSource(root, staged).catch(() => undefined)

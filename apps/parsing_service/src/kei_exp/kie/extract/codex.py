@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from contextlib import contextmanager, suppress
 import re
 
+from kei_exp.kie.extract.cli_inactivity import CliWatchdog
 from kei_exp.kie.extract.llm import EXTRACT_TIMEOUT, ModelOutputError, Reply, _plain
 
 CONTEXT_TOKENS = 65536
@@ -40,7 +41,6 @@ RESTRICTIONS = {
 @contextmanager
 def _app_server(timeout):
     """One restricted process for discovery or extraction; close it on every success, timeout or failure."""
-    deadline = time.monotonic() + timeout
     with tempfile.TemporaryDirectory(prefix="free-codex-extract-") as directory:
         arguments = [os.environ.get("KEI_CODEX_BINARY", "codex"), "app-server"]
         for key, value in RESTRICTIONS.items():
@@ -48,17 +48,7 @@ def _app_server(timeout):
         process = subprocess.Popen(arguments, cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.DEVNULL, text=True, encoding="utf-8", start_new_session=True)
         incoming = queue.Queue()
-        # The deadline covers writes too: a child that stops reading would otherwise block a write past it.
-        expired = threading.Event()
-
-        def expire():
-            expired.set()
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-
-        watchdog = threading.Timer(timeout, expire)
-        watchdog.daemon = True
-        watchdog.start()
+        watchdog = CliWatchdog(process.pid, timeout)
 
         def read_output():
             try:
@@ -73,7 +63,7 @@ def _app_server(timeout):
         reader.start()
 
         def ended():
-            if expired.is_set():
+            if watchdog.expired:
                 return TimeoutError("Codex extraction call timed out")
             return ModelOutputError("Codex app server ended before completing extraction")
 
@@ -88,7 +78,7 @@ def _app_server(timeout):
             write({"id": identifier, "method": method, "params": params})
 
         def receive():
-            remaining = deadline - time.monotonic()
+            remaining = watchdog.remaining()
             if remaining <= 0:
                 raise TimeoutError("Codex extraction call timed out")
             try:
@@ -110,10 +100,9 @@ def _app_server(timeout):
             while receive().get("id") != 1:
                 pass
             write({"method": "initialized"})
-            yield directory, send, receive
+            yield directory, send, receive, watchdog.progress
         finally:
-            watchdog.cancel()
-            watchdog.join()  # never signal the group once it is reaped and its id may be reused
+            watchdog.close()
             if process.poll() is None:
                 with suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGTERM)
@@ -135,7 +124,7 @@ MODEL_ID = re.compile(r"[a-zA-Z0-9_.:/-]{1,122}")
 def available_models() -> list[str]:
     """Read the deployment login's current catalog, including all pages, without starting a model turn."""
     models, cursors = [], set()
-    with _app_server(15) as (_, send, receive):
+    with _app_server(15) as (_, send, receive, _):
         cursor = None
         for identifier in range(2, 102):
             send(identifier, "model/list", {"includeHidden": False, "limit": 100, "cursor": cursor})
@@ -212,7 +201,7 @@ class CodexChat:
         if type(reserve) is not int or reserve <= 0 or counted + reserve > CONTEXT_TOKENS:
             raise ModelOutputError("Codex request exceeds its conservative input/reply budget")
         started = time.monotonic()
-        with _app_server(self.timeout) as (directory, send, receive):
+        with _app_server(self.timeout) as (directory, send, receive, progress):
             send(2, "thread/start", {"model": self.model, "cwd": directory, "ephemeral": True,
                  "approvalPolicy": "never", "sandbox": "read-only", "baseInstructions": payload["system"],
                  "developerInstructions": "Return only the requested JSON. Do not use tools or compact the source.",
@@ -225,10 +214,17 @@ class CodexChat:
             send(3, "turn/start", {"threadId": thread,
                  "input": [{"type": "text", "text": payload["user"], "text_elements": []}],
                  "outputSchema": _plain(payload["schema"]), "effort": EFFORT})
-            text, usage, window = None, None, None
+            text, usage, window, turn = None, None, None, None
             while True:
                 event = receive()
                 method, params = event.get("method"), event.get("params", {})
+                if event.get("id") == 3:
+                    turn = event.get("result", {}).get("turn", {}).get("id")
+                current = turn and params.get("threadId") == thread and params.get("turnId") == turn
+                if current and method in ("item/agentMessage/delta", "item/reasoning/textDelta",
+                                          "item/reasoning/summaryTextDelta"):
+                    if isinstance(params.get("delta"), str) and params["delta"]:
+                        progress()
                 if method == "thread/compacted":
                     raise ModelOutputError("Codex compacted the extraction source")
                 if method in ("item/started", "item/completed"):
@@ -237,6 +233,8 @@ class CodexChat:
                         raise ModelOutputError("Codex attempted tools or compaction during extraction")
                     if method == "item/completed" and item["type"] == "agentMessage":
                         text = item["text"]
+                        if current and text:
+                            progress()
                 if method == "item/agentMessage/delta" and on_text is not None:
                     on_text(params["delta"])
                 if method == "thread/tokenUsage/updated":

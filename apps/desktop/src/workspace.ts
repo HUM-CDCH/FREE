@@ -38,7 +38,7 @@ import { BatchStore } from './batch.ts'
 import { SuggestionStore } from './suggestions.ts'
 import { DefinitionStore, assertSchemaDefinitionSize, parseDraft, sourceCoverageSchema } from './definition.ts'
 import { COMPARE_PAGES_LIMIT, DurableStore } from './durable.ts'
-import { correctionSourceContext, liveDecisionRevision } from './durable-helpers.ts'
+import { correctionSourceContext } from './durable-helpers.ts'
 import { reviewExcerpts } from './evidence.ts'
 import { readExportCut, renderDurable, type ExportChoices } from './export.ts'
 import { directory } from './directory.ts'
@@ -129,6 +129,8 @@ const summary = z.object({
   id: uuid,
   documentId: uuid.nullable(),
   extractionSchemaId: uuid.nullable(),
+  resultSchemaRevisionId: uuid.nullable(),
+  templateChanges: z.array(z.object({ from: version, extractionSchemaId: uuid })).optional(),
   schemaRevisionNumber: version.nullable(),
   schemaRecordScope: recordScopeSchema.nullable(),
   schemaRecordDescription: z.string().nullable(),
@@ -136,6 +138,8 @@ const summary = z.object({
   state: z.enum(['queued', 'running', 'interrupted', 'paused', 'stopped', 'complete', 'failed']),
   version: revision, epoch: revision, controlVersion: revision, intent: z.enum(['RUN', 'STOP', 'PAUSE']), unknown: revision,
   reviewed: z.boolean(),
+  reviewedSchemaRevisionId: uuid.nullable(),
+  completedSchemaRevisionIds: z.array(uuid),
   error: z.string().regex(/^[a-z_]{1,48}$/).nullable().catch('unexpected_exit'),
   inputs: z.object({
     sourceName: z.string().transform(displayName), sourceRevisionId: uuid, schemaRevisionId: uuid,
@@ -152,6 +156,12 @@ export type WorkspacePreferences = {
   ocrModelChosen: boolean
   wizardNeeded: boolean
 }
+function defaultOcrModel(inventory: readonly ComponentInventory[]): OcrModel {
+  const granite = inventory.some(item => item.kind === 'ocr' && item.installed)
+  const surya = inventory.some(item => item.kind === 'surya' && item.installed)
+  return granite && !surya ? 'granite_docling_v2_2b' : 'surya'
+}
+
 export const ocrModelSchema = z.enum(OCR_MODELS)
 const sourceLayoutSchema = z.enum(['single', 'spread', 'pages', 'spreads'])
 const componentKindSchema = z.enum(COMPONENT_KINDS)
@@ -420,13 +430,15 @@ const exportParams = z.union([
     choices: exportChoicesSchema.optional(),
   }),
 ])
-const listProjectExtractionsParams = z.strictObject({
-  projectId: uuid,
-  limit: z.int().min(1).max(200).optional(),
-})
+const listProjectExtractionsParams = z.union([
+  z.strictObject({ projectId: uuid, limit: z.int().min(1).max(200).optional() }),
+  z.strictObject({ projectId: uuid, beforeBatchExtractionId: uuid }),
+  z.strictObject({ projectId: uuid, batchExtractionId: uuid }),
+])
 const openBatchExtractionParams = z.strictObject({
   projectId: uuid,
   schemaRevisionId: uuid,
+  expectedCredentialGenerations: expectedCredentialGenerationsSchema.optional(),
   strategy: z.enum(['ARTICLE', 'CATALOG']),
   sourceDocumentIds: z.array(uuid).max(500),
   expectedSourceRevisionIds: z.array(uuid).max(500).optional(),
@@ -1270,11 +1282,7 @@ export class Workspace {
         } catch { /* ignore malformed */ }
       }
     }
-    if (!ocrModel) {
-      const graniteInstalled = inventory.some(item => item.kind === 'ocr' && item.installed)
-      const suryaInstalled = inventory.some(item => item.kind === 'surya' && item.installed)
-      ocrModel = graniteInstalled && !suryaInstalled ? 'granite_docling_v2_2b' : 'surya'
-    }
+    ocrModel ??= defaultOcrModel(inventory)
     const hasAnyDocument = !!this.q.db.prepare('SELECT 1 FROM document LIMIT 1').get()
     const wizardNeeded = !setupWizard.completed && !setupWizard.skipped && !hasAnyDocument
     return { setupWizard, ocrModel, ocrModelChosen, wizardNeeded }
@@ -1370,7 +1378,7 @@ export class Workspace {
     const graniteInstalled = inventory.some(item => item.kind === 'ocr' && item.installed)
     const layoutInstalled = inventory.some(item => item.kind === 'layout' && item.installed)
     return ingestionModelListingSchema.parse({
-      defaults: { ocr: 'surya', layout: 'heron_101' },
+      defaults: { ocr: defaultOcrModel(inventory), layout: 'heron_101' },
       models: {
         ocr: [
           { key: 'surya', label: 'Surya 2', serving: suryaInstalled },
@@ -1388,7 +1396,7 @@ export class Workspace {
     extractionListing: ExtractionModelListing | null
     ingestionListing: IngestionModelListing
     keyStates: Record<string, { hasKey: boolean; credential: 'none' | 'session' | 'remembered'; provider: ProviderKind; baseUrl: string | null }>
-    ocrModel: OcrModel
+    ocrModel: OcrModel | null
     extractionRoutes: { fields: Route | null; reasoning: Route | null }
   } {
     const connRecords = this.connections.listConnections().filter(c => c.state === 'active')
@@ -1470,7 +1478,9 @@ export class Workspace {
         ...(reasoningKey ? { reasoning: reasoningKey } : {}),
       },
       ingestionModels: {
-        ocr: prefs.ocrModel,
+        // Save only a deliberate choice. Changing other settings must leave
+        // automatic OCR free to follow later changes in installed engines.
+        ...(prefs.ocrModelChosen ? { ocr: prefs.ocrModel } : {}),
         layout: 'heron_101',
       },
       extractionSettings,
@@ -1481,7 +1491,7 @@ export class Workspace {
       extractionListing,
       ingestionListing,
       keyStates,
-      ocrModel: prefs.ocrModel,
+      ocrModel: prefs.ocrModelChosen ? prefs.ocrModel : null,
       extractionRoutes: { fields: fieldsRoute, reasoning: reasoningRoute },
     }
   }
@@ -1508,19 +1518,38 @@ export class Workspace {
       "SELECT sourceDocumentId FROM source_ingestion WHERE projectId=? AND status IN ('queued','parsing') AND sourceDocumentId IS NOT NULL"
     ).all(projectId).map(row => String(row.sourceDocumentId)) : [])
     const hasReviews = !!q.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='finalization'").get()
-    const contents = directory(q.db)
+    const { reviewedJobs, completedJobs, ...contents } = directory(q.db, projectId)
     const templateId = contents.projects.find(project => project.id === projectId)?.summary.defaultExtractionSchemaId
     const latestReviews = projectId && hasReviews && templateId
       ? this.durable.latestReviewedByDocument(projectId, templateId)
       : null
-    const reviewedExpr = hasReviews
-      ? `CASE WHEN j.version>0 THEN coalesce(
-          (SELECT max(revision) FROM finalization WHERE job=j.id AND version=j.version)
-          >= ${liveDecisionRevision},
-          0) ELSE 0 END AS reviewed`
-      : '0 AS reviewed'
+    // A changed selection is used by Resume. Only a published checkpoint can
+    // change the template of the displayed result. Keep the boundaries for
+    // direct links to older cuts without transferring the checkpoint bodies.
+    const changes = new Map<string, NonNullable<JobSummary['templateChanges']>>()
+    if (projectId) {
+      for (const row of q.db.prepare(`
+        SELECT cuts.job, cuts.version, sr.extractionSchemaId FROM (
+          SELECT c.job, c.version, c.selection,
+            lag(c.selection) OVER (PARTITION BY c.job ORDER BY c.version) AS previous
+          FROM job j
+          -- Start from this project's changed jobs. Resolve the large input JSON only at selection boundaries.
+          CROSS JOIN checkpoint c ON c.job=j.id
+          WHERE j.project=? AND j.version>1
+            AND EXISTS (SELECT 1 FROM selection alt WHERE alt.job=j.id AND alt.ordinal>1)
+        ) cuts
+        JOIN selection produced ON produced.job=cuts.job AND produced.id=cuts.selection
+        JOIN schema_revision sr ON sr.id=produced.inputs->>'schemaRevisionId'
+        WHERE cuts.previous IS NOT cuts.selection ORDER BY cuts.job, cuts.version`).iterate(projectId)) {
+        const job = String(row.job)
+        const list = changes.get(job) ?? []
+        if (list.at(-1)?.extractionSchemaId === row.extractionSchemaId) continue
+        list.push({ from: Number(row.version), extractionSchemaId: String(row.extractionSchemaId) })
+        changes.set(job, list)
+      }
+    }
     const jobs = projectId ? q.db.prepare(`
-      SELECT j.id,r.documentId,sr.extractionSchemaId,
+      SELECT j.id,r.documentId,sr.extractionSchemaId,sr.id AS resultSchemaRevisionId,
         sr.revisionNumber AS schemaRevisionNumber,
         CASE WHEN json_extract(sr.definition,'$.recordScope') IN ('document','records')
           THEN json_extract(sr.definition,'$.recordScope') ELSE NULL END AS schemaRecordScope,
@@ -1529,11 +1558,12 @@ export class Workspace {
         es.name AS schemaName,
         j.state,j.version,j.epoch,j.controlVersion,j.intent,j.error,
         (SELECT count(*) FROM call c WHERE c.job=j.id AND c.answered=0) AS unknown,
-        ${reviewedExpr},
         json_remove(s.inputs,'$.schema','$.options') AS inputs
       FROM job j JOIN selection s ON s.job=j.id AND s.id=j.selection
       LEFT JOIN source_revision r ON r.id=j.source
-      LEFT JOIN schema_revision sr ON sr.id=json_extract(s.inputs,'$.schemaRevisionId')
+      LEFT JOIN checkpoint published ON published.job=j.id AND published.version=j.version
+      LEFT JOIN selection produced ON produced.job=published.job AND produced.id=published.selection
+      LEFT JOIN schema_revision sr ON sr.id=json_extract(coalesce(produced.inputs, s.inputs),'$.schemaRevisionId')
       LEFT JOIN extraction_schema es ON es.id=sr.extractionSchemaId
       WHERE j.project=? ORDER BY j.rowid DESC`).all(projectId)
       .map(row => {
@@ -1545,7 +1575,14 @@ export class Workspace {
           ...(normalizedTarget ? { target: normalizedTarget } : {}),
           ...(normalizedReasoning ? { reasoningTarget: normalizedReasoning } : {}),
         }
-        return summary.parse({ ...row, reviewed: Boolean(row.reviewed), inputs: normalizedInputs })
+        const reviewedSchemaRevisionId = reviewedJobs.get(String(row.id))
+        const versions = changes.get(String(row.id))
+        return summary.parse({
+          ...(versions && versions.length > 1 ? { templateChanges: versions } : {}),
+          ...row, reviewed: reviewedSchemaRevisionId !== undefined,
+          completedSchemaRevisionIds: completedJobs.get(String(row.id)) ?? [],
+          reviewedSchemaRevisionId: reviewedSchemaRevisionId ?? null, inputs: normalizedInputs,
+        })
       }) : []
     const targets = connections.list()
     const connectionRecords = connections.listConnections()
@@ -1714,6 +1751,16 @@ export class Workspace {
       }
       case 'listProjectExtractions': {
         const p = listProjectExtractionsParams.parse(params)
+        if ('beforeBatchExtractionId' in p)
+          return this.batches.listBatches(p.projectId, 50, p.beforeBatchExtractionId)
+        if ('batchExtractionId' in p) {
+          try {
+            return [this.batches.readBatch(p.batchExtractionId, p.projectId)]
+          } catch (error) {
+            if (error instanceof Error && error.message === 'unknown_batch') return []
+            throw error
+          }
+        }
         return this.batches.listProjectExtractions(p.projectId, p.limit)
       }
       case 'estimateBatchExtraction': {
@@ -1766,8 +1813,12 @@ export class Workspace {
       case 'listExtractionSchemas':
         return this.definitions.listExtractionSchemas(z.strictObject({ projectId: uuid }).parse(params).projectId)
       case 'listSchemaRevisions': {
-        const p = z.strictObject({ extractionSchemaId: uuid, limit: z.int().min(1).max(500).optional() }).parse(params)
-        return this.definitions.listSchemaRevisions(p.extractionSchemaId, p.limit)
+        const p = z.strictObject({
+          extractionSchemaId: uuid,
+          limit: z.int().min(1).max(500).optional(),
+          beforeRevisionNumber: z.int().min(1).max(2_147_483_647).optional(),
+        }).parse(params)
+        return this.definitions.listSchemaRevisions(p.extractionSchemaId, p.limit, p.beforeRevisionNumber)
       }
       case 'getSchemaRevision':
         return this.definitions.getSchemaRevision(z.strictObject({ schemaRevisionId: uuid }).parse(params).schemaRevisionId)
@@ -2607,7 +2658,7 @@ export class Workspace {
 
           const canonicalSettings = canonicalExtractionSettings(p.config.extractionSettings)
           const rawOcr = p.ocrModel ?? p.config.ingestionModels.ocr
-          let nextOcrModel: OcrModel = 'surya'
+          let nextOcrModel: OcrModel | undefined
           if (rawOcr != null) {
             const parsedOcr = ocrModelSchema.safeParse(rawOcr)
             if (!parsedOcr.success) throw Error('selection_invalid')
@@ -2635,7 +2686,8 @@ export class Workspace {
                 'INSERT INTO preference(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
               )
               upsert.run('extractionSettings', JSON.stringify(canonicalSettings))
-              upsert.run('ocrModel', JSON.stringify(nextOcrModel))
+              if (nextOcrModel) upsert.run('ocrModel', JSON.stringify(nextOcrModel))
+              else this.q.db.prepare("DELETE FROM preference WHERE key='ocrModel'").run()
             },
           })
 
@@ -2994,7 +3046,7 @@ export class Workspace {
         // connections), session configs, & auth epochs BEFORE the first await so replacing ANY
         // participating credential while keychain load or Claude verification is pending can NEVER
         // silently admit the batch under the replacement credential!
-        const preCredGens = this.captureCredentialGenerations([p.target, distinctReasoning])
+        const preCredGens = this.captureCredentialGenerations([p.target, distinctReasoning], p.expectedCredentialGenerations)
         const preCodexEpoch = connections.getCodexAuthEpoch()
         const preClaudeEpoch = connections.getClaudeAuthEpoch()
         const preSessionFields = p.target.credential === 'session' ? connections.snapshotConfig(p.target) : undefined

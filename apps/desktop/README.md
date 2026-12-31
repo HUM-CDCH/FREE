@@ -49,8 +49,11 @@ Open setup wizard**):
    5.5 GiB dedicated VRAM and still requiring explicit **Download selected**
    confirmation), or click **Back** / **Skip for now**.
 
-Choose **Create your first project** to begin locally, or **Configure Codex**
-(or **Local archive → Configure models**) to manage connections. Import a PDF,
+Choose **Create your first project** to begin locally. On a fresh archive,
+**Configure Codex** opens a draft Codex CLI connection. Choose **Apply** to
+save the connection or **Discard** to drop the draft. To set up other providers,
+choose **Local archive → Configure models → Connections → Add connection**.
+Import a PDF,
 generate or build an Article or Unified Catalog template, and run single-document
 or pilot extractions directly before approving the template for full batch runs.
 
@@ -105,9 +108,10 @@ Suggestion**, **Extraction Fields**, and **Extraction Reasoning** routes with
 realistic per-model token limits and saved **Advanced** extraction settings in
 `preference` (`extractionSettings`). Article supports the same context windows,
 batching, grounding and verification options as Studio, alongside the
-Unified Catalog settings. New Article selections pin automatic
-table row blocks. Resuming a selection or changing just its models keeps the
-original reader settings, including any omitted pins.
+Unified Catalog settings. New Article selections with the default
+`source_spans` reader pin automatic table row blocks. Resuming a selection
+or changing just its models keeps the original reader settings, including
+any omitted pins.
 
 For Claude Code, FREE searches `~/.local/bin` and absolute directories on
 `PATH`. Windows requires the native `claude.exe` for automatic discovery.
@@ -124,9 +128,11 @@ invalidates active pins; changing a base URL drops any prior stored key and
 requires a fresh destination check. **Delete connection** (in **Configure
 models**, or **Forget** in **Easy setup** Step 1) revokes the connection and
 deletes any remembered key.
-The connection test sends “Title: Atlante” and a random challenge in the output
-schema: HTTP providers send the challenge through their native structured-output
-mechanism first (falling back to prompt-only JSON with the challenge schema only
+The connection test sends “Title: Atlante” and a fresh random challenge.
+NuExtract on vLLM copies both fields from a synthetic document using its native
+template. Other HTTP providers receive the challenge in the output schema
+through their native structured-output mechanism first (falling back to
+prompt-only JSON with the challenge schema only
 after an explicit mechanism-unsupported refusal, never on schema/property
 validation errors), while Claude Code CLI runs its inherently stdin prompt-only
 JSON probe with the same random challenge. It verifies a real save and readback using
@@ -140,10 +146,12 @@ text and source excerpts and provider fees can apply. **Resume** immediately
 retries outstanding requests, including ones that may have been billed.
 If a model assignment changes, open Results and review the destinations.
 **Resume with saved models** continues with the displayed connections when
-they remain available. **Restart with current models** starts over. Batch
-resume skips changed destinations. Extraction requests time out after
-30 minutes without new response data. For CLI models, only output the
-provider actually sends to FREE can extend that wait.
+they remain available. **Restart with current models** starts over. Before
+stopping the old run, Desktop checks the current PDF, template and destinations
+again. Batch resume skips changed destinations. Extraction requests time out after
+30 minutes without new response data. For CLI extraction, new model output
+(including streamed reasoning) extends the wait. Claude Code uses partial
+messages for extraction. Status events and empty deltas do not renew the timer.
 
 ## Templates and review
 
@@ -170,7 +178,8 @@ Open any PDF to work in the same docked right rail as the web Studio:
   edits with diff review, and chat-proposed corrections to the visible result.
   The Assistant model interprets messages, answers questions and proposes
   corrections. The Template model generates and edits templates. Check both
-  recipients above the composer. Messages allow up to 20,000 characters. Model turns (Q&A, template edits, and
+  recipients below the composer, alongside the field and reasoning models for a
+  new extraction. Messages allow up to 20,000 characters. Model turns (Q&A, template edits, and
   correction proposal generation) are cancellable mid-flight; once you apply a
   proposed correction batch, saving completes for the accepted values with
   **Discard** disabled until the save finishes.
@@ -230,11 +239,17 @@ Open any PDF to work in the same docked right rail as the web Studio:
     `model` and `reviewed` projections), and multi-document CSV/XLSX/JSON
     **Batch Export** sharing `packages/extraction-result-export`.
     Chat and the project page reopen the most recent matching batch,
-    regardless of document order. After reprocessing, the old results keep
+    regardless of document order. Changing one member’s inputs keeps the
+    original batch identity. The batch flags that document, and each saved
+    value keeps its producing inputs. After reprocessing, the old results keep
     their original readings. **Run again** starts all selected documents on
     their current readings. Different batches can include the same PDFs.
     A single start waits for the newest extraction on the same reading to
-    finish or stop.
+    finish or stop. New runs use the current revision of the selected template.
+    The review shortcut opens results produced with that revision, even when
+    batches overlap or a member changes inputs. Open a batch directly to
+    review all its members. Each extraction remains editable in its current
+    state. Previously finalized copies keep their saved values.
   - **Project pins, per-document management & async multi-PDF ingestion**: pin
     projects locally in `project_pin`, save copies of stored PDFs through the
     native save dialog (`saveSourcePdf`), and confirm removal of a PDF
@@ -255,6 +270,9 @@ Open any PDF to work in the same docked right rail as the web Studio:
     If the latest reviewed extraction used an older PDF revision, **Open latest
     reviewed** opens the exact results and decisions that were confirmed, even
     when that extraction is older than the first page of the list.
+    Returning to chat keeps the selected extraction and the PDF reading used
+    for it. To start fresh after reprocessing, open the PDF from the project.
+    Back and Forward restore the compared results and the comparison basis.
   - **Exports** use the same CSV, XLSX and nested JSON formats as Studio.
     Batch JSON includes each document, even before its first saved result.
     The XLSX workbook lists all batch documents on **Members**. For a single
@@ -302,6 +320,19 @@ Existing snapshots keep their highlights.
 Article can send up to two independent requests concurrently when both roles
 use HTTP and the selection uses replay keys v3. CLI and older replay formats
 run Article serially. Pause saves replies already in flight before stopping.
+Earlier replay formats keep buffered field responses. New vLLM NuExtract
+selections pin the native prompt format. Older selections keep their
+original format so saved replies can still be reused.
+
+A schema-constrained vLLM record or catalog entry can stall on a long run
+of spaces. As on the Web, Desktop closes that stream at 256 consecutive
+whitespace characters outside JSON strings. A length cutoff dominated
+by such whitespace counts as the same failure. Once the outcome is saved,
+FREE can issue one recovery call with a grammar allowing at most 16 spaces
+between tokens. Both calls may incur charges. **History** shows each call
+and flags missing token counts. A transport interruption requires manual
+recovery. Repeated catalog items in native NuExtract trigger a separate
+guard and do not start a second call.
 
 For a vLLM extraction, Desktop sends a synthetic probe and then the actual
 messages to the selected server's `/tokenize` endpoint. Counts include the

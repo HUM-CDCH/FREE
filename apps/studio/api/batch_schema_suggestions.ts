@@ -4,7 +4,7 @@ import {
   type ResearcherProjectStore,
 } from 'db'
 import { studioDbos } from '../server/dbos.js'
-import type { ModelOperationClient } from './_model_operation.js'
+import { modelRoutesDigest, type ModelOperationClient } from './_model_operation.js'
 import {
   batchSchemaSuggestionCreateFromSpreadsheetRequestSchema,
   batchSchemaSuggestionCreateRequestSchema,
@@ -126,6 +126,7 @@ export function createResearcherApiHandlers(
       .createBatchSchemaSuggestion(
         parsed.data.projectContextId,
         parsed.data.sourceDocumentIds,
+        modelRoutesDigest(parsed.data.expectedModels),
       )
       .catch((cause) => {
         throw persistenceUnavailable(cause)
@@ -166,16 +167,13 @@ export function createResearcherApiHandlers(
         'not_found',
         'This Project Context has no uploaded spreadsheet yet. Upload one first via /api/project-spreadsheets.',
       )
-    if (
-      projectSpreadsheetVersionId !== undefined &&
-      current.projectSpreadsheetVersionId !== projectSpreadsheetVersionId
-    ) {
-      throw new ApiError(
-        409,
-        'spreadsheet_changed',
-        'A newer spreadsheet was uploaded. Refresh the spreadsheet preview and try again.',
-      )
-    }
+    const spreadsheetChanged = () => new ApiError(
+      409,
+      'spreadsheet_changed',
+      'A newer spreadsheet was uploaded. Refresh the spreadsheet preview and try again.',
+    )
+    if (projectSpreadsheetVersionId !== undefined && current.projectSpreadsheetVersionId !== projectSpreadsheetVersionId)
+      throw spreadsheetChanged()
 
     const built = buildSpreadsheetTemplate(
       current.columns as SpreadsheetColumn[],
@@ -225,6 +223,7 @@ export function createResearcherApiHandlers(
       })
     if (!opened)
       throw new ApiError(404, 'not_found', 'Project Context was not found.')
+    if (opened.status === 'spreadsheet-changed') throw spreadsheetChanged()
     return json(suggestionDto(opened.suggestion), { status: 201, headers: noStore })
   }
 
@@ -292,7 +291,7 @@ export function createResearcherApiHandlers(
         'A retry names the attempt it follows as a positive integer expectedAttempt.',
       )
     const result = await store
-      .retryBatchSchemaSuggestion(projectId(url), id, parsed.data.expectedAttempt)
+      .retryBatchSchemaSuggestion(projectId(url), id, parsed.data.expectedAttempt, modelRoutesDigest(parsed.data.expectedModels))
       .catch((cause) => {
         throw persistenceUnavailable(cause)
       })

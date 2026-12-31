@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { studioTestHome } from 'db/test-data-home'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -47,7 +48,7 @@ describe('garbage collection across Studio processes', () => {
       DATABASE_URL:url,FREE_TEST_DBOS_SCHEMA:names.schema,FREE_TEST_KEI_SCHEMA:schemas.keiSchema,
       FREE_TEST_EXECUTOR:names.executorId,FREE_TEST_ACCOUNT:owner,FREE_TEST_PROJECT:project,
       FREE_TEST_PDF:pdf,FREE_SOURCE_INBOX:join(scratch,'missed-cancel-inbox'),
-      XDG_DATA_HOME:join(scratch,'missed-cancel-data'),KEI_EXP_URL:standIn.url,
+      ...studioTestHome(join(scratch, 'missed-cancel-data')),KEI_EXP_URL:standIn.url,
       GC_OBSERVATIONS:join(scratch,'missed-cancel-observations.json'),
       FREE_CRASH_MARKER:join(scratch,'missed-cancel-first-run'),
     }
@@ -195,7 +196,7 @@ describe('garbage collection across Studio processes', () => {
       DATABASE_URL: url, FREE_TEST_DBOS_SCHEMA: names.schema, FREE_TEST_KEI_SCHEMA: schemas.keiSchema,
       FREE_TEST_EXECUTOR: names.executorId, FREE_TEST_ACCOUNT: owner, FREE_TEST_PROJECT: project,
       FREE_TEST_PDF: pdf, FREE_SOURCE_INBOX: join(scratch, 'held-inbox'),
-      XDG_DATA_HOME: join(scratch, 'held-data'), KEI_EXP_URL: standIn.url,
+      ...studioTestHome(join(scratch, 'held-data')), KEI_EXP_URL: standIn.url,
       GC_OBSERVATIONS: join(scratch, 'held-observations.json'),
       FREE_CRASH_MARKER: join(scratch, 'held-first-run'),
     }

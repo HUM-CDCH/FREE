@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { readFileSync, readdirSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -305,14 +304,11 @@ describe('Playwright entry configs', () => {
   const configs = readdirSync(studio).filter((name) => /^playwright.*\.config\.ts$/.test(name)).sort()
 
   // Playwright's own loader in list mode, as CI runs it: it evaluates each config and collects its tests without
-  // starting a stack, browser or database. The state paths keep the configs from creating temporary directories.
+  // starting a stack, browser or database. Only the server wrapper creates disposable storage.
   async function list(config) {
     const environment = {
       ...process.env,
       CI: 'true',
-      FREE_PLAYWRIGHT_SOURCE_INBOX: join(tmpdir(), 'free-e2e-source-inbox-list'),
-      FREE_DURABLE_E2E_STATE: join(tmpdir(), 'free-durable-e2e-state-list'),
-      FREE_DURABLE_E2E_INBOX: join(tmpdir(), 'free-durable-e2e-inbox-list'),
     }
     const { stdout } = await promisify(execFile)(process.execPath,
       [join(studio, 'node_modules/@playwright/test/cli.js'), 'test', '--config', config, '--list', '--reporter=json'],

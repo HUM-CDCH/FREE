@@ -3,12 +3,12 @@ import { expect,test,type Page } from '@playwright/test'
 import { createHash,randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { unzipSync, strFromU8 } from 'fflate'
-import { canonicalPackageStore,pool,withPoolClientTransaction } from 'db'
+import { pool,withPoolClientTransaction } from 'db'
 import { packCanonicalPackage } from '../../../packages/db/src/artifact-store.js'
 import { initializeDurableExtraction } from 'extraction/durable'
 import type { DurableValue } from 'extraction/durable-contract'
 import { decodeParsedDocument } from 'extraction/parsed-document'
-import { prepareInteractiveDocument,INTERACTIVE_SCHEMA_NODES } from './interactiveStack.js'
+import { fixturePackageStore,prepareInteractiveDocument,INTERACTIVE_SCHEMA_NODES } from './interactiveStack.js'
 import { E2E_ORIGIN,loginResearcher } from './auth.js'
 import { savedCorrectionHref } from '../src/durableReviewLinks.js'
 import { savedBatchSource,savedExtraction } from './durableFixtures.js'
@@ -136,6 +136,70 @@ test('results identify an older template and a new Article admission survives re
   } finally {await fixture.close()}
 })
 
+test('atomic restart reconciles a lost response without a second submission and preserves earlier results',async({page})=>{
+  const fixture=await prepareInteractiveDocument(page,{hasKey:false})
+  try {
+    const old=await savedExtraction(fixture,[{id:'reference',name:'reference_number',type:'string'}],
+      ['Old reference 17'],'PAUSED',{records:[['Old reference 17']]})
+    const revision=randomUUID()
+    await pool.query(`INSERT INTO public."schemaRevision" (id,"extractionSchemaId","revisionNumber",origin,"schemaTree","recordScope")
+      VALUES ($1,$2,3,'RESEARCHER_EDIT',$3,'document')`,[revision,fixture.extractionSchemaId,
+      {recordDescription:'One article.',schemaNodes:[{id:'title',name:'title',type:'string'}]}])
+    const root=`/api/extractions/${old.id}/durable`
+    const original=async()=>await (await page.request.get(root)).json()
+    const before=await original()
+    expect(before.status).toBe('PAUSED')
+    const posts:string[]=[]
+    page.on('request',request=>{
+      const path=new URL(request.url()).pathname
+      if(request.method()==='POST'&&(path==='/api/extractions'||path.endsWith('/durable/control')))posts.push(path)
+    })
+    // Let the owned API commit, then drop only its reply. The UI must find the new identity by reading it.
+    const writes:{status:number;body:{id:string;restart?:unknown}}[]=[]
+    await page.route('**/api/extractions',async route=>{
+      if(route.request().method()!=='POST')return route.continue()
+      const response=await route.fetch()
+      writes.push({status:response.status(),body:route.request().postDataJSON()})
+      await route.abort('failed')
+    })
+    await page.goto(`${fixture.url}?extractionId=${old.id}`)
+    await openRailView(page,'Results')
+    await expect(page.getByText('Old reference 17',{exact:true})).toBeVisible()
+    await page.getByRole('button',{name:'Back to chat',exact:true}).click()
+    await page.getByRole('button',{name:/Run again with the current template/}).click()
+    await expect.poll(()=>writes.length,{timeout:15_000}).toBe(1)
+    const {status,body}=writes[0]!
+    expect(status).toBe(201)
+    expect(body).toMatchObject({schemaRevisionId:revision,strategy:'ARTICLE',
+      restart:{extractionId:old.id,expectedVersion:before.controlVersion}})
+    expect(body.id).not.toBe(old.id)
+    await expect(page).toHaveURL(new RegExp(`extractionId=${body.id}`))
+    expect(await original()).toMatchObject({status:'STOPPED',controlVersion:before.controlVersion+1})
+    const saved=await (await page.request.get(`${root}/values`)).json()
+    expect(saved.values[0].modelValue).toBe('Old reference 17')
+    expect(posts).toEqual(['/api/extractions'])
+    const send=(data:unknown)=>page.request.post('/api/extractions',{headers:{Origin:E2E_ORIGIN},data})
+    const repeat=await send(body)
+    expect(repeat.status()).toBe(200)
+    expect(await repeat.json()).toMatchObject({extractionId:body.id,schemaRevisionId:revision})
+    expect((await send({...body,restart:undefined})).status()).toBe(409)
+    const rows=await pool.query('SELECT id FROM public.extraction WHERE "sourceDocumentId"=$1',[fixture.sourceDocumentId])
+    expect(rows.rows.map(row=>row.id).sort()).toEqual([old.id,body.id].sort())
+  } finally {await fixture.close()}
+})
+
+test('the browser receives the project workbook size error even when the server rejects the declared length', async ({ page }) => {
+  await loginResearcher(page, randomUUID())
+  const refusal = await page.evaluate(async () => {
+    const form = new FormData()
+    form.append('file', new Blob([new Uint8Array(5 * 1024 * 1024 + 64 * 1024)]), 'large.xlsx')
+    const response = await fetch('/api/project-spreadsheets', { method: 'POST', body: form, signal: AbortSignal.timeout(10_000) })
+    return { status: response.status, text: await response.text() }
+  })
+  expect(refusal.status).toBe(413)
+  expect(refusal.text).toContain('5 MiB')
+})
+
 test('every durable API rejects unauthenticated and foreign owners, wrong origins and oversized writes',async({page,browser})=>{
   const parsed=decodeParsedDocument(JSON.parse(await readFile(new URL('../src/assets/parsed_document.v2.json',import.meta.url),'utf8')))
   const anchor=parsed.evidence_index.anchors[0]!
@@ -237,13 +301,36 @@ test('saved live review survives reload, rejects another owner and exports its f
     const saved=await download;expect(saved.suggestedFilename()).toContain('-extraction-result-s1.csv')
     // The ordinary research table: the schema's fields as columns, the researcher's edit applied.
     expect((await readFile((await saved.path())!,'utf8')).split('\r\n')).toEqual(['title,year','Corrected without Evidence,2026'])
+    const composer = page.getByPlaceholder('Describe a change to the results or the template…')
+    const expectHintFits = async () => {
+      await expect(composer).toBeVisible()
+      // Measure the text as a value. A textarea's own scrollHeight can ignore placeholder overflow.
+      await expect.poll(() => composer.evaluate((field: HTMLTextAreaElement) => {
+        const probe = field.cloneNode(false) as HTMLTextAreaElement
+        probe.removeAttribute('id')
+        probe.value = field.placeholder
+        probe.style.cssText = `position:fixed;visibility:hidden;overflow:hidden;width:${field.getBoundingClientRect().width}px;height:0;min-height:0;max-height:none`
+        field.parentElement!.append(probe)
+        try { return probe.scrollHeight - field.clientHeight } finally { probe.remove() }
+      })).toBeLessThanOrEqual(1)
+      await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeInViewport()
+    }
+    await expectHintFits()
     await page.screenshot({path:'test-results/durable-review-desktop.png',fullPage:true})
     await page.setViewportSize({width:375,height:812})
     const rail=await page.getByRole('complementary',{name:'Chat, template and results'}).boundingBox()
     const workspace=await page.getByRole('region',{name:'Source Document',exact:true}).boundingBox()
     expect(rail!.x).toBeGreaterThanOrEqual(workspace!.x)
     expect(rail!.width).toBeLessThanOrEqual(workspace!.width)
+    await expectHintFits()
     await page.screenshot({path:'test-results/durable-review-mobile.png',fullPage:true})
+    await page.setViewportSize({ width: 320, height: 590 })
+    await composer.fill('Draft')
+    await composer.clear()
+    await expectHintFits()
+    await expect(page.getByRole('combobox', { name: 'Show', exact: true })).toHaveValue('all')
+    await page.setViewportSize({ width: 375, height: 812 })
+    await expect(page.getByRole('button', { name: 'All', exact: true })).toBeVisible()
     const otherContext=await browser.newContext(),other=await otherContext.newPage()
     try {
       await loginResearcher(other,randomUUID())
@@ -318,7 +405,10 @@ test('a completed assessment reaches the live Catalog review and survives reopen
     const before=await (await page.request.get(api)).json()
     const state=async()=>(await (await page.request.get('/api/extractions/'+id+'/durable')).json())
     const lease=randomUUID()
-    expect((await pool.query('SELECT extraction_runtime.claim_review_assessment($1) AS job',[lease])).rows[0].job)
+    // A worker polls for availability. A database clock correction between
+    // enqueue and claim can temporarily put the pending job in the future.
+    await expect.poll(async () => (await pool.query('SELECT extraction_runtime.claim_review_assessment($1) AS job', [lease])).rows[0].job,
+      { timeout: 10_000 })
       .toEqual({extractionId:id,snapshotVersion:1})
     expect(await state()).toMatchObject({status:'COMPLETED',assessmentVersion:0,assessmentAwaited:true})
     const judgments=[
@@ -364,7 +454,8 @@ for (const strategy of ['ARTICLE', 'CATALOG'] as const) {
         })) },
       })
       const lease = randomUUID()
-      expect((await pool.query('SELECT extraction_runtime.claim_review_assessment($1) AS job', [lease])).rows[0].job)
+      await expect.poll(async () => (await pool.query('SELECT extraction_runtime.claim_review_assessment($1) AS job', [lease])).rows[0].job,
+        { timeout: 10_000 })
         .toEqual({ extractionId: id, snapshotVersion: 1 })
       const judgments = [1, 0, null, 0].flatMap((label, index) => ['token', 'embedding'].map(technique => ({
         valueId, path: path(index), technique, version: 'fixture-v1',
@@ -880,7 +971,7 @@ test('record attribution context never steals a precise value click, including a
     source.evidence_index.anchors=texts.map((_,index)=>({...original,kind:'text',anchor_id:`a_p1_s${index}`,block_id:`b_p1_s${index}`,
       markdown_span:{start:index*12,end:index*12+10},producer_observations:[{occurrence_id:`record-context-${index}`,page_number:1,
         producer_ref:null,bbox:{x0:40,y0:60+30*index,x1:400,y1:80+30*index}}]}))
-    const descriptor=await canonicalPackageStore.save(packCanonicalPackage({pdf:await (await page.request.get(`${base}/pdf`)).body(),
+    const descriptor=await fixturePackageStore().save(packCanonicalPackage({pdf:await (await page.request.get(`${base}/pdf`)).body(),
       document:decodeParsedDocument(source),markdown}))
     await pool.query('UPDATE public."sourceRepresentationRevision" SET "artifactReference"=$2,"artifactSha256"=$3 WHERE id=$1',
       [fixture.sourceRepresentationRevisionId,descriptor.artifactReference,descriptor.artifactSha256])
@@ -1017,7 +1108,20 @@ test('an off-page ungrounded value keeps its source, optional Evidence and targe
     // A string edit doesn't fit the pending number field: it stays saved and in use, but is not this target's guidance.
     const pendingId=(await (await page.request.get(`/api/extractions/${id}/durable`)).json()).pendingSelection.id
     expect(await guidance(`&selection=${pendingId}`)).toMatchObject({included:true,targetCompatibility:'incompatible'})
-    await page.getByRole('button',{name:'Apply changes',exact:true}).click()
+    const apply=page.getByRole('button',{name:'Apply changes',exact:true})
+    // The failed step, destination labels and template notice coexist with the controls.
+    // Focusing a pending edit must scroll the rail, never the document behind it.
+    const viewport=page.viewportSize()!
+    await apply.click({trial:true})
+    await page.setViewportSize({width:viewport.width,height:600})
+    await apply.focus()
+    await expect(apply).toBeInViewport()
+    await expect.poll(()=>apply.evaluate(button=>{
+      const rect=button.getBoundingClientRect()
+      return window.scrollY===0 && button.contains(document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2))
+    })).toBe(true)
+    await apply.click()
+    await page.setViewportSize(viewport)
     await expect(page.getByText('Changes pending — apply or discard, then resume.',{exact:true})).toHaveCount(0)
     expect(await guidance()).toMatchObject({revision:3,included:true,targetCompatibility:'incompatible'})
     await openRailView(page,'History')
@@ -1236,7 +1340,7 @@ test('shared correction Evidence reveals linked Results fields from Markdown UTF
     if('text' in block)block.text=passage
     decodeParsedDocument(parsed)
     const pdf=await page.request.get(`/api/project-contexts/${fixture.projectContextId}/source-representations/${fixture.sourceRepresentationRevisionId}/pdf`)
-    const descriptor=await canonicalPackageStore.save(packCanonicalPackage({pdf:await pdf.body(),document:parsed,markdown}))
+    const descriptor=await fixturePackageStore().save(packCanonicalPackage({pdf:await pdf.body(),document:parsed,markdown}))
     await pool.query('UPDATE public."sourceRepresentationRevision" SET "artifactReference"=$2,"artifactSha256"=$3 WHERE id=$1',
       [fixture.sourceRepresentationRevisionId,descriptor.artifactReference,descriptor.artifactSha256])
     const nodes=[{id:'title',name:'title',type:'string' as const},{id:'site',name:'site',type:'string' as const}]

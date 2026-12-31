@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
+import { RETIRED_NATIVE_PLACEHOLDER } from 'extraction/value-disagreement'
+import type { CoveredSourceRevision } from '../../studio/shared/batchExtraction.contract.ts'
 import type { DurableValue, ResultPath } from 'extraction/durable-contract'
 import {
   adaptedCorrection,
@@ -26,12 +28,57 @@ export {
 
 export const CELLS_SLOT = '__cells__'
 
-/** In queries with a job named j, only decisions projected onto its current
- * snapshot invalidate a finalization. A cell decision stays on its snapshot. */
-export const liveDecisionRevision = `coalesce((
+/** With job j and its latest result's selection s. A later adoption can
+ * publish a partial result on another revision without finishing that one. */
+export const completedRevisionsSql = `(
+  SELECT json_group_array(json_array(producer.inputs->>'schemaRevisionId',
+    CASE WHEN j.state='complete' AND producer.id=s.id THEN j.version ELSE (
+      SELECT max(finished.version) FROM checkpoint finished
+      WHERE finished.job=producer.job AND finished.selection=producer.id AND finished.version<=j.version
+        AND json_extract(finished.header, '$.snapshot.coverage.processingComplete')=1
+    ) END))
+  FROM selection producer WHERE producer.job=j.id AND j.version>0
+)`
+
+type EarlierResult = NonNullable<CoveredSourceRevision['earlierResult']>
+
+/** A displaced completion needs an actual publication a researcher can still
+ * review in History, or a review of that exact snapshot. It cannot approve a pilot. */
+export function completedResultReader(db: DatabaseSync, hasReviews: boolean) {
+  const finalized = hasReviews ? db.prepare(`SELECT 1 FROM finalization f
+    WHERE f.job=? AND f.version=? AND f.revision>=${decisionRevision('f.job', 'f.version')} LIMIT 1`) : null
+  const visible = db.prepare(`SELECT 1 FROM part WHERE job=? AND first<=? AND (until IS NULL OR until>?)
+    AND path LIKE '["snapshot","values",%'
+    AND NOT EXISTS (SELECT 1 FROM json_each(body,'$.lineage') WHERE value=?) LIMIT 1`)
+  return (extractionId: string, current: string | null, encoded: string) => {
+    const completed = new Map<string, EarlierResult | null>()
+    const newest = new Map<string, number>()
+    for (const [revision, version] of JSON.parse(encoded) as [string, number | null][]) {
+      if (version && version > (newest.get(revision) ?? 0)) newest.set(revision, version)
+    }
+    for (const [revision, version] of newest) {
+      if (revision === current) {
+        completed.set(revision, null)
+        continue
+      }
+      const reviewed = !!finalized?.get(extractionId, version)
+      if (reviewed || visible.get(extractionId, version, version, RETIRED_NATIVE_PLACEHOLDER))
+        completed.set(revision, { extractionId, snapshotVersion: version, reviewed })
+    }
+    return completed
+  }
+}
+
+/** Only decisions projected onto the named snapshot invalidate its finalization.
+ * A cell decision stays on its snapshot. Whole-value decisions carry across snapshots. */
+function decisionRevision(job: 'j.id' | 'f.job', version: 'j.version' | 'f.version') {
+  return `coalesce((
   SELECT max(cor.revision) FROM correction cor
-  WHERE cor.job=j.id AND (cor.slot='[]' OR cor.version=j.version)
+  WHERE cor.job=${job} AND (cor.slot='[]' OR cor.version=${version})
 ), 0)`
+}
+
+export const liveDecisionRevision = decisionRevision('j.id', 'j.version')
 
 /** One revision must account for all saved, reviewable values in a pilot. */
 export const savedRevisionSql = `CASE WHEN count(DISTINCT json_extract(body,'$.schemaRevisionId'))

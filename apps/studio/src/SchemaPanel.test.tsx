@@ -2097,6 +2097,20 @@ it('an open form defers Undo without consuming it', () => {
   expect(setup.schema.snapshot().draft?.schemaNodes.map(node => node.name)).toEqual(['title', 'gender'])
 })
 
+it('Move keeps long destinations distinct and shows the selected group’s complete path', () => {
+  const name = 'Parent'.repeat(100)
+  renderPanel({ panelNodes: [
+    { id: 'group', name, type: 'object', children: [{ id: 'nested', name: 'child', type: 'object', children: [] }] },
+    { id: 'title', name: 'title', type: 'string' },
+  ] })
+  fireEvent.click(screen.getByRole('button', { name: 'Move title' }))
+  const parents = screen.getByLabelText<HTMLSelectElement>('Destination parent')
+  expect(parents.options[1]!.text.length).toBeLessThan(300)
+  expect(parents.options[2]!.text).toMatch(/…child$/)
+  fireEvent.change(parents, { target: { value: 'nested' } })
+  expect(screen.getByText(name + ' / child')).toBeVisible()
+})
+
 it('Move offers root and group slots and preserves compatible metadata', () => {
   const setup = renderPanel({ panelNodes: [
     { id: 'group', name: 'grave', type: 'object', children: [] },

@@ -3,11 +3,12 @@ import { z } from 'zod'
 import {
   PROVIDER_KINDS,
   providerKindSchema,
+  usesNuextractProtocol,
   type ProviderDescriptor,
   type ProviderKind,
   type Route,
 } from '../../studio/shared/modelConfig.contract.ts'
-import { isCliProvider, PROVIDER_LABELS, supportsReasoning, type HttpProviderKind } from '../../studio/shared/providerCatalog.ts'
+import { isCliProvider, PROVIDER_LABELS, providerDescriptors, supportsReasoning, type HttpProviderKind } from '../../studio/shared/providerCatalog.ts'
 import type { Queue } from './queue.ts'
 import {
   PROVIDER_CLI_BASE_URLS,
@@ -122,6 +123,8 @@ export type CodexAccountPin = { fingerprint?: string }
 export type ClaudeAccountPin = { fingerprint?: string; verifySync?: () => void }
 
 export type ModelConfig = {
+  /** Internal selection pin. Never saved on a connection or applied to new probes. */
+  legacyNuExtract?: true
   providerId: ProviderKind
   id: string
   baseUrl: string
@@ -138,6 +141,10 @@ export type ModelConfig = {
    * or rotation can never slip between an async keychain read and the outbound HTTP request.
    */
   verifyBeforeDispatchSync?: () => void
+}
+
+export function nativeFieldProtocol(config: ModelConfig) {
+  return !config.legacyNuExtract && usesNuextractProtocol(providerDescriptors[config.providerId], config.id)
 }
 
 export function sameModelConfig(a: ModelConfig, b: ModelConfig): boolean {

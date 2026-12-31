@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { Error as DBOSErrors } from '@dbos-inc/dbos-sdk'
 import { describe, expect, it, vi } from 'vitest'
 import { createCanonicalPackageStore, packCanonicalPackage } from '../../../packages/db/src/artifact-store.js'
+import { workflowBoot } from '../server/workflowQuiescence.js'
 import { GC_POLICY, type WorkflowRow } from './_garbage_plan.js'
 import {
   collectGarbageWorkflow, repairCancellations, collectStudioHistory, collectKei, collectPackages, type GarbagePorts,
@@ -63,7 +64,7 @@ function fakePorts(studioRows: WorkflowRow[] = [], keiRows: WorkflowRow[] = []) 
   }
   const ports = {
     steps: { step: async (name: string, run: () => Promise<unknown>) => { steps.push(name); return run() } },
-    bootTimestampMs: () => NOW - 1000,
+    boot: () => workflowBoot(NOW - 1000, []),
     clock: vi.fn(async () => NOW),
     studio, kei, keiHandoff, references, packages, inbox,
     policy: GC_POLICY,

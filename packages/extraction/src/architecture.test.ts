@@ -26,6 +26,7 @@ test('execution reads the admitted method only: nothing on the durable execution
 
 test('the method contract stays browser-safe and holds no extraction algorithm', () => {
   assert.deepEqual(importsOf('extraction-method.ts').sort(), ['./errors.js', './types.js', 'zod'])
+  assert.deepEqual(importsOf('gliformer-compatibility.ts').sort(), ['./errors.js', './extraction-method.js', './schema.js'])
 })
 
 const runtimeImportsOf = (name: string) =>
@@ -35,6 +36,7 @@ const runtimeImportsOf = (name: string) =>
 test('shared browser/desktop subpaths pull no db, pg, dbos or forbidden runtime dependencies', () => {
   const roots = [
     'conversion-estimate.ts',
+    'gliformer-compatibility.ts',
     'kei-evidence.ts',
     'durable-feedback.ts',
     'durable-review.ts',

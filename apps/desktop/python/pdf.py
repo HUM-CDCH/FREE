@@ -22,18 +22,27 @@ os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_T
                   HF_HUB_DISABLE_PROGRESS_BARS="1")
 
 
+def _docling_directory(path: Path) -> Path:
+    # Docling's native parser and TableFormer append "/" to directory names.
+    # Win32 rejects that separator under the extended prefix returned by Rust canonicalize().
+    raw = str(path)
+    if os.name != "nt" or not raw.startswith("\\\\?\\"):
+        return path
+    alias = raw[4:]
+    if alias[:4].upper() == "UNC\\":
+        alias = "\\\\" + alias[4:]
+    if os.path.isabs(alias) and not os.path.isreserved(alias) and os.path.samefile(path, alias):
+        return Path(alias)
+    return path
+
+
 def _load_windows_docling():
-    # The native parser appends "/" to its package path, invalid under the verbatim prefix.
-    # Import from the same CPU or CUDA site at its original priority using a Win32 alias.
+    # Keep the original CPU or CUDA site at its original priority.
     from importlib.util import find_spec
 
     site = str(Path(find_spec("docling_parse").origin).parents[1])
-    if not site.startswith("\\\\?\\"):
-        return
-    alias = site[4:]
-    if alias[:4].upper() == "UNC\\":
-        alias = "\\\\" + alias[4:]
-    if not os.path.isabs(alias) or os.path.isreserved(alias) or not os.path.samefile(site, alias):
+    alias = str(_docling_directory(Path(site)))
+    if alias == site:
         return
     index = sys.path.index(site)
     try:
@@ -349,7 +358,7 @@ def _table_pipeline(table_root):
             super().__init__(pipeline_options.model_copy(update={"do_table_structure": False}))
             self.table_model = weights.TableStructureModel(
                 enabled=True,
-                artifacts_path=table_root,
+                artifacts_path=_docling_directory(table_root),
                 options=pipeline_options.table_structure_options,
                 accelerator_options=pipeline_options.accelerator_options,
             )
@@ -914,7 +923,7 @@ def _merge_ocr(native, regions, plans, records):
         return hybrid.supplement(native, Transcription({}, records), plans, anchors, tables)
 
 
-def _recognize(device, pdf, native, regions, path, dpi=OCR_DPI):
+def _recognize(device, pdf, native, regions, initial_plans, path, dpi=OCR_DPI):
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
     dtype = accelerator_device.select_dtype(device, torch)
@@ -930,7 +939,7 @@ def _recognize(device, pdf, native, regions, path, dpi=OCR_DPI):
     records, plans = [], []
     try:
         with PdfPages(pdf) as pages, torch.inference_mode():
-            for ordinal, plan in enumerate(_hybrid_plans(pages, regions, dpi), 1):
+            for ordinal, plan in enumerate(initial_plans, 1):
                 number = plan[0]
                 record = _granite_ocr_crop(
                     pages, plan, dpi, number, processor, model, device, dtype, prompt, spec, plain, ordinal,
@@ -1224,7 +1233,7 @@ def _surya_processor(path):
     return processor
 
 
-def _recognize_surya(device, pdf, native, regions, path, dpi=OCR_DPI):
+def _recognize_surya(device, pdf, native, regions, initial_plans, path, dpi=OCR_DPI):
     from transformers import AutoModelForImageTextToText
 
     dtype = accelerator_device.select_dtype(device, torch)
@@ -1237,7 +1246,7 @@ def _recognize_surya(device, pdf, native, regions, path, dpi=OCR_DPI):
     records, plans = [], []
     try:
         with PdfPages(pdf) as pages, torch.inference_mode():
-            for ordinal, plan in enumerate(_hybrid_plans(pages, regions, dpi), 1):
+            for ordinal, plan in enumerate(initial_plans, 1):
                 number = plan[0]
                 crop = regions[ordinal - 1]
                 is_screened_artwork = crop.kind == "figure" and not crop.table
@@ -1453,6 +1462,14 @@ def _convert_scanned(
             ingest_ctx.cleanup()
 
 
+def _preflight_pages(pdf, dpi):
+    with PdfPages(pdf) as pages:
+        if not 1 <= pages.count <= 2000:
+            raise ValueError("Invalid page count")
+        for number in range(1, pages.count + 1):
+            check_render_size(*pages.page(number).render_size(dpi), number, dpi)
+
+
 def convert(
     pdf: Path,
     run: Path,
@@ -1466,18 +1483,19 @@ def convert(
     resolved_layout, requested_page_source = _resolve_layout(layout)
     folder, layout_revision = _select(local, "layout")
     ocr_dpi = OCR_DPI if ocr else NATIVE_DPI
-    with PdfPages(pdf) as pages:
-        if not 1 <= pages.count <= 2000:
-            raise ValueError("Invalid page count")
-        for number in range(1, pages.count + 1):
-            check_render_size(*pages.page(number).render_size(ocr_dpi), number, ocr_dpi)
-    path, ocr_revision = _select(local, "ocr", resolved_ocr) if ocr else (None, None)
+    # Native layout can read a page even when a whole-page OCR bitmap would exceed the limit.
+    _preflight_pages(pdf, NATIVE_DPI)
     execution = Execution(pdf=pdf, transcriber="native", model=None, repo=None, url=None, cut="none",
         layout_model=DEFAULT_LAYOUT_MODEL, crop_dpi=None, max_image_size=None, max_output_tokens=None,
         stream=False, pages=None, debug_dir=None, result_dir=run / "result", page_source="pdf", ingest_dir=None)
     source = Source.of(execution)
     layout_version = layout_revision or _version(folder, weights._LAYOUT_FILES)
-    if _is_fully_scanned(pdf, source, allow_large_raster_artwork=(requested_page_source == "pdf")):
+    scanned = _is_fully_scanned(pdf, source, allow_large_raster_artwork=(requested_page_source == "pdf"))
+    if scanned and ocr:
+        # Any scan may require whole-page fallback. Reject it before ingest, layout or OCR loads.
+        _preflight_pages(pdf, ocr_dpi)
+    path, ocr_revision = _select(local, "ocr", resolved_ocr) if ocr else (None, None)
+    if scanned:
         return _convert_scanned(
             pdf, run, source, execution,
             folder=folder, layout_version=layout_version,
@@ -1493,7 +1511,7 @@ def convert(
     previous = settings.artifacts_path
     adjacent_token = _ALLOW_ADJACENT_TABLES.set(local is None)
     try:
-        settings.artifacts_path = folder.parent
+        settings.artifacts_path = _docling_directory(folder.parent)
         (native, regions, tables), device, reason = _phase(read_layout, pdf, source)
     finally:
         _ALLOW_ADJACENT_TABLES.reset(adjacent_token)
@@ -1503,12 +1521,16 @@ def convert(
         _release_accelerator(device)
     revision = None
     if regions and path:
+        # Validate all requested 250 dpi crops, including text padding, before loading either OCR engine.
+        with PdfPages(pdf) as pages:
+            initial_plans = list(_hybrid_plans(pages, regions, ocr_dpi))
+
         # Recognition replaces entries in the page list. A failed attempt must not change its retry input.
         def recognize(device):
             target = replace(native, pages=native.pages.copy())
             if resolved_ocr == SURYA_OCR:
-                return _recognize_surya(device, pdf, target, regions, path, ocr_dpi)
-            return _recognize(device, pdf, target, regions, path, ocr_dpi)
+                return _recognize_surya(device, pdf, target, regions, initial_plans, path, ocr_dpi)
+            return _recognize(device, pdf, target, regions, initial_plans, path, ocr_dpi)
 
         ocr_repo = SURYA_REPO if resolved_ocr == SURYA_OCR else REPO
         ocr_files = SURYA_FILES if resolved_ocr == SURYA_OCR else OCR_FILES

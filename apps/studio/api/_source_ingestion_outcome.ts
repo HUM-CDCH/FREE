@@ -34,11 +34,3 @@ export function classifyOutcome(status: WorkflowStatus): ClassifiedOutcome {
     return { kind: 'failed', failure: { code: output.data.code.slice(0, 128), message: output.data.message.slice(0, 512) } }
   return { kind: 'failed', failure: { ...INTERRUPTED_FAILURE } }
 }
-
-/** M6's rule for when history may be deleted: settled, or stopped and last updated before this process booted. */
-export function isQuiescent(status: WorkflowStatus, bootTimestampMs: number): boolean {
-  if (status.status === 'SUCCESS' || status.status === 'ERROR') return true
-  if (status.status === 'CANCELLED' || status.status === 'MAX_RECOVERY_ATTEMPTS_EXCEEDED')
-    return status.updatedAt !== undefined && status.updatedAt < bootTimestampMs
-  return false
-}

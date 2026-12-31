@@ -1,17 +1,17 @@
-import { readPlaywrightLifecycleStateForTest } from './playwrightStack.js'
+import { readPlaywrightLifecycleStateForTest, requestViteCrashForTest } from './playwrightStack.js'
 import { e2eStudioPath, E2E_ORIGIN } from './auth.js'
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /**
- * Kills the running Studio (Vite's whole process group, as a crash would) and waits for the restartable wrapper's
+ * Kills the running Studio (the process group on POSIX, the owned Vite child on Windows) and waits for the restartable wrapper's
  * respawn: a new Vite PID in the lifecycle state within 30 s, then Studio answering `/auth/signed-out` within 60 s.
  * Only the recovery config runs a restartable stack (FREE_PLAYWRIGHT_RESTARTABLE=1).
  */
 export async function killStudio(): Promise<{ oldPid: number; newPid: number }> {
   const before = await readPlaywrightLifecycleStateForTest()
   if (before.vitePid === undefined) throw new Error('The Playwright stack has no running Vite to kill.')
-  process.kill(-before.vitePid, 'SIGKILL')
+  await requestViteCrashForTest(before.wrapperPid, before.vitePid)
 
   const respawnDeadline = Date.now() + 30_000
   let newPid: number | undefined

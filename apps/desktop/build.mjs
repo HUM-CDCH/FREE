@@ -158,7 +158,9 @@ function copyWheels(site, destination, wheels) {
     }
     // importlib.metadata.files() locates native libraries (e.g. rtree.libs) via the installed RECORD.
     const record = dirname(metadata) + '/RECORD'
-    const rows = [...files, record].map(file => '"' + file.replaceAll('"', '""') + '",,\n')
+    // tvm_ffi locates xgrammar's native library by its literal RECORD suffix. Use minimal CSV quoting.
+    const rows = [...files, record].map(file =>
+      (/[",\r\n]/.test(file) ? '"' + file.replaceAll('"', '""') + '"' : file) + ',,\n')
     writeFileSync(join(destination, record), rows.join(''))
   }
 }

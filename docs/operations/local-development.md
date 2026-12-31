@@ -312,6 +312,15 @@ scan via `PARSING_FIXTURE_DIR`, its optional CPU layout tests need model
 weights. Run the other checks according to their infrastructure and
 mutation boundaries.
 
+The Playwright server creates a private directory for each run. Its Vite
+process, browser fixtures and conversion worker share that run's package
+store or source inbox as needed. Reloads and server restarts keep them.
+The wrapper refuses a pre-existing directory and removes its own after
+Vite stops. A failed shutdown can leave test data under the temporary
+directory. The recovery tests keep their Studio log in
+`artifacts/recovery-tests`. On Windows they request a crash of the owned
+Vite child through the wrapper. On POSIX they signal its process group.
+
 On a fresh checkout, the Desktop tests in `pnpm test:unit` need Cargo's
 offline dependency inventory, the pinned supplemental licenses and Vite's
 generated license list. With stable Rust and the workspace dependencies

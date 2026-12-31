@@ -382,7 +382,7 @@ export class Reviews {
     const valuesById = new Map(page.values.map(v => [v.id, v]))
     this.q.write(() => {
       const { state } = this.current(job, version, expectedRevision)
-      if (state !== 'complete' && state !== 'stopped') throw Error('Extraction not drained')
+      if (state === 'running' || state === 'queued') throw Error('Extraction not drained')
       const decisionDigest = computeCutDigestFromDb(this.q.db, job, version, expectedRevision, valuesById)
       const now = new Date().toISOString()
       this.q.db.prepare(

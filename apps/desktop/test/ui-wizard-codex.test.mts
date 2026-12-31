@@ -695,7 +695,10 @@ test('SetupWizard: defaults, download queue planning, retry filtering, and Step 
   const freshSel = initialWizardSelection(fresh, 'surya')
   assert.deepEqual(freshSel, { layout: true, surya: true, ocr: false, table: false, embedding: false, support: false, tesseract: false, cuda: false })
   assert.equal(showWizardOcrSelector(freshSel, fresh), false)
-  assert.equal(resolveWizardOcrModel(freshSel, fresh, 'granite_docling_v2_2b'), 'surya')
+  // Without a visible choice the wizard must not pin the provisional
+  // default or overwrite the user's saved choice when installing other models.
+  assert.equal(resolveWizardOcrModel(freshSel, fresh, 'granite_docling_v2_2b'), undefined)
+  assert.equal(resolveWizardOcrModel({ ...freshSel, surya: false }, fresh, 'surya'), undefined)
 
   const expectedItems = wizardDownloadItems(freshSel, fresh)
   assert.deepEqual(expectedItems, [
@@ -716,6 +719,7 @@ test('SetupWizard: defaults, download queue planning, retry filtering, and Step 
   const granSel = initialWizardSelection(graniteInstalled, 'granite_docling_v2_2b')
   assert.deepEqual(granSel, { layout: false, surya: false, ocr: true, table: false, embedding: false, support: false, tesseract: false, cuda: false })
   assert.deepEqual(wizardDownloadItems(granSel, graniteInstalled), [])
+  assert.equal(resolveWizardOcrModel(granSel, graniteInstalled, 'surya'), undefined)
 
   // Step 1 markup without CUDA vs with CUDA and both OCRs selected.
   const step1NoCuda = renderWithSession(

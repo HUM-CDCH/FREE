@@ -1,6 +1,6 @@
 import { createContext, useContext } from 'react'
 import type { ExtractionSettings } from 'extraction/extraction-method'
-import { PROVIDER_LABELS } from '../../studio/shared/providerCatalog.ts'
+import { PROVIDER_LABELS, supportsReasoning, VLLM_RECOVERY_NOTICE } from '../../studio/shared/providerCatalog.ts'
 import { SOURCE_DOCUMENT_FILENAME_TOO_LONG } from '../../studio/shared/sourceDocumentFilename.ts'
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract'
 import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
@@ -179,7 +179,7 @@ const errors: Record<string, string> = {
   selection_pending: 'Apply or discard staged input changes before resuming.',
   selection_stale: 'The extraction inputs changed while confirming. Reload and try again.',
   method_changed: 'Extraction settings changed. Review the current settings and start again.',
-  invalid_extraction_method: 'Calculations require Article. Remove the calculation or switch to one record per document.',
+  invalid_extraction_method: 'Calculations require one record per document with full context, plain rendering and semantic verification.',
   selection_invalid: 'Check the revised inputs and try again.',
   parsed_document_unavailable: 'Structured source text is not available for this PDF yet.',
   unreviewed_values: 'Check the remaining values before finalizing.',
@@ -415,6 +415,28 @@ export function extractDestinations(data: DesktopWorkspaceState): {
   return { fields, reasoning }
 }
 
+/** Keep the offered Fields and Reasoning pair stable through chat, Stop and admission.
+ * Only public target metadata and the credential generation are in the binding. */
+export function extractionModelBinding(data: DesktopWorkspaceState): string {
+  const identity = (target: Target | undefined) => target && [
+    target.id, target.provider, target.model, target.baseUrl, target.credential,
+    target.contextTokens, target.maxTokens, data.credentialGenerations?.[target.id] ?? null,
+  ]
+  return JSON.stringify([identity(destination(data, 'extract')), identity(reasoningDestination(data))])
+}
+
+/** Names the destinations a new extraction or an explicit restart would use. */
+export function extractionDestinationsLabel(data: DesktopWorkspaceState): string {
+  const name = (target: Target | undefined) => target
+    ? `${formatConnectionIdentity(target.id, data.connectionRecords)} · ${target.model} (${target.provider})`
+    : 'Unavailable'
+  const fields = destination(data, 'extract')
+  const reasoning = reasoningDestination(data)
+  const recipients = `Field values: ${name(fields)} · Reasoning: ${fields && reasoning && sameTarget(fields, reasoning) ? 'same as field values' : name(reasoning)}`
+  return fields?.provider === 'vllm' && supportsReasoning(fields.provider, fields.model)
+    ? `${recipients} · ${VLLM_RECOVERY_NOTICE}` : recipients
+}
+
 /**
  * Reports whether an explicitly assigned distinct `reasoning` route is blocked by a missing
  * session key or unavailable Codex runtime, so admission surfaces a clear reason instead of
@@ -490,26 +512,20 @@ export function jobTargetsMatchLive(
 }
 
 /**
- * Selects strictly the active batch/pilot jobs matching `directory.ts`'s `runningBatch`
- * (`intent === 'RUN'` and `state === 'running' | 'queued'`, NEVER `PAUSING` jobs whose
- * intent is already `'PAUSE'`), scoped strictly to the leading active batch's `batchId`
- * (or the single leading job for legacy rows lacking `batchId`).
+ * Pick the same running batch as the directory unless the action names one.
+ * Once selected, Stop also ends its paused members (including interrupted
+ * jobs, exposed as PAUSED in the shared grid). Failed jobs keep Retry.
  */
 export function stoppableActiveBatchJobs(jobs: readonly DesktopJobSummary[], batchId?: string): DesktopJobSummary[] {
-  const active = jobs.filter(
-    j =>
-      (batchId === undefined || (j.inputs.batchId ?? j.id) === batchId)
-      && (j.inputs.mode === 'batch' || j.inputs.mode === 'sample' || Boolean(j.inputs.batchId))
-      && jobControls(j).canStop
-      && j.intent === 'RUN'
-      && (j.state === 'running' || j.state === 'queued'),
+  const members = jobs.filter(j =>
+    (j.inputs.mode === 'batch' || j.inputs.mode === 'sample' || Boolean(j.inputs.batchId))
+    && jobControls(j).canStop && j.state !== 'failed',
   )
-  if (active.length === 0) return []
-  const lead = active[0]!
-  if (lead.inputs.batchId) {
-    return active.filter(j => j.inputs.batchId === lead.inputs.batchId)
-  }
-  return [lead]
+  const lead = batchId === undefined
+    ? members.find(j => j.intent === 'RUN' && (j.state === 'running' || j.state === 'queued'))
+    : undefined
+  const selected = batchId ?? lead?.inputs.batchId ?? lead?.id
+  return selected ? members.filter(j => (j.inputs.batchId ?? j.id) === selected) : []
 }
 
 /**

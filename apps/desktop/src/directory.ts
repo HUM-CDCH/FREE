@@ -1,5 +1,5 @@
 import { RETIRED_NATIVE_PLACEHOLDER } from 'extraction/value-disagreement'
-import { liveDecisionRevision, liveSavedRevision } from './durable-helpers.ts'
+import { completedResultReader, completedRevisionsSql, liveDecisionRevision, liveSavedRevision } from './durable-helpers.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import type { ProjectContextActivityEvent, ProjectContextActivitySummary } from '../../studio/src/projectContexts/transport.ts'
 import { phaseOf, summaryForHead, templateMetrics, type SchemaStatusSummary, type TemplateJob } from './template-progress.ts'
@@ -35,7 +35,11 @@ type SchemaHead = {
   hasStabilisedSibling: boolean
 }
 
-export function directory(db: DatabaseSync) {
+export function directory(db: DatabaseSync, openProjectId?: string) {
+  // For the open project, distinguish a current review from one that can
+  // approve a template. Empty and mixed-revision results have no pilot.
+  const reviewedJobs = new Map<string, string | null>()
+  const completedJobs = new Map<string, string[]>()
   const hasPins = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_pin'").get()
   const pinMap = new Map<string, string>()
   if (hasPins) {
@@ -117,6 +121,7 @@ export function directory(db: DatabaseSync) {
 
   const documents = new Map<string, {
     current: string
+    covered: Map<string, TemplateJob | null>
     newestByTemplate: Map<string, TemplateJob>
   }>()
   const projectSources = db.prepare(`
@@ -131,6 +136,7 @@ export function directory(db: DatabaseSync) {
     entry.docIds.push(documentId)
     documents.set(documentId, {
       current: id,
+      covered: new Map(),
       newestByTemplate: new Map(),
     })
     return {
@@ -177,17 +183,13 @@ export function directory(db: DatabaseSync) {
           >= ${liveDecisionRevision}, 0)
         ELSE 0 END AS currentReviewed`
     : '0 AS currentReviewed'
-  const completedExpr = `(j.state='complete' OR EXISTS (
-    SELECT 1 FROM checkpoint c WHERE c.job=j.id AND json_extract(c.header, '$.snapshot.coverage.processingComplete')=1
-  )) AS completed`
 
-  // The newest request per template determines what is pending for that template.
   const jobs = db.prepare(`
     SELECT j.id,j.project,j.source,j.state,j.intent,j.version,j.createdAt,r.documentId,
       ${hasReviews ? '(SELECT max(createdAt) FROM finalization WHERE job=j.id)' : 'NULL'} AS reviewedAt,
       s.inputs->>'mode' AS mode,s.inputs->>'schemaRevisionId' AS schemaId,s.inputs->>'batchId' AS batchId,
       sr.extractionSchemaId AS extractionSchemaId,
-      ${completedExpr},
+      ${completedRevisionsSql} AS completedRevisions,
       ${reviewedExpr}
     FROM job j
     LEFT JOIN checkpoint c ON c.job=j.id AND c.version=j.version
@@ -196,12 +198,17 @@ export function directory(db: DatabaseSync) {
     LEFT JOIN schema_revision sr ON sr.id=s.inputs->>'schemaRevisionId'
     ORDER BY j.rowid DESC`)
   const pilot = hasReviews ? db.prepare(`SELECT ${liveSavedRevision} AS revision FROM job j WHERE j.id=?`) : null
+  const completedResults = completedResultReader(db, hasReviews)
+  const finalizedHere = hasReviews ? db.prepare(`
+    SELECT 1 FROM finalization f
+    JOIN checkpoint c ON c.job=f.job AND c.version=f.version
+    JOIN selection s ON s.job=c.job AND s.id=c.selection
+    WHERE f.job=? AND s.inputs->>'schemaRevisionId'=? LIMIT 1`) : null
   for (const job of jobs.iterate()) {
     const entry = index.get(String(job.project))
     if (!entry) continue
     const { project, batches, reviewedSchemaIds } = entry
     const complete = job.state === 'complete'
-    const completedOnce = Boolean(job.completed)
     if (job.mode === 'batch' || job.mode === 'sample' || job.batchId != null) {
       const hasExplicitBatchId = typeof job.batchId === 'string' && job.batchId.length > 0
       const id = hasExplicitBatchId ? String(job.batchId) : String(job.id)
@@ -223,18 +230,39 @@ export function directory(db: DatabaseSync) {
       batches.set(id, batch)
     }
 
-    if (!completedOnce && !job.reviewedAt) continue
+    const completed = completedResults(String(job.id), String(job.schemaId), String(job.completedRevisions))
+    const doc = documents.get(String(job.documentId))
+    if (doc && doc.current === job.source) {
+      // The newest earlier result is a fallback. A live result on this pair always takes precedence.
+      for (const [id, prior] of completed) {
+        if (!prior || !doc.covered.has(id)) doc.covered.set(id, prior && {
+          source: doc.current, schemaId: id, state: 'complete', version: prior.snapshotVersion, reviewed: prior.reviewed,
+        })
+        if (prior) {
+          const owner = entry.heads.find(head => head.schemaId === id)?.extractionSchemaId
+          if (owner && owner !== job.extractionSchemaId) entry.extracted.set(owner, (entry.extracted.get(owner) ?? 0) + 1)
+        }
+      }
+      if (job.currentReviewed && job.schemaId) doc.covered.set(String(job.schemaId), null)
+    }
+    if (!completed.size && !job.reviewedAt) continue
+    if (completed.size && job.project === openProjectId) completedJobs.set(String(job.id), [...completed.keys()])
     note(project, job.createdAt, 'extraction_appended')
     note(project, job.reviewedAt, 'review_decisions_stored')
+    const completedHere = completed.has(String(job.schemaId))
+    // A named review of another template must not displace this template's last result.
+    if (!completedHere && !job.currentReviewed && !(job.reviewedAt && finalizedHere?.get(job.id, job.schemaId))) continue
     const template = String(job.extractionSchemaId)
     entry.extracted.set(template, (entry.extracted.get(template) ?? 0) + 1)
-    if (job.schemaId !== null && Number(job.version) > 0 && job.currentReviewed
-      && !reviewedSchemaIds.has(String(job.schemaId))
-      && pilot?.get(RETIRED_NATIVE_PLACEHOLDER, job.id)?.revision === job.schemaId) {
-      reviewedSchemaIds.add(String(job.schemaId))
+    if (Number(job.version) > 0 && job.currentReviewed) {
+      const open = job.project === openProjectId
+      const revisionId = job.schemaId === null ? null : String(job.schemaId)
+      const eligible = revisionId && (open || !reviewedSchemaIds.has(revisionId))
+        && pilot?.get(RETIRED_NATIVE_PLACEHOLDER, job.id)?.revision === revisionId
+      if (eligible) reviewedSchemaIds.add(revisionId)
+      if (open) reviewedJobs.set(String(job.id), eligible ? revisionId : null)
     }
 
-    const doc = documents.get(String(job.documentId))
     if (!doc) continue
     const templateId = job.extractionSchemaId != null ? String(job.extractionSchemaId) : null
     if (templateId && job.schemaId !== null && !doc.newestByTemplate.has(templateId)) {
@@ -243,7 +271,7 @@ export function directory(db: DatabaseSync) {
         schemaId: String(job.schemaId),
         mode: job.mode == null ? null : String(job.mode),
         state: String(job.state),
-        completed: completedOnce,
+        completed: completedHere,
         version: Number(job.version),
         reviewed: Boolean(job.currentReviewed),
       })
@@ -257,7 +285,8 @@ export function directory(db: DatabaseSync) {
       const reviewed = reviewedSchemaIds.has(head.schemaId) || (!head.approved && head.hasStabilisedSibling)
       const metrics = templateMetrics(docIds.map(documentId => {
         const doc = documents.get(documentId)!
-        return { current: doc.current, latest: doc.newestByTemplate.get(head.extractionSchemaId) }
+        return { current: doc.current, covered: doc.covered.has(head.schemaId),
+          latest: doc.covered.get(head.schemaId) ?? doc.newestByTemplate.get(head.extractionSchemaId) }
       }), head.schemaId)
       return {
         extractionSchemaId: head.extractionSchemaId,
@@ -292,5 +321,5 @@ export function directory(db: DatabaseSync) {
       summary.phase = phaseOf(project.sourceDocumentCount, false, false, false, project.sourceDocumentCount)
     }
   }
-  return { projects, projectSources, recentActivity }
+  return { projects, projectSources, recentActivity, reviewedJobs, completedJobs }
 }

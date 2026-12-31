@@ -1366,6 +1366,72 @@ describe('ResearcherProjectStore Project Context lifecycle', () => {
     assert.equal(deleted?.extractedSourceDocumentCount, 0)
   })
 
+  it('counts an earlier completion until its exact result is reviewed, without approving the replacement template', async () => {
+    const database = fakeDatabase()
+    const { tables } = database
+    const store = createResearcherProjectStore(RESEARCHER_A, database as never)
+    const run = '51000000-0000-4000-8006-000000000033'
+    const templateB = '51000000-0000-4000-8003-000000000033'
+    const revisionB = '51000000-0000-4000-8004-000000000033'
+    tables.ExtractionSchema.push({ id: templateB, projectContextId: PROJECT, name: 'Other', createdAt: new Date('2026-08-03') })
+    tables.SchemaRevision.push({ ...tables.SchemaRevision[0], id: revisionB, extractionSchemaId: templateB })
+    tables.SchemaRevision[0].stabilisedAt = new Date('2026-08-04')
+    tables.Extraction = [{ id: run, sourceDocumentId: DOCUMENT, schemaRevisionId: REVISION_1,
+      sourceRepresentationRevisionId: tables.SourceRepresentationRevision[0].id, createdAt: new Date('2026-08-05') }]
+    tables.Selection = [{ id: 'a', extractionId: run, schemaRevisionId: REVISION_1 },
+      { id: 'b', extractionId: run, schemaRevisionId: revisionB }]
+    tables.Head = [{ id: run, selectionId: 'b', snapshotVersion: 3, acknowledgement: 'PAUSED', deleted: false }]
+    tables.Attempt = [{ extractionId: run, selectionId: 'a', outcome: 'COMPLETED' }]
+    tables.Snapshot = [{ id: 'early', extractionId: run, selectionId: 'a', version: 1, values: [] },
+      { id: 'last', extractionId: run, selectionId: 'a', version: 2, values: [{ processing: 'saved', schemaRevisionId: REVISION_1 }] },
+      { id: 'next', extractionId: run, selectionId: 'b', version: 3, values: [] }]
+    const status = async (id: string) => (await store.listProjectContexts()).find(p => p.projectContextId === PROJECT)!
+      .templateSummaries!.find(s => s.extractionSchemaId === id)!.summary
+    const coverage = async () => (await store.listLatestExtractions(PROJECT))!.coveredSourceRevisions!
+    const before = await status(SCHEMA)
+    assert.equal(before.pendingExtractionSourceDocumentCount, 0)
+    assert.equal(before.extractedSourceDocumentCount, 1)
+    assert.equal(before.reviewedSourceDocumentCount, 0)
+    assert.deepEqual((await coverage())[0]?.earlierResult, { extractionId: run, snapshotVersion: 2, reviewed: false })
+    tables.Finalization = [{ extractionId: run, snapshotVersion: 1, feedbackVersion: 1, createdAt: new Date('2026-08-06') }]
+    assert.equal((await status(SCHEMA)).reviewedSourceDocumentCount, 0)
+    tables.Finalization.push({ extractionId: run, snapshotVersion: 2, feedbackVersion: 2, createdAt: new Date('2026-08-07') })
+    assert.equal((await status(SCHEMA)).reviewedSourceDocumentCount, 1)
+    assert.equal((await status(templateB)).currentSchemaRevisionReviewed, false)
+    assert.equal((await status(templateB)).pendingExtractionSourceDocumentCount, 1)
+    assert.equal((await coverage())[0]?.earlierResult?.reviewed, true)
+    assert.deepEqual((await store.listLatestExtractions(PROJECT))!.extractions, [])
+    tables.Correction = [{ id: 'cell-b', extractionId: run, snapshotVersion: 3, feedbackVersion: 3,
+      decision: { action: 'APPROVED', approvedCells: [['title']] } }]
+    assert.equal((await status(SCHEMA)).reviewedSourceDocumentCount, 1)
+    tables.Correction.push({ id: 'edit-a', extractionId: run, snapshotVersion: 2, feedbackVersion: 4,
+      decision: { action: 'EDITED', value: 'Revised' } })
+    const changed = await status(SCHEMA)
+    assert.equal(changed.reviewedSourceDocumentCount, 0)
+    assert.equal(changed.exportableSourceDocumentCount, 1)
+    assert.equal(changed.pendingExtractionSourceDocumentCount, 0)
+    assert.equal((await coverage())[0]?.earlierResult?.reviewed, false)
+    assert.deepEqual((await store.listLatestExtractions(PROJECT))!.reviewedExtractions[0]?.review,
+      { snapshotVersion: 2, feedbackVersion: 2 })
+    tables.Finalization.push({ extractionId: run, snapshotVersion: 2, feedbackVersion: 4, createdAt: new Date('2026-08-08') })
+    assert.equal((await status(SCHEMA)).reviewedSourceDocumentCount, 1)
+    assert.equal((await coverage())[0]?.earlierResult?.reviewed, true)
+    const previousB = '51000000-0000-4000-8006-000000000034'
+    tables.Extraction.push({ ...tables.Extraction[0], id: previousB, schemaRevisionId: revisionB, createdAt: new Date('2026-08-03') })
+    tables.Head.push({ id: previousB, selectionId: 'original-b', snapshotVersion: 1, acknowledgement: 'COMPLETED', deleted: false })
+    assert.equal((await status(templateB)).extractedSourceDocumentCount, 1)
+    assert.equal((await store.listLatestExtractions(PROJECT))!.extractions[0]?.extractionId, previousB)
+    tables.Extraction.pop()
+    tables.Head.pop()
+    tables.Finalization = []
+    tables.Snapshot[1].values = []
+    assert.equal((await status(SCHEMA)).pendingExtractionSourceDocumentCount, 1)
+    assert.deepEqual(await coverage(), [])
+    tables.Head[0].snapshotVersion = 0
+    tables.Head[0].acknowledgement = 'COMPLETED'
+    assert.deepEqual(await coverage(), [])
+  })
+
   it('lists persisted activity newest first, bounded, across owned projects only', async () => {
     const database = fakeDatabase()
     const store = createResearcherProjectStore(RESEARCHER_A, database as never)

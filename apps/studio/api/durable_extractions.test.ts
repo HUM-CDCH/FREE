@@ -1,5 +1,6 @@
 import { pool, type ResearcherProjectStore } from 'db'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ExtractionError } from 'extraction'
 import { createDurableRepository, DurableNotFound } from 'extraction/durable'
 import * as dbos from '../server/dbos.js'
 import { createResearcherApiHandlers, discoveryProgress } from './durable_extractions'
@@ -65,6 +66,19 @@ it('keeps the successful Article root preview until the first snapshot and drops
   expect(await preview()).toBeUndefined()
   expect(query).not.toHaveBeenCalled()
 })
+
+it.each(['invalid_schema_revision', 'invalid_extraction_method'] as const)(
+  'preserves the %s refusal when saving revised inputs', async code => {
+    const message = 'Choose a compatible template before applying these inputs.'
+    const saveSelection = vi.fn().mockRejectedValue(new ExtractionError(code, message))
+    vi.mocked(createDurableRepository).mockReturnValue({ saveSelection } as never)
+    const response = await createResearcherApiHandlers(store).POST(new Request(request().url + '/selection', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ schemaRevisionId: id }),
+    }))
+    expect(response.status).toBe(422)
+    expect(await response.json()).toEqual({ error: { code, message } })
+  },
+)
 
 it('scopes the cell decision path to the owning review repository',async()=> {
   const receipt={id:'correction',revision:1,feedbackVersion:1,included:false}

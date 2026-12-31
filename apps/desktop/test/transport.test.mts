@@ -260,8 +260,12 @@ test('invalid targets fail before any request', async () => {
     { baseUrl: config.baseUrl + '?token=forbidden' },
     { baseUrl: config.baseUrl + '/chat/completions' },
     { apiKey: 'A b' },
-  ])
+  ]) {
     await assert.rejects(probe({ ...config, ...change }), /invalid_connection/)
+    await assert.rejects(probe({ ...config, ...change }, undefined, async () => {
+      throw Error('unvalidated target reached the transport')
+    }), /invalid_connection/)
+  }
   assert.equal(seen.length, 0)
 })
 process.env.OPENAI_API_KEY = process.env.FREE_EXAMPLE_PASSWORD = key

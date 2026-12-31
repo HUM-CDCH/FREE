@@ -115,6 +115,17 @@ describe('/api/extractions transport', () => {
     expect((await handle(request(fresh))).status).toBe(200)
   })
 
+  it('binds a restart to a specific Extraction and rejects an unversioned Stop', async () => {
+    const module = extractionModule()
+    const handle = handlerFor(module)
+    const restart = { extractionId: '5aba75ff-f682-42a8-846c-0193229ef751', expectedVersion: 5 }
+    expect((await handle(request({ ...fresh, restart }))).status).toBe(201)
+    expect(module.runSingle).toHaveBeenCalledWith(expect.objectContaining({ restart }))
+    const incomplete = await handle(request({ ...fresh, restart: { extractionId: restart.extractionId } }))
+    expect(incomplete.status).toBe(422)
+    expect(module.runSingle).toHaveBeenCalledOnce()
+  })
+
   it('answers 503 when admission or a status read cannot reach its store or DBOS', async () => {
     const outage = new Error('connect ECONNREFUSED 127.0.0.1:5432')
     const module = extractionModule({
@@ -148,6 +159,7 @@ describe('/api/extractions transport', () => {
     ['record_scope_required', 409],
     ['record_scope_mismatch', 409],
     ['invalid_schema_revision', 422],
+    ['invalid_extraction_method', 422],
     ['incompatible_extraction_model', 422],
     ['invalid_model_config', 500],
   ] as const)('answers %s with %i', async (code, status) => {
@@ -156,7 +168,9 @@ describe('/api/extractions transport', () => {
     })
     const response = await handlerFor(module)(request(fresh))
     expect(response.status).toBe(status)
-    expect(await response.json()).toMatchObject({ error: { code } })
+    const { error } = await response.json()
+    expect(error.code).toBe(code)
+    if (status === 422) expect(error.message).toBe('Refused for a reason the researcher can read.')
   })
 
   it('refuses an incompatible method field by field, before admission', async () => {

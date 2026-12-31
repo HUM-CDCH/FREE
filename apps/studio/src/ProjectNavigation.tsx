@@ -2,6 +2,7 @@ import { createActorContext } from '@xstate/react'
 import type { ReactNode } from 'react'
 import { useCallback, useEffect } from 'react'
 import AppFrame from './AppFrame'
+import { TemplateExit, useTemplateExit } from './projectContexts/templateExitGuard'
 import { ProjectContextsProvider } from './projectContexts/ProjectContextsProvider'
 import {
   useProjectContexts,
@@ -38,12 +39,15 @@ export function ProjectNavigationProvider({
 
 export function ProjectRoutes() {
   const actor = Navigation.useActorRef()
+  const templateExit = useTemplateExit()
   const snapshot = Navigation.useSelector((state) => state)
   const { route, snapshot: openDocument, failure } = snapshot.context
   const navigate = useCallback(
-    (nextRoute: NavigableRoute, replace = false, fromExtractionId?: string) =>
-      actor.send({ type: 'NAVIGATE', route: nextRoute, replace,fromExtractionId }),
-    [actor],
+    (nextRoute: NavigableRoute, replace = false, fromExtractionId?: string) => {
+      if (!templateExit.canLeave()) return
+      actor.send({ type: 'NAVIGATE', route: nextRoute, replace, fromExtractionId })
+    },
+    [actor, templateExit],
   )
   const { sourceRevisions, selectTemplate } = useProjectContexts()
   // Remember a deliberate History or batch link only after its own document has loaded.
@@ -95,27 +99,31 @@ export function ProjectRoutes() {
   }, [actor, route, routedDocumentContained])
 
   useEffect(() => {
-    const changed = () =>
-      actor.send({
-        type: 'ROUTE_CHANGED',
-        route: parseRoute(browserStudioPathname(), location.search),
-      })
+    const changed = () => {
+      const current = actor.getSnapshot().context
+      const next = parseRoute(browserStudioPathname(), location.search)
+      const mayLeave = templateExit.canLeave
+      if (!(current.deps.acceptTraversal ? current.deps.acceptTraversal(mayLeave) : mayLeave())) return
+      actor.send({ type: 'ROUTE_CHANGED', route: next })
+    }
     addEventListener('popstate', changed)
     return () => removeEventListener('popstate', changed)
-  }, [actor])
+  }, [actor, templateExit])
 
   return (
-    <AppFrame
-      route={route}
-      routedProjectContext={routedProjectContext}
-      openDocument={openDocument}
-      opening={opening}
-      failure={failure}
-      onNavigate={navigate}
-      onRetry={() => actor.send({ type: 'RETRY' })}
-      onInitialResourceLoadFailure={onInitialResourceLoadFailure}
-      onRefreshDocument={onRefreshDocument}
-      onRefreshReviewed={onRefreshReviewed}
-    />
+    <TemplateExit.Provider value={templateExit}>
+      <AppFrame
+        route={route}
+        routedProjectContext={routedProjectContext}
+        openDocument={openDocument}
+        opening={opening}
+        failure={failure}
+        onNavigate={navigate}
+        onRetry={() => actor.send({ type: 'RETRY' })}
+        onInitialResourceLoadFailure={onInitialResourceLoadFailure}
+        onRefreshDocument={onRefreshDocument}
+        onRefreshReviewed={onRefreshReviewed}
+      />
+    </TemplateExit.Provider>
   )
 }

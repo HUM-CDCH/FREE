@@ -9,7 +9,7 @@ from pathlib import Path
 from jsonschema import Draft202012Validator
 
 from kei_exp.kie.extract import llm, retained, tokens
-from kei_exp.kie.extract.calls import TRUNCATED_REPLY, Call
+from kei_exp.kie.extract.calls import MAX_WHITESPACE, TRUNCATED_REPLY, WHITESPACE_LOOP, Call
 from kei_exp.kie.extract.claude_code import ClaudeCodeCounter
 from kei_exp.kie.extract.codex import CodexCounter
 from kei_exp.kie.extract.durable import CapturePlanner, NeedsCall, canonical, digest, field_meaning
@@ -39,6 +39,7 @@ _V2_EXCLUDED_BINDING_KEYS = frozenset({
 })
 
 _V3_EXCLUDED_BINDING_KEYS = _V2_EXCLUDED_BINDING_KEYS | frozenset({
+    "nuExtractVersion",  # Native Fields have a distinct unit key. Keep Reasoning reusable.
     "target",
     "reasoningTarget",
     "model",
@@ -118,6 +119,8 @@ def _served_counters(inputs, history, send=_count_via_writer):
             continue
         target = inputs["target" if role == "fields" else "reasoningTarget"]
         identity = digest(_normalize_binding_target(target))
+        if role == "fields" and inputs.get("nuExtractVersion") == 1:
+            identity = digest(["nuextract-v1", identity])
         previous = set()
         for answers in history:
             for answer in (answers or {}).values():
@@ -1109,12 +1112,13 @@ class Replay(CapturePlanner):
             unit_id = ["nuextract-v1", unit_id]
         unit_key = digest([self.bindings[stage_role], unit_id, source_only, base_request])
         cached = self.unit_cache.get(unit_key)
+        loop = self.answered.get("whitespace:" + unit_key)
         has_reply = False
         reply = None
         if unit_key in self.answered:
             reply = self.answered[unit_key]
             has_reply = True
-        else:
+        elif loop is None:
             prior_reply = self._lookup_prior_answer(
                 stage_role,
                 unit_key,
@@ -1151,13 +1155,22 @@ class Replay(CapturePlanner):
                         raise ValueError()
                     max_out = min(max_out, counter.context_tokens - used)
                 finish = reply.get("finish")
+                # The Article planner may split an ordinary truncation, but must see both failed
+                # calls after a whitespace recovery, just as CapturePlanner._fallback does.
+                parent = []
+                if loop is not None:
+                    budget = loop["request"]["budget"]
+                    parent.append(Call(stage, record, loop["inputTokens"], loop["outputTokens"], 0, "length",
+                                       False, WHITESPACE_LOOP, budget["counted"], budget["context"],
+                                       budget["reserve"], recovered=finish is None))
                 if finish == "length":
                     if reply.get("text") != "":
                         raise ValueError()
                     sig = (stage, record, used, sent, counted, counter.context_tokens, max_out)
                     self.truncated.append((unit_key, sig))
-                    return None, [Call(stage, record, used, sent, 0, "length", False, TRUNCATED_REPLY,
-                                       counted, counter.context_tokens, max_out)]
+                    error = WHITESPACE_LOOP if reply.get("terminalWhitespace") is True else TRUNCATED_REPLY
+                    return None, [*parent, Call(stage, record, used, sent, 0, "length", False, error,
+                                                counted, counter.context_tokens, max_out)]
                 if finish is not None:
                     raise ValueError()
                 parsed = llm.parse_json(reply["text"])
@@ -1170,12 +1183,13 @@ class Replay(CapturePlanner):
                 if reply.get("reviewTokens"):
                     target = self.fields_target if stage_role == "fields" else self.reasoning_target
                     parsed = _captured_reading(parsed, reply, unit_key, stage, target, cached)
-                return parsed, [Call(stage, record, used, sent, 0, "stop", True, None, counted, counter.context_tokens,
-                                     max_out)]
+                return parsed, [*parent, Call(stage, record, used, sent, 0, "stop", True, None, counted,
+                                              counter.context_tokens, max_out)]
 
         use_guidance = stage != "discovery" and not source_only
         cache_guidance = self.guidance_digest if use_guidance else None
-        if cached is not None and cached.get("guidance") == cache_guidance and "promptDigest" in cached:
+        if (loop is None and cached is not None and cached.get("guidance") == cache_guidance
+                and "promptDigest" in cached):
             final_request = cached["request"]
             final_counted = cached["counted"]
             prompt_digest = cached["promptDigest"]
@@ -1185,45 +1199,31 @@ class Replay(CapturePlanner):
                 if use_guidance
                 else [{"id": revision["id"], "reason": "stage"} for revision in self.guidance]
             )
-        elif use_guidance and self.guidance:
-            examples, omissions = self._feedback(self.guidance, system, user, schema, min_reply, counter)
-            if examples:
-                guided_system = system + self._guidance(examples)
-                final_counted = counter.request_tokens(guided_system, user, schema)
-                final_available = counter.context_tokens - final_counted
-                final_request = {
-                    "stage": stage,
-                    "system": guided_system,
-                    "user": user,
-                    "schema": schema,
-                    "max_tokens": min(limit, final_available),
-                }
-            else:
-                final_counted = base_counted
-                final_request = base_request
-            prompt_digest = digest({
-                "system": final_request["system"],
-                "user": final_request["user"],
-                "schema": final_request["schema"],
-                "max_tokens": final_request["max_tokens"],
-            })
-            self.unit_cache[unit_key] = {
-                "request": final_request,
-                "counted": final_counted,
-                "guidance": cache_guidance,
-                "promptDigest": prompt_digest,
-                "examples": examples,
-                "omissions": omissions,
-            }
         else:
-            final_request = base_request
-            final_counted = base_counted
-            examples = []
-            omissions = (
-                [{"id": revision["id"], "reason": "stage"} for revision in self.guidance]
-                if not use_guidance and self.guidance
-                else []
-            )
+            final_request, final_counted = base_request, base_counted
+            examples, omissions = [], []
+            if loop is not None:
+                # A derived call must use exactly its parent's request, even after a pause or guidance edit.
+                # The unit key already pins the source, schema and unguided prompt.
+                if (stage not in ("record", "entry") or self.fields_target["provider"] != "vllm"
+                        or isinstance(chat, OfflineNuExtract) or loop.get("stage") != stage
+                        or loop.get("whitespaceLoop") not in ("stream", "length") or loop.get("finish") != "length"):
+                    raise ValueError("invalid_answer")
+                examples, omissions = loop["request"]["examples"], loop["request"]["omissions"]
+                if examples:
+                    guided_system = loop["guidedSystem"]
+                    if not guided_system.startswith(system):
+                        raise ValueError("invalid_answer")
+            elif use_guidance and self.guidance:
+                examples, omissions = self._feedback(self.guidance, system, user, schema, min_reply, counter)
+                if examples:
+                    guided_system = system + self._guidance(examples)
+            elif not use_guidance:
+                omissions = [{"id": revision["id"], "reason": "stage"} for revision in self.guidance]
+            if examples:
+                final_counted = counter.request_tokens(guided_system, user, schema)
+                final_request = {**base_request, "system": guided_system,
+                                 "max_tokens": min(limit, counter.context_tokens - final_counted)}
             prompt_digest = digest({
                 "system": final_request["system"],
                 "user": final_request["user"],
@@ -1256,6 +1256,16 @@ class Replay(CapturePlanner):
                 "reserve": final_request["max_tokens"],
             },
         }
+        if loop is not None:
+            if loop["promptDigest"] != prompt_digest or loop["request"]["budget"] != pending_entry["budget"]:
+                raise ValueError("invalid_budget")
+            try:
+                pending_entry["whitespaceGrammar"] = llm.bounded_grammar(
+                    llm.composed_order(llm._plain(schema)), MAX_WHITESPACE,
+                )
+            except Exception:
+                # Allow the worker to save the failure and any paid peers before stopping. Never downgrade.
+                pending_entry["whitespaceGrammar"] = ""
         if self._record_scope == "records" and stage not in ("discovery", "document") and type(record) is int and record >= 0:
             pending_entry["entryOrdinal"] = record
         self.pending[unit_key] = pending_entry
@@ -1380,6 +1390,9 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
          adopted_snapshot=None, reprocess_value_ids=None, prior_answers=None, post_adoption_answers=None,
          guidance=None, place_cache=None, unit_cache=None, review=None, previews=None) -> dict:
     fields_spec, reasoning_spec, is_dual_target = _resolve_role_targets(inputs)
+    native = inputs.get("nuExtractVersion")
+    if native is not None and (type(native) is not int or native != 1 or not _nuextract(fields_spec)):
+        raise ValueError("unsupported_reader")
     effective_options = dict(inputs["options"])
     if "start_page" not in effective_options and inputs.get("startPage") is not None:
         start_page = inputs["startPage"]
@@ -1443,7 +1456,7 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
         replay.budget = replay.budgets["fields"]
         replay.tokenizer_pins = tokenizer_pins
     evidence = replay.filter_evidence(raw_evidence)
-    fields_kind = OfflineNuExtract if _nuextract(fields_spec) else Offline
+    fields_kind = OfflineNuExtract if native == 1 else Offline
     fields_chat = fields_kind(url="", model=fields_spec["model"], max_tokens=fields_spec["maxTokens"])
     if is_dual_target:
         reasoning_chat = Offline(url="", model=reasoning_spec["model"], max_tokens=reasoning_spec["maxTokens"])
@@ -1488,7 +1501,8 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
             seen_counts[sig] = seen_counts.get(sig, 0) + 1
         recovered_counts: dict[tuple, int] = {}
         for call in result.get("calls", ()):
-            if call.get("finish") == "length" and not call.get("ok") and call.get("recovered"):
+            if (call.get("finish") == "length" and call.get("error") == TRUNCATED_REPLY
+                    and not call.get("ok") and call.get("recovered")):
                 sig = (call.get("stage"), call.get("record"), call.get("input_tokens"),
                        call.get("output_tokens"), call.get("counted_input_tokens"),
                        call.get("context_tokens"), call.get("max_output_tokens"))
@@ -1620,7 +1634,9 @@ if __name__ == "__main__":
                 {p["key"] for p in state["pending"]},
                 guidance,
             )
-            answers.update(replies)
+            for key, reply in replies.items():
+                # Mirror the worker's checkpoint keys. Only the derived answer may satisfy the logical unit.
+                answers["whitespace:" + key if reply.get("whitespaceLoop") else key] = reply
     except Exception as error:
         allowed = {"invalid_answer", "invalid_budget", "context_exceeded", "stale_source"}
         print(json.dumps({"error": str(error) if str(error) in allowed else "reader_failed"}), flush=True)

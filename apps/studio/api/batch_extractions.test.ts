@@ -161,6 +161,8 @@ describe('/api/batch-extractions transport', () => {
     ['method_changed', 409],
     ['record_scope_required', 409],
     ['record_scope_mismatch', 409],
+    ['invalid_schema_revision', 422],
+    ['invalid_extraction_method', 422],
     ['incompatible_extraction_model', 422],
     ['invalid_model_config', 500],
   ] as const)('answers %s with %i', async (code, status) => {
@@ -169,7 +171,9 @@ describe('/api/batch-extractions transport', () => {
     })
     const response = await handlerFor(module)(open(selection))
     expect(response.status).toBe(status)
-    expect(await response.json()).toMatchObject({ error: { code } })
+    const { error } = await response.json()
+    expect(error.code).toBe(code)
+    if (status === 422) expect(error.message).toBe('Refused for a reason the researcher can read.')
   })
 
   it("refuses a request without the method, with a recipe's settings, or breaking a method rule, before admission", async () => {
@@ -188,6 +192,18 @@ describe('/api/batch-extractions transport', () => {
       path: 'method.settings.article.overlap_passages', message: 'This choice requires bounded source units.',
     })
     expect(module.scheduleBatch).not.toHaveBeenCalled()
+  })
+
+  it('validates a batch history cursor and forwards it under the requested project', async () => {
+    const module = extractionModule()
+    const handle = handlerFor(module)
+    const page = (cursor: string) => handle(new Request(
+      `http://test/api/batch-extractions?projectContextId=${PROJECT}&limit=50&beforeBatchExtractionId=${cursor}`,
+    ))
+    expect((await page('invalid')).status).toBe(422)
+    expect(module.listBatches).not.toHaveBeenCalled()
+    expect((await page(BATCH)).status).toBe(200)
+    expect(module.listBatches).toHaveBeenCalledWith({ projectContextId: PROJECT, limit: 50, beforeBatchExtractionId: BATCH })
   })
 
   it('lists, reads, and exports through caller-shaped module methods', async () => {
@@ -231,8 +247,10 @@ describe('/api/batch-extractions transport', () => {
       sourceRepresentationRevisionId: '51000000-0000-4000-8003-000000000001', batchExtractionId: null,
       createdAt: new Date('2026-11-02T00:00:00.000Z'), completed: true, review: { snapshotVersion: 2, feedbackVersion: 3 } }
     const newest = '51000000-0000-4000-8002-000000000003'
+    const coveredSourceRevisions = [{ sourceDocumentId: DOCUMENT, schemaRevisionId: REVISION,
+      sourceRepresentationRevisionId: latest.sourceRepresentationRevisionId }]
     const store = { researcherAccountId: ACCOUNT,
-      listLatestExtractions: vi.fn(async () => ({ extractions: [latest], reviewedExtractions: [latest], newestExtractionIds: [newest] })) }
+      listLatestExtractions: vi.fn(async () => ({ extractions: [latest], reviewedExtractions: [latest], newestExtractionIds: [newest], coveredSourceRevisions })) }
     runtime.createResearcherExtractions.mockReturnValue(extractionModule())
     const handle = createResearcherApiHandlers(store as unknown as ResearcherProjectStore).POST
     const url = `http://test/api/batch-extractions?projectContextId=${PROJECT}`
@@ -240,7 +258,7 @@ describe('/api/batch-extractions transport', () => {
     expect(store.listLatestExtractions).not.toHaveBeenCalled()
     expect(await (await handle(new Request(`${url}&latest=1`))).json()).toMatchObject({
       latestExtractions: [{ ...latest, createdAt: '2026-11-02T00:00:00.000Z' }], reviewedExtractions: [{ ...latest, createdAt: '2026-11-02T00:00:00.000Z' }],
-      newestExtractionIds: [newest] })
+      newestExtractionIds: [newest], coveredSourceRevisions })
     expect(store.listLatestExtractions).toHaveBeenCalledWith(PROJECT)
   })
 
@@ -253,6 +271,9 @@ describe('/api/batch-extractions transport', () => {
           {
             ...batch.members[0],
             executionStatus: 'PAUSED' as const,
+            inputsRevised: true,
+            resultSchemaRevisionId: REVISION,
+            resultReviewed: true,
             reviewable: true,
             currentReview: { snapshotVersion: 2, feedbackVersion: 3, createdAt: new Date('2026-10-05T09:00:00.000Z'), schemaRevisionId: REVISION },
           },
@@ -279,6 +300,9 @@ describe('/api/batch-extractions transport', () => {
           sourceRepresentationRevisionId: batch.members[0].sourceRepresentationRevisionId,
           executionStatus: 'PAUSED',
           completed: false,
+          inputsRevised: true,
+          resultSchemaRevisionId: REVISION,
+          resultReviewed: true,
           reviewable: true,
           missingCount: 0,
           currentReview: { snapshotVersion: 2, feedbackVersion: 3, createdAt: '2026-10-05T09:00:00.000Z', schemaRevisionId: REVISION },

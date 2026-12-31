@@ -6,7 +6,7 @@ import { definition, fixture, makeParse } from './archive.mts'
 import { Library } from '../src/library.ts'
 
 import { setTimeout as delay } from 'node:timers/promises'
-import { buildValidatedOptions, Engine, supportedOptions } from '../src/engine.ts'
+import { buildValidatedOptions, checkCalculationReader, Engine, supportedOptions } from '../src/engine.ts'
 import { sameModelConfig, type ModelConfig } from '../src/connections.ts'
 const target = {
   id: randomUUID(),
@@ -82,6 +82,75 @@ const wait = async (ready) => {
   }
   assert.fail('Timeout')
 }
+test('a single restart commits Stop only with its replacement and protects pending inputs', async t => {
+  const { q, req, a, b, engine, db, starts } = await setup(t)
+  const original = { ...req, mode: 'single' as const, sourceIds: [a.id] }
+  const [first] = engine.admit(original)
+  engine.control(first.id, 'PAUSE')
+  const paused = q.get(first.id)
+  const restart = { extractionId: first.id, expectedVersion: paused.controlVersion }
+  const replacement = { ...original, request: randomUUID(), restart }
+  assert.throws(() => engine.admit({ ...replacement, mode: 'sample' }), /invalid_request/)
+  assert.throws(() => engine.admit({ ...replacement, sourceIds: [b.id] }), /control_conflict/)
+  assert.throws(() => engine.admit({ ...replacement, restart: { ...restart, expectedVersion: paused.controlVersion + 1 } }), /control_conflict/)
+  assert.deepEqual(q.get(first.id), paused)
+  db.exec("CREATE TEMP TRIGGER fail_restart BEFORE INSERT ON job BEGIN SELECT RAISE(ABORT, 'queue refused'); END")
+  assert.throws(() => engine.admit(replacement), /queue refused/)
+  db.exec('DROP TRIGGER fail_restart')
+  assert.deepEqual(q.get(first.id), paused)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM command').get()!.n, 0)
+  const [other] = engine.admit({ ...original, request: randomUUID(), mode: 'sample' })
+  assert.throws(() => engine.admit(replacement), /document_busy/)
+  assert.deepEqual(q.get(first.id), paused)
+  engine.control(other.id, 'STOP')
+  const command = action => q.durableCommand(first.id, { id: randomUUID(), expectedVersion: q.get(first.id).controlVersion, action })
+  command('editing')
+  const pending = q.get(first.id)
+  assert.ok(pending.pendingSelection)
+  restart.expectedVersion = pending.controlVersion
+  assert.throws(() => engine.admit(replacement), /selection_pending/)
+  assert.deepEqual(q.get(first.id), pending)
+  command('discard')
+  restart.expectedVersion = q.get(first.id).controlVersion
+  const [next] = engine.admit(replacement)
+  assert.equal(q.get(first.id).state, 'stopped')
+  assert.equal(q.get(first.id).controlVersion, restart.expectedVersion + 1)
+  assert.equal(engine.admit(replacement)[0].id, next.id)
+  assert.throws(() => engine.admit({ ...original, request: replacement.request }), /request_conflict/)
+  assert.throws(() => engine.admit({ ...replacement, request: randomUUID() }), /control_conflict/)
+  await engine.idle()
+  assert.deepEqual(starts.map(job => job.id), [next.id])
+})
+
+test('NuExtract pins new Fields only and keeps unknown legacy calls until Reasoning is valid', async t => {
+  const { q, req, a, b, engine } = await setup(t)
+  const fields = { ...target, id: randomUUID(), provider: 'vllm', baseUrl: 'https://example.invalid/v1', model: 'NuExtract3' }
+  const reasoningTarget = { ...fields, model: 'instruction' }
+  const request = { ...req, mode: 'single', sourceIds: [a.id], target: fields, reasoningTarget }
+  const [fresh] = engine.admit(request)
+  assert.equal(fresh.inputs.nuExtractVersion, 1)
+  await engine.idle()
+  assert.equal(engine.admit(request)[0].id, fresh.id)
+  const [pilot] = engine.admit({ ...request, mode: 'sample', request: randomUUID(), sourceIds: [b.id] })
+  assert.equal(pilot.inputs.nuExtractVersion, 1)
+  await engine.idle()
+  const legacy = { ...fresh.inputs, selectionId: randomUUID() }
+  delete legacy.nuExtractVersion
+  delete legacy.reasoningTarget
+  const { id } = q.admit(randomUUID(), legacy)
+  const attempt = q.claim()!
+  q.calling(attempt, 'unresolved')
+  q.finish(attempt, 'provider_unavailable')
+  const head = q.get(id)
+  const cmd = { id: randomUUID(), action: 'retry' as const, expectedVersion: head.controlVersion }
+  assert.throws(() => engine.durableCommand(id, cmd, { confirmedUnknown: true }), /reasoning_model_required/)
+  assert.deepEqual(q.unknown(id), ['unresolved'])
+  assert.deepEqual(q.get(id), head)
+  engine.resume(id, true, undefined, undefined, reasoningTarget)
+  assert.equal(q.get(id).inputs.nuExtractVersion, undefined, 'adding Reasoning must keep legacy Fields')
+  await engine.idle()
+})
+
 test('unapproved single and pilot (up to 5 docs) allowed; batch gated on approval; executable schema enforced', async (t) => {
   const { q, lib, req, a, b, engine } = await setup(t)
   // Full batch is gated on approval.
@@ -357,6 +426,28 @@ test('failed save rejects drain even after worker released; retry exit allowed',
   assert.equal(q.get(a.id).state, 'paused')
   await engine.drain()
 })
+test('switching Article readers preserves the admitted object splitting policy', () => {
+  const full = {
+    context: 'full', context_tokens: 12288, overlap_passages: 0, grounding: 'semantic',
+    reading: 'source_spans', document_overflow: 'batches', batches_version: 2, row_blocks: 'auto',
+  }
+  const bounded = {
+    context: 'bounded', context_tokens: 12288, overlap_passages: 0, grounding: 'semantic',
+    document_overflow: 'batches',
+  }
+  const arithmetic = { recordDescription: 'Report', schemaNodes: [
+    { id: 'amount', name: 'amount', type: 'integer' as const, calculation: 'difference' as const, evidencePolicy: 'derived' as const },
+  ] }
+  for (const policy of [{}, { object_batches: 'split' }]) {
+    const previous = { strategy: 'article', article: { ...full, ...policy } }
+    const next = buildValidatedOptions('ARTICLE', previous, { article: bounded }, null, target)
+    assert.doesNotThrow(() => checkCalculationReader(arithmetic, previous))
+    assert.throws(() => checkCalculationReader(arithmetic, next), /invalid_extraction_method/)
+    assert.deepEqual(next, { strategy: 'article', article: { ...bounded, ...policy } })
+    assert.deepEqual(buildValidatedOptions('ARTICLE', next, { article: full }, null, target), previous)
+  }
+})
+
 test('supportedOptions accepts current v13/v2 and historical v12/article pins and rejects tampered options', async (t) => {
   const articleLegacy = {
     strategy: 'article',

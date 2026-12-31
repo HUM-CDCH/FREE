@@ -43,7 +43,6 @@ test('a sweep on the GC lane removes a due run while a large conversion is held'
     const dueProject = await project(page, 'GC due run')
     await upload(page, dueProject)
     const due = await conversionFor(service, dueProject)
-    await deleteProject(page, dueProject)
     await service.ageRun(due.runId, 25 * 3600_000)
     await service.holdNextConversion()
 
@@ -58,6 +57,9 @@ test('a sweep on the GC lane removes a due run while a large conversion is held'
       largeId = row?.workflowID ?? ''
       return Boolean(row)
     }, { timeout: 120_000 }).toBe(true)
+    // Keep the aged run referenced during the slow 40-page conversion. A
+    // scheduled sweep can otherwise remove it before the tested sweep starts.
+    await deleteProject(page, dueProject)
     const summary = await service.collectGarbage()
     expect(summary.failedPhases).toEqual([])
     expect(summary.keiRequest?.conversions).toContain(due.id)

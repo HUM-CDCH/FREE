@@ -153,7 +153,7 @@ test('Source Document deletion preserves suggestions and interrupts affected att
     assert.equal((await saved(afterId))?.outcome, 'SUCCEEDED')
     assert.deepEqual((await saved(afterId))?.draft, draft)
     assert.deepEqual((await store.getBatchSchemaSuggestion(project, afterId))?.sources, [])
-    assert.deepEqual(await store.retryBatchSchemaSuggestion(project, afterId, 1), { status: 'not-ready' })
+    assert.deepEqual(await store.retryBatchSchemaSuggestion(project, afterId, 1, 'a'.repeat(64)), { status: 'not-ready' })
   })
 
   await t.test('an applied suggestion refuses a late attempt write even if its outcome is missing', async () => {
@@ -170,7 +170,7 @@ test('Source Document deletion preserves suggestions and interrupts affected att
   await t.test('admission and deletion serialize before membership is read', async () => {
     const admittedSource = await source()
     const [created, deleted] = await projectLockOrder(
-      () => admitting.createBatchSchemaSuggestion(project, [admittedSource.document]),
+      () => admitting.createBatchSchemaSuggestion(project, [admittedSource.document], 'a'.repeat(64)),
       () => store.deleteSourceDocument(project, admittedSource.document),
     )
     assert.equal(created?.status, 'created')
@@ -181,7 +181,7 @@ test('Source Document deletion preserves suggestions and interrupts affected att
     const refusedSource = await source()
     const [removed, refused] = await projectLockOrder(
       () => store.deleteSourceDocument(project, refusedSource.document),
-      () => admitting.createBatchSchemaSuggestion(project, [refusedSource.document]),
+      () => admitting.createBatchSchemaSuggestion(project, [refusedSource.document], 'a'.repeat(64)),
     )
     assert.deepEqual(removed, { interruptedAttempts: [] })
     assert.deepEqual(refused, { status: 'invalid' })

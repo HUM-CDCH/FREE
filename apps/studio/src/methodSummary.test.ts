@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
+import { DEPLOYMENT_CONNECTION_IDS } from '../shared/modelConfig.contract'
 import { methodLines, modelsLine, settingsHeadline, unifiedLines } from './methodSummary'
 
 describe('method summaries', () => {
@@ -7,6 +8,13 @@ describe('method summaries', () => {
     expect(settingsHeadline({ article: REFERENCE_ARTICLE })).toBe('Service defaults · Full source · Plain text · Source-label verification · Large checks in windows')
     expect(settingsHeadline({ article: { ...REFERENCE_ARTICLE, context: 'bounded', grounding: 'spans' } }))
       .toBe('Bounded source units (12,288 tokens) · Plain text · Source-span verification · Large checks in windows')
+  })
+
+  it('discloses a possible second call for vLLM instruction fields before starting', () => {
+    const deployment = { connections: [{ id: DEPLOYMENT_CONNECTION_IDS.instruct, name: 'Test',
+      provider: 'vllm' as const, baseUrl: 'https://example.invalid/v1', hasKey: false }], defaultRoute: null }
+    expect(modelsLine({ fields: 'instruct' }, deployment)).toContain('Both calls may incur charges')
+    expect(modelsLine({ fields: 'nuextract' }, deployment)).not.toContain('Both calls')
   })
 
   it('list every Article control, leaving the unused ceiling out', () => {

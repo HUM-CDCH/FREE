@@ -1,29 +1,46 @@
-"""kei's boot timestamp: the database clock, read after this process took its slot and before DBOS launched.
+"""kei's boot boundary, captured after taking the slot and before launching DBOS.
 
-Lanes run beside cleanup, so no queue excludes a cancelled native step that may still write (spec, *kei boot
-boundary*). The flock proves the previous kei process has exited; a workflow it cancelled, or that exceeded its
-recovery attempts, was stamped `updated_at` from the database clock before this instant, so its steps can no longer
-write. deleteRuns compares with this value only (M0R 4: Python-side cancels and deadlines stamp the database clock).
+The flock proves that the previous worker has exited. A cancelled step in this process may still write, and a
+database clock correction can put its cancellation before our boot time. Keep the stopped rows we actually saw
+before launch as well (spec, *kei boot boundary*).
 """
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 import psycopg
 
 BOOT_CLOCK_SQL = "select (extract(epoch from clock_timestamp()) * 1000)::bigint"
-_timestamp_ms: int | None = None
+STOPPED = ("CANCELLED", "MAX_RECOVERY_ATTEMPTS_EXCEEDED")
 
 
-def database_clock_ms(database_url: str) -> int:
+@dataclass(frozen=True)
+class Boundary:
+    timestamp_ms: int
+    stopped: frozenset[tuple[str, str, int]] = frozenset()
+
+
+_boundary: Boundary | None = None
+
+
+def read_boundary(database_url: str) -> Boundary:
     with psycopg.connect(database_url, autocommit=True, connect_timeout=10) as connection:
-        return int(connection.execute(BOOT_CLOCK_SQL).fetchone()[0])
+        timestamp_ms = int(connection.execute(BOOT_CLOCK_SQL).fetchone()[0])
+        # DBOS creates the table on first launch. Only that absence means an empty set. A failed read aborts boot.
+        if connection.execute("select to_regclass('kei_dbos.workflow_status')").fetchone()[0] is None:
+            return Boundary(timestamp_ms)
+        stopped = connection.execute(
+            "select workflow_uuid, status, updated_at from kei_dbos.workflow_status "
+            "where status = any(%s) and updated_at is not null", (list(STOPPED),))
+        return Boundary(timestamp_ms, frozenset(stopped))
 
 
-def set_timestamp(value_ms: int) -> None:
-    global _timestamp_ms
-    _timestamp_ms = value_ms
+def set_boundary(value: Boundary) -> None:
+    global _boundary
+    _boundary = value
 
 
-def timestamp_ms() -> int:
-    if _timestamp_ms is None:
-        raise RuntimeError("the kei boot timestamp is read by `kei-worker worker` before DBOS launches")
-    return _timestamp_ms
+def boundary() -> Boundary:
+    if _boundary is None:
+        raise RuntimeError("the kei boot boundary is read by kei-worker before DBOS launches")
+    return _boundary

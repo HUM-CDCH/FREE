@@ -1,3 +1,4 @@
+import { workflowBoot } from '../server/workflowQuiescence.js'
 import type { WorkflowStatus } from '@dbos-inc/dbos-sdk'
 import { describe, expect, it, vi } from 'vitest'
 import { sourceIngestionListingSchema } from '../shared/sourceDocumentIngestion.contract'
@@ -61,6 +62,7 @@ function handlers(reads: Reads = {}, owns: () => Promise<boolean> = async () => 
     researcherAccountId: ACCOUNT,
     modelOperationScopeExists: vi.fn(owns),
     findSourceDocumentIdsByContent: vi.fn(async () => reads.published ?? new Map<string, string>()),
+    findSourceDocumentByContent: vi.fn(async () => null),
   }
   return { client, store, calls, GET: createSourceIngestionListing(store, () => client as never, () => NOW, reads.queue ?? emptyQueue) }
 }
@@ -103,6 +105,27 @@ describe('GET /api/project-contexts/:id/source-ingestions', () => {
   it('refuses more than fifty named IDs with 422', async () => {
     const ids = Array.from({ length: 51 }, (_, n) => `ingest:${PROJECT}:${n}`)
     expect((await handlers().GET(get(PROJECT, ids))).status).toBe(422)
+  })
+
+  it.each([0, 3_000])('keeps the most recently submitted failure if the database clock rolls back %d ms', async rollback => {
+    const older = row(9, 'ERROR', { sha: 'same', createdAt: NOW - 4_000,
+      attributes: { projectContextId: PROJECT, studioStartedAt: NOW - 9_000, submittedAfterMs: 5_000 } })
+    const newer = row(2, 'ERROR', { sha: 'same', createdAt: NOW - 4_000 - rollback,
+      attributes: { projectContextId: PROJECT, studioStartedAt: NOW - 9_000, submittedAfterMs: 6_000 } })
+    const { GET } = handlers({ terminal: [newer, older] })
+    const listing = sourceIngestionListingSchema.parse(await (await GET(get(PROJECT))).json())
+    expect(listing.ingestions).toEqual([expect.objectContaining({ workflowId: newer.workflowID, name: 'paper-2.pdf' })])
+  })
+
+  it('uses the database clock across a Studio restart and for attempts without a process timestamp', async () => {
+    const older = row(9, 'ERROR', { sha: 'same', createdAt: NOW - 4_000,
+      attributes: { projectContextId: PROJECT, studioStartedAt: NOW - 9_000, submittedAfterMs: 8_000 } })
+    for (const timing of [{ studioStartedAt: NOW - 3_000, submittedAfterMs: 1_000 }, {}]) {
+      const newer = row(2, 'ERROR', { sha: 'same', createdAt: NOW - 2_000, attributes: { projectContextId: PROJECT, ...timing } })
+      const { GET } = handlers({ terminal: [newer, older] })
+      const listing = sourceIngestionListingSchema.parse(await (await GET(get(PROJECT))).json())
+      expect(listing.ingestions.map(entry => entry.workflowId)).toEqual([newer.workflowID])
+    }
   })
 
   it('resolves failed attempts against published content in one store read', async () => {
@@ -181,6 +204,27 @@ describe('projectIngestions', () => {
       published: new Map([['same', doc(2)]]),
     })
     expect(listed.map((ingestion) => [ingestion.name, ingestion.status])).toEqual([['paper-2.pdf', 'succeeded']])
+  })
+
+  it.each([0, 1000])('lists the actual publication once even if the previous failure sorts %d ms later', skew => {
+    const failed = row(2, 'SUCCESS', { output: refused, sha: 'same', createdAt: NOW - 2000 + skew })
+    const data = {
+      attempts: attempts(failed, row(1, 'SUCCESS', { output: ok(1), sha: 'same', createdAt: NOW - 2000 })),
+      published: new Map([['same', doc(1)]]),
+    }
+    expect(project(data).map(item => item.name)).toEqual(['paper-1.pdf'])
+    // A caller tracking its own workflow must still learn that the document was published.
+    expect(project({ ...data, named: new Set([failed.workflowID]) }).find(item => item.workflowId === failed.workflowID))
+      .toMatchObject({ status: 'succeeded', sourceDocumentId: doc(1) })
+  })
+
+  it('keeps the explicit retry after a restore with an earlier database clock', () => {
+    const prior = row(9, 'ERROR', { sha: 'same', createdAt: NOW - 4_000 })
+    const newer = row(2, 'ERROR', { sha: 'same', createdAt: NOW - 9_000,
+      attributes: { projectContextId: PROJECT, retryOf: prior.workflowID, studioStartedAt: NOW - 10_000, submittedAfterMs: 1_000 } })
+    expect(project({ attempts: attempts(prior, newer), retained: new Set([newer.workflowID]) })).toMatchObject([
+      { workflowId: newer.workflowID, status: 'failed', retryable: true },
+    ])
   })
 
   it('a stopped attempt whose content was published is listed as the success it was', () => {
@@ -282,7 +326,8 @@ describe('DELETE /api/project-contexts/:id/source-ingestions/:workflowId', () =>
       deleteWorkflows: vi.fn(async () => {}),
     }
     const store = { researcherAccountId: ACCOUNT, modelOperationScopeExists: vi.fn(owns) }
-    return { client, DELETE: createSourceIngestionDismissal(store, () => client as never, () => BOOT) }
+    const boot = workflowBoot(BOOT, recorded ? [recorded] : [])
+    return { client, DELETE: createSourceIngestionDismissal(store, () => client as never, () => boot) }
   }
   const del = (workflowId: string, projectContextId = PROJECT) =>
     new Request(`http://local.test/api/project-contexts/${projectContextId}/source-ingestions/${encodeURIComponent(workflowId)}`, { method: 'DELETE' })
@@ -318,6 +363,7 @@ describe('DELETE /api/project-contexts/:id/source-ingestions/:workflowId', () =>
       [row(1, 'PENDING'), [], 'ingestion_not_dismissible'],
       [row(1, 'SUCCESS', { output: ok(1) }), [], 'ingestion_not_dismissible'],
       [row(1, 'CANCELLED', { updatedAt: BOOT }), undefined, 'ingestion_stopping'],
+      [row(2, 'ERROR', { sha: 'same' }), [row(1, 'CANCELLED', { updatedAt: BOOT - 1, sha: 'same' }), row(2, 'ERROR', { sha: 'same' })], 'ingestion_stopping'],
       [row(1, 'MAX_RECOVERY_ATTEMPTS_EXCEEDED', { updatedAt: undefined }), undefined, 'ingestion_stopping'],
       [row(2, 'ERROR', { sha: 'same' }), [row(1, 'CANCELLED', { updatedAt: BOOT + 1, sha: 'same' }), row(2, 'ERROR', { sha: 'same' })], 'ingestion_stopping'],
     ]
@@ -325,7 +371,9 @@ describe('DELETE /api/project-contexts/:id/source-ingestions/:workflowId', () =>
       const { DELETE, client } = dismissal(recorded, chain ?? [recorded])
       const response = await DELETE(del(recorded.workflowID))
       expect(response.status).toBe(409)
-      expect((await response.json()).error.code).toBe(code)
+      const { error } = await response.json()
+      expect(error.code).toBe(code)
+      if (code === 'ingestion_stopping') expect(error.message).toContain('Studio server restarts')
       expect(client.deleteWorkflows).not.toHaveBeenCalled()
     }
   })

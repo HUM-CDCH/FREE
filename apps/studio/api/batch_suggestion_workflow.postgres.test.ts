@@ -120,7 +120,7 @@ describe('suggestSchemaBatch on PostgreSQL', () => {
       }
     }
     const store = suggestionResearcherStore(researcherAccountId)
-    const created = await store.createBatchSchemaSuggestion(projectContextId, sources.map((source) => source.sourceDocumentId))
+    const created = await store.createBatchSchemaSuggestion(projectContextId, sources.map((source) => source.sourceDocumentId), 'a'.repeat(64))
     if (!created || !('suggestion' in created)) throw new Error('The suggestion was not created.')
     const id = created.suggestion.batchSchemaSuggestionId
 
@@ -131,7 +131,7 @@ describe('suggestSchemaBatch on PostgreSQL', () => {
     const firstCalls = readModelCalls(inProcessLog)
     expect(firstCalls).toEqual(order.slice(0, order.indexOf('source B') + 1))
 
-    const retried = await store.retryBatchSchemaSuggestion(projectContextId, id, 1)
+    const retried = await store.retryBatchSchemaSuggestion(projectContextId, id, 1, 'a'.repeat(64))
     expect(retried?.status).toBe('retried')
     expect((await awaitWorkflowOutcome(studioDbos().admission, `suggest:${id}:2`, { timeoutMs: 60_000 })).state).toBe('finished')
     // Attempt 2 reused none of attempt 1's source checkpoints: every pin ran again, then the merge.

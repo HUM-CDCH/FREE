@@ -12,9 +12,9 @@ export type AutoResizeTextareaProps = Omit<TextareaHTMLAttributes<HTMLTextAreaEl
 }
 
 /**
- * Auto-growing single-line textarea backed by the CSS grid mirror pattern (matching `ReviewedValueEditor`).
+ * Auto-growing textarea backed by the CSS grid mirror pattern (matching `ReviewedValueEditor`).
  * Both the invisible mirror span and the textarea share typography, padding, and responsive `max-height` caps
- * so the grid row never expands past the cap and resets immediately to 1 row when cleared.
+ * so the grid row fits the draft or, when empty, the wrapped placeholder up to the cap.
  */
 export default function AutoResizeTextarea({
   ref,
@@ -53,7 +53,7 @@ export default function AutoResizeTextarea({
 
   useLayoutEffect(() => {
     syncLayout()
-  }, [value, maxLines, density])
+  }, [value, props.placeholder, maxLines, density])
 
   useLayoutEffect(() => {
     const element = internalRef.current
@@ -65,6 +65,7 @@ export default function AutoResizeTextarea({
     return () => observer.disconnect()
   }, [])
 
+  const text = value || props.placeholder || ''
   const padding = density === 'compact' ? 'py-1' : 'py-2'
   const cap = `chat-composer-cap-${maxLines}`
   const shared = `col-start-1 row-start-1 min-w-0 font-sans text-secondary leading-5 whitespace-pre-wrap break-words ${padding} ${cap}`
@@ -72,7 +73,7 @@ export default function AutoResizeTextarea({
   return (
     <span className="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)]">
       <span aria-hidden="true" className={`invisible pointer-events-none overflow-hidden ${shared}`}>
-        {value ? `${value}\u200b` : '\u200b'}
+        {`${text}\u200b`}
       </span>
       <textarea
         {...props}

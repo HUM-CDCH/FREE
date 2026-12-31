@@ -8,6 +8,8 @@ import {
   batchExtractionEstimateRequestSchema,
   batchExtractionEstimateResponseSchema,
   batchExtractionOpenResponseSchema,
+  batchExtractionListResponseSchema,
+  batchExtractionResponseSchema,
   projectExtractionsResponseSchema,
   type BatchExtractionEstimateRequest,
   type BatchExtractionEstimateResponse,
@@ -97,6 +99,27 @@ export async function listProjectExtractions(projectContextId: string, signal?: 
   return projectExtractionsResponseSchema.parse(await read(`/api/batch-extractions?${query}`, { signal }))
 }
 
+/** Extra pages need only their members. Direct links never have to scan intervening pages. */
+export async function readBatchHistory(
+  projectContextId: string,
+  request: { beforeBatchExtractionId: string } | { batchExtractionId: string },
+  signal?: AbortSignal,
+) {
+  const query = new URLSearchParams({ projectContextId })
+  if ('beforeBatchExtractionId' in request) {
+    query.set('beforeBatchExtractionId', request.beforeBatchExtractionId)
+    query.set('limit', '50')
+    return batchExtractionListResponseSchema.parse(await read(`/api/batch-extractions?${query}`, { signal })).batchExtractions
+  }
+  try {
+    const result = await read(`/api/batch-extractions/${encodeURIComponent(request.batchExtractionId)}?${query}`, { signal })
+    return [batchExtractionResponseSchema.parse(result).batchExtraction]
+  } catch (error) {
+    if (error instanceof BatchRequestError && error.status === 404) return []
+    throw error
+  }
+}
+
 /** The read's latest Extractions, as the chat takes them. */
 export const projectLatest = ({ latestExtractions, reviewedExtractions, newestExtractionIds }: Awaited<ReturnType<typeof listProjectExtractions>>) =>
   ({ extractions: latestExtractions, reviewed: reviewedExtractions, newest: newestExtractionIds })
@@ -172,6 +195,7 @@ export async function openBatchExtraction(
 export async function createBatchSchemaSuggestion(
   projectContextId: string,
   sourceDocumentIds: readonly string[],
+  expectedModels: string,
   signal?: AbortSignal,
 ): Promise<BatchSchemaSuggestion> {
   await ensureModelKeysSent()
@@ -183,6 +207,7 @@ export async function createBatchSchemaSuggestion(
         batchSchemaSuggestionCreateRequestSchema.parse({
           projectContextId,
           sourceDocumentIds,
+          expectedModels,
         }),
       ),
       signal,
@@ -331,6 +356,7 @@ export async function retryBatchSchemaSuggestion(
   projectContextId: string,
   batchSchemaSuggestionId: string,
   expectedAttempt: number,
+  expectedModels: string,
   signal?: AbortSignal,
 ): Promise<BatchSchemaSuggestion> {
   const query = new URLSearchParams({ projectContextId })
@@ -339,7 +365,7 @@ export async function retryBatchSchemaSuggestion(
     await read(`/api/batch-schema-suggestions/${batchSchemaSuggestionId}/retry?${query}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify(batchSchemaSuggestionRetryRequestSchema.parse({ expectedAttempt })),
+      body: JSON.stringify(batchSchemaSuggestionRetryRequestSchema.parse({ expectedAttempt, expectedModels })),
       signal,
     }),
   ).batchSchemaSuggestion

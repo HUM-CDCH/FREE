@@ -470,6 +470,26 @@ describe('ProviderConfigPage', () => {
     expect(server.puts()[0].ingestionModels).toEqual({ ocr: 'surya', layout: 'layout_retired' })
   })
 
+  it('still identifies selected models in both summaries if the server cannot list them', async () => {
+    studio(config({ ingestionModels: { ocr: 'granite_vision' }, extractionModels: { fields: 'instruct' } }), {
+      extraction: unavailable('extraction_models_unavailable'),
+      ingestion: unavailable('ingestion_models_unavailable'),
+    })
+    await renderPage()
+    fireEvent.click(within(step('Template & chat')).getByRole('button', { name: 'Change' }))
+    const reading = step('Reading documents')
+    const extracting = step('Extracting data')
+    expect(reading).not.toHaveTextContent("the deployment's default models")
+    expect(extracting).not.toHaveTextContent("The deployment's default models")
+    const ocr = within(reading).getByText(/selected for text recognition/)
+    const fields = within(extracting).getByText(/selected for field values/)
+    expect(ocr).toBeVisible()
+    expect(ocr).toHaveTextContent('granite_vision selected for text recognition, deployment default for page regions. Availability unknown.')
+    expect(fields).toBeVisible()
+    expect(fields).toHaveTextContent('instruct selected for field values, deployment default for reasoning. Availability unknown.')
+    expect(screen.getByRole('button', { name: 'Apply' })).toBeDisabled()
+  })
+
   it('a failed ingestion or extraction listing blocks no other edit', async () => {
     const server = studio(config({ connections: [ollama], extractionModels: { fields: 'instruct' } }), {
       extraction: unavailable('extraction_models_unavailable'),

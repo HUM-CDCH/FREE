@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { liveDecisionRevision, savedRevisionSql } from './durable-helpers.ts'
+import { completedResultReader, completedRevisionsSql, liveDecisionRevision, savedRevisionSql } from './durable-helpers.ts'
 import { isDeepStrictEqual } from 'node:util'
 import { BATCH_EXTRACTION_SELECTION_LIMIT, PILOT_BATCH_SELECTION_LIMIT, batchExecutionStatus } from 'extraction/batch'
 import { medianPageRate } from 'extraction/conversion-estimate'
@@ -25,17 +25,18 @@ import {
   type BatchExtraction,
   type BatchExtractionEstimateResponse,
   type BatchExtractionMember,
+  type CoveredSourceRevision,
   type LatestExtraction,
 } from '../../studio/shared/batchExtraction.contract.ts'
 import { schemaRevisionSchema, type SchemaRevision } from '../../studio/shared/schemaRevision.contract.ts'
 import { normalizeLegacyTarget, sameCompatBaseUrl, type ModelConfig, type Target } from './connections.ts'
-import { validateExecutableDefinition, type DefinitionStore } from './definition.ts'
+import { parseDraft, validateExecutableDefinition, type DefinitionStore } from './definition.ts'
 import type { DurableStore } from './durable.ts'
 import { readExportCut } from './export.ts'
-import { buildValidatedOptions, computeBatchSelectionDigest, type Engine } from './engine.ts'
+import { buildValidatedOptions, checkCalculationReader, computeBatchSelectionDigest, type Engine } from './engine.ts'
 import { displayName, type Library } from './library.ts'
 import { durableStatusOf, type Inputs, type Queue } from './queue.ts'
-import { legacyBatchDigests } from './batch-identity.ts'
+import { legacyBatchDigests, matchesSurvivingAdmission } from './batch-identity.ts'
 
 export const batchTables = `
 CREATE TABLE IF NOT EXISTS batch_extraction(
@@ -132,6 +133,8 @@ type MemberQueryRow = {
   version: number
   pageCount: number
   workerMs: number | null
+  selectionOrdinal: number
+  resultSchemaRevisionId: string | null
   epoch: number
 }
 
@@ -324,12 +327,15 @@ export class BatchStore {
     const memberRows = this.q.db
       .prepare(
         `SELECT m.batchId, m.ordinal, m.extractionId, m.sourceDocumentId, m.sourceRevisionId,
-          j.state, j.intent, j.version, j.epoch, d.pageCount,
+          j.state, j.intent, j.version, j.epoch, s.ordinal AS selectionOrdinal, d.pageCount,
+          producer.inputs->>'schemaRevisionId' AS resultSchemaRevisionId,
           json_extract(c.header, '$.workerMs') AS workerMs
         FROM batch_extraction_member m
         JOIN job j ON j.id=m.extractionId
+        JOIN selection s ON s.job=j.id AND s.id=j.selection
         JOIN document d ON d.id=m.sourceDocumentId
         LEFT JOIN checkpoint c ON c.job=j.id AND c.version=j.version
+        LEFT JOIN selection producer ON producer.job=c.job AND producer.id=c.selection
         WHERE m.batchId IN (${placeholders})
         ORDER BY m.batchId, m.ordinal ASC`,
       )
@@ -362,7 +368,7 @@ export class BatchStore {
         const rev = currentReviews.get(extractionId)
         // A pilot needs saved values produced entirely under its own revision (readDurableSummaries).
         const currentReview =
-          rev && counts.savedRevisionId === row.schemaRevisionId
+          rev && m.resultSchemaRevisionId === row.schemaRevisionId && counts.savedRevisionId === row.schemaRevisionId
             ? {
                 snapshotVersion: rev.snapshotVersion,
                 feedbackVersion: rev.feedbackVersion,
@@ -376,6 +382,8 @@ export class BatchStore {
           sourceRepresentationRevisionId: String(m.sourceRevisionId),
           executionStatus: durableStatusOf({ state, intent }),
           completed: completedJobs.has(extractionId),
+          ...(m.selectionOrdinal > 1 ? { inputsRevised: true } : {}),
+          ...(m.resultSchemaRevisionId && { resultSchemaRevisionId: m.resultSchemaRevisionId, resultReviewed: Boolean(rev) }),
           reviewable: version > 0 && counts.savedCount > 0,
           missingCount: counts.missingCount,
           currentReview,
@@ -431,7 +439,7 @@ export class BatchStore {
     return this.hydrateBatches([row])[0]!
   }
 
-  listProjectExtractions(projectId: string, limit = 50): ProjectExtractionsList {
+  listBatches(projectId: string, limit = 50, beforeBatchExtractionId?: string): BatchExtraction[] {
     this.assertProject(projectId)
     const boundedLimit = Math.max(1, Math.min(200, Math.floor(limit)))
     const batchRows = this.q.db
@@ -443,12 +451,18 @@ export class BatchStore {
         JOIN schema_revision sr ON sr.id=b.schemaRevisionId
         JOIN extraction_schema es ON es.id=sr.extractionSchemaId
         WHERE b.projectId=?
+          AND (? IS NULL OR (b.createdAt, b.rowid) < (
+            SELECT createdAt, rowid FROM batch_extraction WHERE projectId=? AND id=?
+          ))
         ORDER BY b.createdAt DESC, b.rowid DESC
         LIMIT ?`,
       )
-      .all(projectId, boundedLimit) as unknown as BatchRow[]
+      .all(projectId, beforeBatchExtractionId ?? null, projectId, beforeBatchExtractionId ?? null, boundedLimit) as unknown as BatchRow[]
+    return this.hydrateBatches(batchRows)
+  }
 
-    const batchExtractions = this.hydrateBatches(batchRows)
+  listProjectExtractions(projectId: string, limit = 50): ProjectExtractionsList {
+    const batchExtractions = this.listBatches(projectId, limit)
 
     const jobRows = this.q.db
       .prepare(
@@ -456,6 +470,7 @@ export class BatchStore {
           r.documentId AS sourceDocumentId,
           json_extract(s.inputs, '$.schemaRevisionId') AS schemaRevisionId,
           sr.extractionSchemaId,
+          ${completedRevisionsSql} AS completedRevisions,
           m.batchId AS batchExtractionId
         FROM job j
         LEFT JOIN checkpoint c ON c.job=j.id AND c.version=j.version
@@ -475,13 +490,17 @@ export class BatchStore {
       sourceDocumentId: string
       schemaRevisionId: string | null
       extractionSchemaId: string | null
+      completedRevisions: string
       batchExtractionId: string | null
     }>
 
     const allJobIds = jobRows.map(r => String(r.extractionId))
-    const completedJobs = this.completedJobIds(allJobIds)
     const finalizedReviews = this.finalizedReviewsForJobs(allJobIds)
-    const latestFinByJob = new Set(finalizedReviews.map(fin => fin.jobId))
+    const completedResults = completedResultReader(this.q.db, finalizedReviews.length > 0)
+    const completedJobs = new Map(jobRows.map(row =>
+      [row.extractionId, completedResults(row.extractionId, row.schemaRevisionId, row.completedRevisions)]))
+    const covered = new Map<string, CoveredSourceRevision>()
+    const finalizedRevisions = new Set(finalizedReviews.map(fin => `${fin.jobId}\0${fin.schemaRevisionId}`))
     const currentFinByJob = this.currentReviewsForJobs(allJobIds)
 
     const jobById = new Map(jobRows.map(r => [String(r.extractionId), r]))
@@ -502,9 +521,18 @@ export class BatchStore {
       }
       if (typeof row.schemaRevisionId !== 'string' || !row.schemaRevisionId) continue
       const fin = currentFinByJob.get(extractionId)
-      const completed = completedJobs.has(extractionId)
+      const completedRevisions = completedJobs.get(extractionId)!
+      const completed = completedRevisions.has(row.schemaRevisionId)
+      const sourceRepresentationRevisionId = String(row.sourceRevisionId)
+      const cover = (schemaRevisionId: string, earlierResult?: CoveredSourceRevision['earlierResult']) => {
+        const key = `${sourceRepresentationRevisionId}:${schemaRevisionId}`
+        if (!earlierResult || !covered.has(key))
+          covered.set(key, { sourceDocumentId, sourceRepresentationRevisionId, schemaRevisionId, ...(earlierResult && { earlierResult }) })
+      }
+      for (const [revision, prior] of completedRevisions) cover(revision, prior ?? undefined)
+      if (fin) cover(row.schemaRevisionId)
       const resultKey = `${sourceDocumentId}\0${row.schemaRevisionId}`
-      if ((completed || latestFinByJob.has(extractionId)) && !seenLatest.has(resultKey)) {
+      if ((completed || finalizedRevisions.has(`${extractionId}\0${row.schemaRevisionId}`)) && !seenLatest.has(resultKey)) {
         seenLatest.add(resultKey)
         latestExtractions.push({
           sourceDocumentId,
@@ -535,7 +563,7 @@ export class BatchStore {
         sourceRepresentationRevisionId: String(row.sourceRevisionId),
         batchExtractionId: typeof row.batchExtractionId === 'string' ? row.batchExtractionId : null,
         createdAt: String(row.createdAt),
-        completed: completedJobs.has(fin.jobId),
+        completed: completedJobs.get(fin.jobId)?.has(fin.schemaRevisionId) ?? false,
         review: { snapshotVersion: fin.snapshotVersion, feedbackVersion: fin.feedbackVersion },
       })
     }
@@ -545,6 +573,7 @@ export class BatchStore {
       latestExtractions,
       reviewedExtractions,
       newestExtractionIds,
+      coveredSourceRevisions: [...covered.values()],
     })
   }
 
@@ -572,20 +601,7 @@ export class BatchStore {
       throw Error('unknown_schema')
     }
     if (revision.projectId !== input.projectId) throw Error('invalid_batch_selection')
-    const schema = validateExecutableDefinition(revision.definition)
-    const schemaStrategy = strategyOf(schema.recordScope)
-    if (schemaStrategy !== input.strategy) throw Error('selection_invalid')
-
-    const latestRev = this.q.db
-      .prepare('SELECT id FROM schema_revision WHERE extractionSchemaId=? ORDER BY revisionNumber DESC LIMIT 1')
-      .get(revision.extractionSchemaId)
-    if (!latestRev || String(latestRev.id) !== revision.id) throw Error('stale_schema')
-
-    const trial = !revision.approved
     if (input.trial && input.sourceDocumentIds.length > PILOT_BATCH_SELECTION_LIMIT) throw Error('invalid_batch_selection')
-    if (trial && (input.trial === false || input.sourceDocumentIds.length > PILOT_BATCH_SELECTION_LIMIT)) {
-      throw Error('schema_unapproved')
-    }
 
     const currentSourcesByDoc = new Map(this.library.sources(input.projectId).map(s => [s.documentId, s]))
     const resolvedMembers = input.sourceDocumentIds.map(sourceDocumentId => {
@@ -652,36 +668,6 @@ export class BatchStore {
       effectiveBounds,
     )
 
-    const selectionDigest = computeBatchSelectionDigest({
-      projectId: input.projectId,
-      schemaRevisionId: input.schemaRevisionId,
-      strategy: input.strategy,
-      sourceRevisionIds: resolvedMembers.map(m => m.sourceRevisionId),
-      options: validatedOptions,
-      targetId: input.target.id,
-      target: input.target,
-      ...(distinctReasoning ? { reasoningTarget: distinctReasoning } : {}),
-      startPage,
-      catalogConcurrency: effectiveConcurrency,
-    })
-    // P4R2-14: Legacy v6 batch rows stored the connection-ID-only digest (without full target object).
-    // Include that candidate digest for single-target lookups, then strictly verify every member's
-    // current effective selection against ALL requested inputs before accepting replay (P4R2-15).
-    const legacyV6Digest = !distinctReasoning
-      ? computeBatchSelectionDigest({
-          projectId: input.projectId,
-          schemaRevisionId: input.schemaRevisionId,
-          strategy: input.strategy,
-          sourceRevisionIds: resolvedMembers.map(m => m.sourceRevisionId),
-          options: validatedOptions,
-          targetId: input.target.id,
-          startPage,
-          catalogConcurrency: effectiveConcurrency,
-        })
-      : null
-
-    // Replay check BEFORE busy check so repeating an equal running selection replays cleanly.
-    // Always verify EVERY member's current effective selection against all requested inputs (P4-10, P4R2-14, P4R2-15, P4R6-6).
     const sameBatchTarget = (a: Target | undefined, b: Target | undefined): boolean => {
       if (!a && !b) return true
       if (!a || !b) return false
@@ -695,37 +681,22 @@ export class BatchStore {
         a.maxTokens === b.maxTokens
       )
     }
-    const expectedSourceRevByDoc = new Map(resolvedMembers.map(m => [m.sourceDocumentId, m.sourceRevisionId]))
     if (!input.force) {
-      // P4R3-13 + P4R6-6 + P4R7-4: First page through exact v7/legacy-v6 digest candidates (fast indexed path),
-      // then fall back to compatibility scanning within the same (projectId, schemaRevisionId, strategy)
-      // for earlier PDF readings or recognized legacy serialization differences (e.g. `%3b` vs `%3B` URLs).
-      // EVERY candidate MUST match BOTH its immutable original admission selection (`ordinal = 1`) AND
-      // its current effective selection across all inputs and provider targets, AND carry a recognized
-      // compatible digest — so a batch originally admitted against Provider A and later changed to B
-      // NEVER replays for a new unforced batch against B.
-      const PAGE_SIZE = 50
+      // The original selection identifies the admission. A later selection belongs to the
+      // same member, even when it produced values retained across another change (A → B → A).
+      // Never use a result's producer as the identity of a new request or rewrite its provenance.
       const expectedDocs = new Set(input.sourceDocumentIds)
-      const checkedIds = new Set<string>()
-      const sourceOwner = this.q.db.prepare('SELECT documentId FROM source_revision WHERE id=?')
-      let previousReading: OpenBatchResult | null = null
-      const originalSelStmt = this.q.db.prepare(
-        'SELECT inputs FROM selection WHERE job=? ORDER BY ordinal ASC LIMIT 1',
-      )
-      const checkpointSelectionsStmt = this.q.db.prepare(
-        `SELECT DISTINCT s.id, s.inputs
-         FROM checkpoint c
-         JOIN selection s ON s.job = c.job AND s.id = c.selection
-         WHERE c.job = ? AND c.version > ?`,
-      )
-      // The document-link pin has no effect on a schema without document metadata. Reopening
-      // an older batch in this case must not dispatch another paid extraction.
+      const admittedMembers = this.q.db.prepare(`SELECT m.sourceDocumentId, m.sourceRevisionId, m.ordinal,
+        j.request, j.fingerprint, s.id AS selectionId, s.inputs
+        FROM batch_extraction_member m
+        LEFT JOIN source_revision r ON r.id=m.sourceRevisionId AND r.documentId=m.sourceDocumentId
+        LEFT JOIN job j ON j.id=m.extractionId AND j.source=r.id AND j.project=?
+        LEFT JOIN selection s ON s.job=j.id AND s.ordinal=1
+        WHERE m.batchId=? ORDER BY m.ordinal`)
       const previousOptions = structuredClone(validatedOptions)
-      if (isRecord(previousOptions.unified) && !schema.schemaNodes.some(node => node.valueSource === 'document')) {
-        delete previousOptions.unified.document_links
-      }
+      if (isRecord(previousOptions.unified)) delete previousOptions.unified.document_links
       const matchesRequestedInputs = (selInputs: Inputs, expectedSrcRev: string, expectedOptions: unknown): boolean => {
-        if (selInputs.sourceRevisionId !== expectedSrcRev) return false
+        if (selInputs.projectId !== input.projectId || selInputs.sourceRevisionId !== expectedSrcRev) return false
         if (selInputs.schemaRevisionId !== input.schemaRevisionId) return false
         if (selInputs.strategy !== input.strategy) return false
         const storedStartPage =
@@ -743,160 +714,91 @@ export class BatchStore {
             : undefined
         return sameBatchTarget(storedFields, input.target) && sameBatchTarget(storedReasoning, distinctReasoning)
       }
-      const verifyCandidate = (batchId: string, storedDigest: string): OpenBatchResult | null => {
-        if (checkedIds.has(batchId)) return null
-        checkedIds.add(batchId)
-        const replayed = this.readBatch(batchId, input.projectId)
-        if (
-          replayed.members.length !== expectedDocs.size ||
-          !replayed.members.every(m => expectedDocs.has(m.sourceDocumentId))
-        ) {
-          return null
+      const matchesAdmission = (batchId: string, storedDigest: string): boolean => {
+        const members = admittedMembers.all(input.projectId, batchId)
+        if (members.length !== expectedDocs.size || !members.every(m => expectedDocs.has(String(m.sourceDocumentId)))) {
+          return false
         }
-        // Reopening never changes a member's pinned PDF. Verify the digest and
-        // every producing selection against this candidate's own immutable pins.
-        // Prefer a batch on today's readings, even over a newer historical batch.
-        const sortedSourceRevs = replayed.members.map(m => m.sourceRepresentationRevisionId).sort()
-        const historical = replayed.members.some(m => expectedSourceRevByDoc.get(m.sourceDocumentId) !== m.sourceRepresentationRevisionId)
         const origTargets: Array<{ rawTarget: unknown; rawReasoning: unknown }> = []
         let expectedOptions = validatedOptions
-        const membersMatch = replayed.members.every(m => {
-          try {
-            const expectedSrcRev = m.sourceRepresentationRevisionId
-            if (historical && sourceOwner.get(expectedSrcRev)?.documentId !== m.sourceDocumentId) return false
-            const j = this.q.get(m.extractionId)
-            if (!origTargets.length && !isDeepStrictEqual(j.inputs.options, validatedOptions) &&
-                isDeepStrictEqual(j.inputs.options, previousOptions)) {
-              expectedOptions = previousOptions
-            }
-            if (!matchesRequestedInputs(j.inputs, expectedSrcRev, expectedOptions)) return false
-            const origRow = originalSelStmt.get(m.extractionId) as { inputs?: string } | undefined
-            if (!origRow || typeof origRow.inputs !== 'string') return false
-            const origInputs = JSON.parse(origRow.inputs) as Inputs
-            if (!matchesRequestedInputs(origInputs, expectedSrcRev, expectedOptions)) return false
-            // 3. P4R8-2: Verify ALL checkpoint-producing selections since the job's effective clean
-            //    restart boundary AND all selectionIds referenced by retained values in the latest
-            //    snapshot so intermediate provider switches (e.g. A -> pause -> B complete -> back
-            //    to A preserving B's values) NEVER replay as an A-only batch.
-            const inputsCleanFloor =
-              typeof j.inputs.cleanRestartAfterVersion === 'number' &&
-              Number.isSafeInteger(j.inputs.cleanRestartAfterVersion) &&
-              j.inputs.cleanRestartAfterVersion > 0
-                ? j.inputs.cleanRestartAfterVersion
-                : 0
-            // Only treat a cleanRestartAfterVersion boundary as active once a fresh post-restart
-            // checkpoint actually exists; otherwise retained pre-restart checkpoints still govern.
-            const effectiveCleanFloor = inputsCleanFloor > 0 && j.version > inputsCleanFloor ? inputsCleanFloor : 0
-            const cpSelRows = checkpointSelectionsStmt.all(m.extractionId, effectiveCleanFloor) as Array<{
-              id?: string
-              inputs?: string
-            }>
-            for (const cpSel of cpSelRows) {
-              if (typeof cpSel.inputs !== 'string') return false
-              const cpInputs = JSON.parse(cpSel.inputs) as Inputs
-              if (!matchesRequestedInputs(cpInputs, expectedSrcRev, expectedOptions)) return false
-            }
-            if (j.version > 0) {
-              const latestPacket = this.q.latest(m.extractionId, j.version)
-              if (!latestPacket) return false
-              const checkedValueSels = new Set<string>()
-              for (const val of latestPacket.snapshot.values) {
-                const valSelId = typeof val?.selectionId === 'string' ? val.selectionId : ''
-                if (!valSelId || checkedValueSels.has(valSelId)) continue
-                checkedValueSels.add(valSelId)
-                const valSel = this.q.selection(m.extractionId, valSelId)
-                if (!valSel || !matchesRequestedInputs(valSel.inputs, expectedSrcRev, expectedOptions)) return false
-              }
-            }
-            origTargets.push({ rawTarget: origInputs.target, rawReasoning: origInputs.reasoningTarget })
-            return true
-          } catch {
-            return false
+        for (const member of members) {
+          if (typeof member.inputs !== 'string') throw Error('selection_invalid')
+          const original = JSON.parse(member.inputs) as Inputs
+          if (!origTargets.length && !isDeepStrictEqual(original.options, validatedOptions) &&
+              isDeepStrictEqual(original.options, previousOptions)) {
+            // The older document-link default is equivalent only without document metadata.
+            if (parseDraft(revision.definition).schemaNodes.some(node => node.valueSource === 'document')) return false
+            expectedOptions = previousOptions
           }
-        })
-        if (!membersMatch) return null
-        const digestCompatible = (() => {
-          if (!historical && expectedOptions === validatedOptions) {
-            if (storedDigest === selectionDigest || storedDigest === legacyV6Digest) return true
-          } else {
-            // A canonical digest may accompany the original, non-normalized provider URLs.
-            // Recompute it with the batch's own pins after checking every producing target.
-            const pins = {
-              projectId: input.projectId, schemaRevisionId: input.schemaRevisionId, strategy: input.strategy,
-              sourceRevisionIds: sortedSourceRevs, options: expectedOptions, targetId: input.target.id,
-              startPage, catalogConcurrency: effectiveConcurrency,
-            }
-            if (storedDigest === computeBatchSelectionDigest({
-              ...pins, target: input.target, reasoningTarget: distinctReasoning,
-            })) return true
-            if (!distinctReasoning && storedDigest === computeBatchSelectionDigest(pins)) return true
-          }
-          if (origTargets.length === 0) return false
-          const first = origTargets[0]!
-          if (
-            !origTargets.every(
-              t => isDeepStrictEqual(t.rawTarget, first.rawTarget) && isDeepStrictEqual(t.rawReasoning, first.rawReasoning),
-            )
-          ) {
-            return false
-          }
-          return [...legacyBatchDigests({
-            projectId: input.projectId, schemaRevisionId: input.schemaRevisionId, strategy: input.strategy,
-            sourceRevisionIds: sortedSourceRevs, options: expectedOptions, startPage, catalogConcurrency: effectiveConcurrency,
-          }, first.rawTarget, first.rawReasoning)].includes(storedDigest)
-        })()
-        if (!digestCompatible) return null
-        const result = batchExtractionOpenResponseSchema.parse({
-          batchExtraction: replayed,
-          disposition: 'replayed',
-        })
-        if (!historical) return result
-        previousReading ??= result
-        return null
+          if (!matchesRequestedInputs(original, String(member.sourceRevisionId), expectedOptions)) return false
+          origTargets.push({ rawTarget: original.target, rawReasoning: original.reasoningTarget })
+        }
+        // Verify the canonical or legacy digest against the original PDF readings. Older
+        // connection-only digests require checking every original provider and model above.
+        const pins = {
+          projectId: input.projectId, schemaRevisionId: input.schemaRevisionId, strategy: input.strategy,
+          sourceRevisionIds: members.map(m => String(m.sourceRevisionId)), options: expectedOptions,
+          startPage, catalogConcurrency: effectiveConcurrency,
+        }
+        const targetId = input.target.id
+        if (storedDigest === computeBatchSelectionDigest({
+          ...pins, targetId, target: input.target, reasoningTarget: distinctReasoning,
+        })) return true
+        if (!distinctReasoning && storedDigest === computeBatchSelectionDigest({ ...pins, targetId })) return true
+        const first = origTargets[0]!
+        const legacy = origTargets.every(t => isDeepStrictEqual(t.rawTarget, first.rawTarget) &&
+          isDeepStrictEqual(t.rawReasoning, first.rawReasoning)) &&
+          [...legacyBatchDigests(pins, first.rawTarget, first.rawReasoning)].includes(storedDigest)
+        return legacy || matchesSurvivingAdmission(batchId, storedDigest, members)
       }
 
-      const stmt = legacyV6Digest
-        ? this.q.db.prepare(
-            `SELECT id, selectionDigest FROM batch_extraction
-            WHERE projectId=? AND selectionDigest IN (?, ?)
-            ORDER BY createdAt DESC, rowid DESC LIMIT ? OFFSET ?`,
-          )
-        : this.q.db.prepare(
-            `SELECT id, selectionDigest FROM batch_extraction
-            WHERE projectId=? AND selectionDigest=?
-            ORDER BY createdAt DESC, rowid DESC LIMIT ? OFFSET ?`,
-          )
-      for (let offset = 0; ; offset += PAGE_SIZE) {
-        const candidateRows = legacyV6Digest
-          ? stmt.all(input.projectId, selectionDigest, legacyV6Digest, PAGE_SIZE, offset)
-          : stmt.all(input.projectId, selectionDigest, PAGE_SIZE, offset)
-        if (candidateRows.length === 0) break
-        for (const candidate of candidateRows) {
-          const matched = verifyCandidate(String(candidate.id), String(candidate.selectionDigest))
-          if (matched) return matched
+      // Keep canonical and legacy candidates in the same newest-first order. One required
+      // document narrows the search. Only load result summaries for the winning admission.
+      const candidates = this.q.db.prepare(`SELECT b.id, b.selectionDigest FROM batch_extraction b
+        WHERE b.projectId=? AND b.schemaRevisionId=? AND b.strategy=?
+          AND EXISTS (SELECT 1 FROM batch_extraction_member m WHERE m.batchId=b.id AND m.sourceDocumentId=?)
+        ORDER BY b.createdAt DESC, b.rowid DESC LIMIT ? OFFSET ?`)
+      const pageSize = 50
+      for (let offset = 0; ; offset += pageSize) {
+        const page = candidates.all(input.projectId, input.schemaRevisionId, input.strategy,
+          input.sourceDocumentIds[0]!, pageSize, offset)
+        for (const candidate of page) {
+          const id = String(candidate.id)
+          if (matchesAdmission(id, String(candidate.selectionDigest))) {
+            return batchExtractionOpenResponseSchema.parse({
+              batchExtraction: this.readBatch(id, input.projectId), disposition: 'replayed',
+            })
+          }
         }
-        if (candidateRows.length < PAGE_SIZE) break
+        if (page.length < pageSize) break
       }
-
-      const compatStmt = this.q.db.prepare(
-        `SELECT id, selectionDigest FROM batch_extraction
-        WHERE projectId=? AND schemaRevisionId=? AND strategy=?
-        ORDER BY createdAt DESC, rowid DESC LIMIT ? OFFSET ?`,
-      )
-      for (let offset = 0; ; offset += PAGE_SIZE) {
-        const candidateRows = compatStmt.all(input.projectId, input.schemaRevisionId, input.strategy, PAGE_SIZE, offset)
-        if (candidateRows.length === 0) break
-        for (const candidate of candidateRows) {
-          const matched = verifyCandidate(String(candidate.id), String(candidate.selectionDigest))
-          if (matched) return matched
-        }
-        if (candidateRows.length < PAGE_SIZE) break
-      }
-      // Like Studio, a repeated selection reopens its saved results. Only
-      // Run again authorizes re-reading every member on a new PDF revision.
-      if (previousReading) return previousReading
     }
 
+    // A replay reads an existing batch. Only a fresh admission, including Run again,
+    // needs a current, executable revision and a compatible reader.
+    const schema = validateExecutableDefinition(revision.definition)
+    if (strategyOf(schema.recordScope) !== input.strategy) throw Error('selection_invalid')
+    const latestRev = this.q.db
+      .prepare('SELECT id FROM schema_revision WHERE extractionSchemaId=? ORDER BY revisionNumber DESC LIMIT 1')
+      .get(revision.extractionSchemaId)
+    if (!latestRev || String(latestRev.id) !== revision.id) throw Error('stale_schema')
+    const trial = !revision.approved
+    if (trial && (input.trial === false || input.sourceDocumentIds.length > PILOT_BATCH_SELECTION_LIMIT)) {
+      throw Error('schema_unapproved')
+    }
+    checkCalculationReader(schema, validatedOptions)
+    const selectionDigest = computeBatchSelectionDigest({
+      projectId: input.projectId,
+      schemaRevisionId: input.schemaRevisionId,
+      strategy: input.strategy,
+      sourceRevisionIds: resolvedMembers.map(m => m.sourceRevisionId),
+      options: validatedOptions,
+      targetId: input.target.id,
+      target: input.target,
+      ...(distinctReasoning ? { reasoningTarget: distinctReasoning } : {}),
+      startPage,
+      catalogConcurrency: effectiveConcurrency,
+    })
     // Reopen an exact prior batch even after a preference change. For new work, compare
     // canonical settings after credentials have loaded and before synchronous admission.
     // startPage and catalogConcurrency belong to this request, not to the account.

@@ -2,6 +2,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ResearcherProjectStore, SchemaRevisionRecord } from '../../../packages/db/src/project-store.js'
 import type { ModelOperationClient } from './_model_operation.js'
 import { createPostEditSchema } from './edit_schema.js'
+import { formChatMessage } from './_schema_edit.js'
+
+it.each(['instruction', 'message'] as const)('counts %s at the 20,000 character boundary after multipart encoding', async name => {
+  const multiline = 'a'.repeat(9999) + '\n' + 'b'.repeat(10000)
+  const encoded = (text: string) => {
+    const body = new FormData()
+    body.set(name, text)
+    return new Request('https://studio.example/', { method: 'POST', body }).formData()
+  }
+  expect(formChatMessage(await encoded(multiline), name)).toBe(multiline)
+  const tooLong = await encoded(multiline + 'x')
+  expect(() => formChatMessage(tooLong, name)).toThrow(/20,000/)
+})
 
 const ACCOUNT = '51000000-0000-4000-8009-000000000001'
 const PROJECT = '51000000-0000-4000-8000-000000000001'

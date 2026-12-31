@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { Queue } from '../src/queue.ts'
+import { complete } from '../src/transport.ts'
 import { durableValueSchema } from 'extraction/durable-contract'
 import { EXTRACT_INFERENCE_TIMEOUT_MS, screenGuidance, start, type StartOptions } from '../src/worker.ts'
 import type { LiveProgress } from '../src/durable.ts'
@@ -205,6 +206,34 @@ test('a progressing response can outlive the inference inactivity limit, includi
     return reply
   }, { inferenceTimeoutMs: 300 })
   await worker.finished
+  assert.equal(q.get(id).state, 'complete')
+  assert.deepEqual(q.unknown(id), [])
+})
+
+test('an explicit format refusal renews the worker inactivity timer before the HTTP fallback', async t => {
+  const { id, q, startJob } = setup(t)
+  const config = {
+    providerId: 'openai-compatible' as const, id: 'test', baseUrl: 'http://127.0.0.1:8000/v1',
+    contextTokens: 32768, maxTokens: 8192, apiKey: randomUUID(),
+  }
+  const structured: boolean[] = []
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const formatted = !!JSON.parse(init.body).response_format
+    structured.push(formatted)
+    // Each response fits the idle budget, but the two waits together exceed it.
+    await new Promise(resolve => setTimeout(resolve, formatted ? 700 : 450))
+    init.signal.throwIfAborted()
+    if (formatted) return Response.json({ error: { message: 'Unsupported response_format' } }, { status: 400 })
+    return Response.json({
+      choices: [{ message: { content: '{}' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 40, completion_tokens: 20 },
+    })
+  })
+  const { worker } = startJob((request, signal) => complete(config, {
+    ...request, schema: { type: 'object', properties: {}, required: [], additionalProperties: false },
+  }, signal), { inferenceTimeoutMs: 1000 })
+  await worker.finished
+  assert.deepEqual(structured, [true, false])
   assert.equal(q.get(id).state, 'complete')
   assert.deepEqual(q.unknown(id), [])
 })

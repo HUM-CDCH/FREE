@@ -230,6 +230,8 @@ test('Clean PATH: bundled Python 3.13 imports pdf, reader, docling, torch, and t
   const probeCode = [
     'import json, sys',
     'import torch, transformers, docling, kei_exp, pdf, reader',
+    'grammar = reader.llm.bounded_grammar({"type":"object","properties":{"name":{"type":"string"}}}, 16)',
+    'assert "root ::=" in grammar',
     'print(json.dumps({',
     '  "version": list(sys.version_info[:2]),',
     '  "prefix": sys.prefix,',

@@ -98,7 +98,8 @@ export async function ownedSourceScope(
 export function formChatMessage(form: FormData, name: 'instruction' | 'message'): string {
   const value = form.get(name)
   if (typeof value !== 'string' || !value.trim()) throw new ApiError(400, 'invalid_request', `${name} is required`)
-  const text = value.trim()
+  // Multipart converts line feeds from the composer to CRLF on the wire.
+  const text = value.replace(/\r\n?/g, '\n').trim()
   if (text.length > PROJECT_CHAT_TEXT_LIMIT)
     throw new ApiError(422, 'invalid_request', `Messages can be at most ${PROJECT_CHAT_TEXT_LIMIT.toLocaleString('en-US')} characters.`)
   return text

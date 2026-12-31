@@ -1,4 +1,4 @@
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire, registerHooks } from 'node:module'
 import * as React from 'react'
@@ -19,7 +19,7 @@ import type { PdfSelection } from '../ui/native.ts'
 // Stub browser-only PDF.js and static asset imports pulled in transitively by App.tsx in Node.
 registerHooks({
   load(url, context, nextLoad) {
-    if (/\.(css|png|svg)$|\?url$/.test(url)) return { shortCircuit: true, format: 'module', source: 'export default ""' }
+    if (/\.(css|png|svg)$|\?url$/.test(url)) return { shortCircuit: true, format: 'module', source: 'export default "/asset"' }
     if (url.endsWith('/ui/Pdf.tsx')) return { shortCircuit: true, format: 'module', source: 'export default function Pdf() { return null }' }
     return nextLoad(url, context)
   },
@@ -98,6 +98,7 @@ test('an adopted pair of saved models resumes only the displayed selection and k
     expectedVersion: staged.controlVersion, selectionId: staged.pendingSelection, reprocessValueIds: [],
   })
   const job = { ...q.get(id), unknown: 0 }
+  assert.equal(job.inputs.nuExtractVersion, 1)
   const options = { job, currentTarget: assigned, callResume: (params: object) => ws.call('resume', params) }
   await assert.rejects(resumeExtractionFlow(options), /connection_changed/)
   await assert.rejects(resumeExtractionFlow({
@@ -124,26 +125,26 @@ test('resolveViewSelection preserves newly admitted jobId on re-run instead of o
   // Re-run extraction: admit returns job-new while previous render still holds latestJobId = job-old.
   assert.deepEqual(
     resolveViewSelection('results', { latestJobId: 'job-old', targetJobId: 'job-new' }),
-    { panel: 'chat', jobId: 'job-new' },
+    { panel: 'results', jobId: 'job-new' },
   )
 
   // Even a plain show('results') before refresh lands honors pendingAdmittedJobId over stale latestJobId.
   assert.deepEqual(
     resolveViewSelection('results', { latestJobId: 'job-old', pendingAdmittedJobId: 'job-new' }),
-    { panel: 'chat', jobId: 'job-new' },
+    { panel: 'results', jobId: 'job-new' },
   )
 
   // Normal navigation to results without a fresh admission uses latestJobId (or stays on results panel when none).
   assert.deepEqual(
     resolveViewSelection('results', { latestJobId: 'job-old' }),
-    { panel: 'chat', jobId: 'job-old' },
+    { panel: 'results', jobId: 'job-old' },
   )
   assert.deepEqual(
     resolveViewSelection('results', {}),
     { panel: 'results', jobId: undefined },
   )
 
-  // Leaving results clears jobId and selects the requested panel.
+  // Without a pinned extraction other panels may follow the current template.
   assert.deepEqual(
     resolveViewSelection('chat', { latestJobId: 'job-old', targetJobId: 'job-new' }),
     { panel: 'chat', jobId: undefined },
@@ -152,6 +153,15 @@ test('resolveViewSelection preserves newly admitted jobId on re-run instead of o
     resolveViewSelection('schema', { latestJobId: 'job-old' }),
     { panel: 'schema', jobId: undefined },
   )
+})
+
+test('History → Results → Chat keeps the inspected extraction even when a newer one uses the same template', () => {
+  const current = { pinnedJobId: 'first-A', latestJobId: 'second-A' }
+  for (const panel of ['chat', 'schema', 'history', 'results', 'compare'] as const) {
+    assert.deepEqual(resolveViewSelection(panel, current), { panel, jobId: 'first-A' })
+  }
+  assert.equal(resolveViewSelection('results', { ...current, targetJobId: 'chosen-B' }).jobId, 'chosen-B')
+  assert.equal(resolveViewSelection('results', { ...current, pendingAdmittedJobId: 'new-run' }).jobId, 'new-run')
 })
 
 test('sameTarget checks every pinned connection field', () => {
@@ -236,6 +246,13 @@ test('picker and drop account for every selected PDF, including rejected files a
   assert.match(mixed!, /Item 2.*PDF.*Item 3.*accessible.*Item 4.*180 Unicode/)
   assert.deepEqual(submitted, [[1]])
   submitted.length = 0
+  const noLayout = await queuePdfSelection({
+    ...options, selection: offer(2),
+    prepare: async () => { throw Error('layout_missing') },
+  })
+  assert.equal(submitted.length, 0)
+  assert.match(noLayout!, /2 selected\. 0 queued\..*download Layout/)
+  assert.doesNotMatch(noLayout!, /unconfirmed|Check Sources/)
   const interrupted = await queuePdfSelection({
     ...options, selection: offer(61),
     enqueue: async params => {
@@ -317,10 +334,16 @@ test('jobControls derives status, running, terminal and Pause/Resume/Stop eligib
   })
 })
 
-test('App transitions cleanly from loading (data: undefined) to loaded WorkspaceState with zero hook-order errors', async () => {
+async function withDesktopApp(
+  call: (method: string, params: object) => Promise<unknown>,
+  run: (root: ReturnType<typeof createRoot>, container: HTMLElement) => Promise<void>,
+) {
   const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
-  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & Record<string, unknown> } }
-  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string; pretendToBeVisual?: boolean }) => { window: Window & Record<string, unknown> } }
+  // The result reader intentionally suspends work in a hidden window.
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://tauri.localhost/', pretendToBeVisual: true,
+  })
   const win = dom.window
   const savedGlobals = {
     window: globalThis.window,
@@ -338,17 +361,12 @@ test('App transitions cleanly from loading (data: undefined) to loaded Workspace
     IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
   }
 
-  let resolveState!: (value: unknown) => void
-  const statePromise = new Promise(resolve => { resolveState = resolve })
-  const ipcCalls: string[] = []
   win.__TAURI_INTERNALS__ = {
-    invoke: async (cmd: string, args: { method?: string } = {}) => {
+    invoke: async (cmd: string, { method, params = {} }: { method: string; params?: object }) => {
       if (cmd !== 'api') return null
-      ipcCalls.push(String(args.method))
-      if (args.method === 'archive') return { recovery: false, previous: false, restart: false }
-      if (args.method === 'state') return statePromise
-      if (args.method === 'hardware') return null
-      return null
+      if (method === 'archive') return { recovery: false, previous: false, restart: false }
+      if (method === 'hardware') return null
+      return call(method, params)
     },
     transformCallback: () => 0,
     unregisterCallback: () => {},
@@ -387,14 +405,48 @@ test('App transitions cleanly from loading (data: undefined) to loaded Workspace
 
   const container = win.document.getElementById('root')!
   const root = createRoot(container)
-  const renderErrors: unknown[] = []
   try {
+    await run(root, container)
+  } finally {
+    await React.act(async () => {
+      root.unmount()
+    })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, {
+      window: savedGlobals.window,
+      document: savedGlobals.document,
+      HTMLElement: savedGlobals.HTMLElement,
+      Node: savedGlobals.Node,
+      Event: savedGlobals.Event,
+      CustomEvent: savedGlobals.CustomEvent,
+      AbortController: savedGlobals.AbortController,
+      AbortSignal: savedGlobals.AbortSignal,
+      matchMedia: savedGlobals.matchMedia,
+      ResizeObserver: savedGlobals.ResizeObserver,
+      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
+    })
+    if (savedGlobals.navigator) {
+      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+    }
+    if (savedGlobals.localStorage) {
+      Object.defineProperty(globalThis, 'localStorage', savedGlobals.localStorage)
+    }
+  }
+}
+
+test('App transitions cleanly from loading (data: undefined) to loaded WorkspaceState with zero hook-order errors', async () => {
+  let resolveState!: (value: unknown) => void
+  const statePromise = new Promise(resolve => { resolveState = resolve })
+  const ipcCalls: string[] = []
+  await withDesktopApp(async method => {
+    ipcCalls.push(method)
+    return method === 'state' ? statePromise : null
+  }, async (root, container) => {
     // 1. Initial render with data === undefined shows loading state.
     await React.act(async () => {
       root.render(React.createElement(App))
     })
     assert.match(container.textContent ?? '', /Opening archive…/)
-    assert.ok(ipcCalls.includes('archive'))
     assert.ok(ipcCalls.includes('state'))
 
     // 2. Resolve WorkspaceState: App transitions cleanly without "Rendered more hooks than during the previous render".
@@ -424,35 +476,231 @@ test('App transitions cleanly from loading (data: undefined) to loaded Workspace
       })
       await Promise.resolve()
     })
-    assert.equal(renderErrors.length, 0)
     assert.doesNotMatch(container.textContent ?? '', /Opening archive…/)
     assert.match(container.textContent ?? '', /Local archive|Configure Codex|Create your first project|Projects/i)
-  } finally {
-    await React.act(async () => {
-      root.unmount()
-    })
-    ;(dom.window as unknown as { close?: () => void }).close?.()
-    Object.assign(globalThis, {
-      window: savedGlobals.window,
-      document: savedGlobals.document,
-      HTMLElement: savedGlobals.HTMLElement,
-      Node: savedGlobals.Node,
-      Event: savedGlobals.Event,
-      CustomEvent: savedGlobals.CustomEvent,
-      AbortController: savedGlobals.AbortController,
-      AbortSignal: savedGlobals.AbortSignal,
-      matchMedia: savedGlobals.matchMedia,
-      ResizeObserver: savedGlobals.ResizeObserver,
-      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
-    })
-    if (savedGlobals.navigator) {
-      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+  })
+})
+
+test('the mounted desktop keeps the first run in Chat and Results across a reprocessed PDF',
+  t => openFirstExtraction(t, 'reprocess'))
+test('Compare with previous run uses the inspected extraction across newer runs of the same and another template',
+  t => openFirstExtraction(t, 'rerun'))
+test('Open latest stays on template A when A and then B run on a new reading',
+  t => openFirstExtraction(t, 'both-current'))
+test('Open latest never switches to B when only B has run since reprocessing',
+  t => openFirstExtraction(t, 'only-b-current'))
+
+test('the mounted desktop offers Retry for a failed extraction and continues the same extraction from Results',
+  t => openFirstExtraction(t, 'retry'))
+test('the mounted desktop confirms one restart without a standalone Stop',
+  t => openFirstExtraction(t, 'restart'))
+test('the mounted desktop restarts a paused run even while a newer batch runs behind a stopped batch',
+  t => openFirstExtraction(t, 'overlap'))
+test('the mounted desktop blocks a restart that would discard pending inputs',
+  t => openFirstExtraction(t, 'pending'))
+
+async function openFirstExtraction(t: TestContext, scenario: 'reprocess' | 'rerun' | 'both-current' | 'only-b-current' | 'restart' | 'overlap' | 'pending' | 'retry') {
+  const { q, lib, root, file } = fixture(t)
+  const offline = async () => { throw Error('unexpected external operation') }
+  const conns = new Connections(q, root, offline)
+  let run = 0
+  let rerunId: string | undefined
+  const finishRerun = Promise.withResolvers<void>()
+  const engine = new Engine(q, lib, async job => {
+    const title = ++run === 1 ? 'First title' : 'Another title'
+    if (run === 3 && scenario === 'retry') throw Error('provider_unavailable')
+    if (run === 4) rerunId = job.id
+    return {
+      finished: (run === 4 ? finishRerun.promise : Promise.resolve()).then(() => q.publish(job, 1, {
+        answers: {},
+        snapshot: {
+          records: [{ title }],
+          values: [{
+            id: 'value', recordId: 'article', fieldId: 'one', path: ['title'], modelValue: title,
+            selectionId: job.inputs.selectionId, schemaRevisionId: job.inputs.schemaRevisionId,
+            node: definition.schemaNodes[0], processing: 'saved', grounding: 'ungrounded', evidence: [], lineage: [],
+          }],
+          coverage: { processingComplete: true, sourceGeneration: job.inputs.generation },
+        },
+      }, true)),
+      control() {},
     }
-    if (savedGlobals.localStorage) {
-      Object.defineProperty(globalThis, 'localStorage', savedGlobals.localStorage)
+  })
+  const ws = new Workspace(q, lib, conns, engine, new Reviews(q), offline, render, async () => ({ ready: true }),
+    undefined, undefined, undefined, undefined, undefined, offline, offline, undefined, undefined, null)
+  const target = await conns.add({ provider: 'openai-compatible', model: 'offline', baseUrl: 'https://example.invalid/v1' })
+  conns.assign({ extract: target.id, chat: target.id })
+  const { id: projectId } = lib.create('Archive')
+  let source = await lib.importPDF(projectId, file)
+  async function extract(schemaId: string) {
+    const [id] = await ws.call('admit', { request: randomUUID(), mode: 'single', projectId, sourceIds: [source.id], schemaId, target })
+    await engine.idle()
+    return id
+  }
+  const a = await ws.call('initializeSchemaRevision', { projectId, name: 'First template', definition })
+  const first = await extract(a.id)
+  if (scenario === 'both-current') source = await ws.call('reprocess', { id: source.id, ocr: true })
+  const second = await extract(a.id)
+  if (scenario === 'only-b-current') source = await ws.call('reprocess', { id: source.id, ocr: true })
+  const b = await ws.call('initializeSchemaRevision', { projectId, name: 'Second template', definition })
+  const third = await extract(b.id)
+  if (scenario === 'reprocess') await ws.call('reprocess', { id: source.id, ocr: true })
+  const replacing = scenario === 'restart' || scenario === 'pending' || scenario === 'overlap'
+  let otherBatchId: string | undefined
+  let paused: ReturnType<typeof q.get> | undefined
+  let replacementRevision: string | undefined
+  const commands: string[] = []
+  if (replacing) {
+    const [active] = engine.admit({ request: randomUUID(), mode: 'single', projectId, sourceIds: [source.id], schemaId: b.id, target })
+    engine.control(active.id, 'PAUSE')
+    await engine.idle()
+    if (scenario === 'pending') {
+      q.durableCommand(active.id, { id: randomUUID(), expectedVersion: q.get(active.id).controlVersion, action: 'editing' })
+    }
+    paused = q.get(active.id)
+    assert.equal(paused.state, 'paused')
+    replacementRevision = lib.saveSchema(projectId, {
+      ...definition, recordDescription: 'Revised article', schemaNodes: [{ ...definition.schemaNodes[0], description: 'Full title' }],
+    }).id
+    if (scenario === 'overlap') {
+      lib.approve(replacementRevision)
+      lib.approve(a.id)
+      const batch = (schemaId: string) => engine.admit({
+        request: randomUUID(), mode: 'batch', projectId, sourceIds: [source.id], schemaId, target,
+      })[0]!
+      otherBatchId = batch(replacementRevision).id
+      const stopped = batch(a.id)
+      engine.control(stopped.id, 'STOP')
+      assert.equal(q.get(stopped.id).state, 'stopped')
     }
   }
-})
+  let lastResult: string | undefined
+  await withDesktopApp(async (method, params) => {
+    if (method === 'control' || method === 'admit') commands.push(method)
+    if (method === 'durablePage') lastResult = (params as { id: string }).id
+    return ws.call(method, params)
+  }, async (root, container) => {
+    const findButton = async (label: RegExp, last = false) => {
+      const match = () => [...container.querySelectorAll('button')]
+        .filter(el => !el.disabled && !el.closest('[hidden]') && label.test(el.getAttribute('aria-label') || el.textContent?.trim() || ''))
+        .at(last ? -1 : 0)
+      for (let i = 0; i < 160 && !match(); i++) await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+      const el = match()
+      assert.ok(el, 'Missing button ' + label + ' in ' + container.textContent?.slice(-650))
+      return el
+    }
+    const click = async (label: RegExp, last = false) => {
+      const el = await findButton(label, last)
+      await React.act(async () => el.click())
+    }
+    await React.act(async () => root.render(React.createElement(App)))
+    await click(/Source Documents in Archive/)
+    await click(/Catalog à\.pdf/)
+    if (scenario === 'retry') {
+      assert.equal(q.get(third).state, 'failed')
+      await click(/Open results: failed/i)
+      await findButton(/^Retry extraction$/)
+      assert.doesNotMatch(container.textContent ?? '', /Resume · Field values/)
+      const retry = await findButton(/^Retry$/)
+      assert.match(container.textContent ?? '', /Retry · Field values/)
+      finishRerun.resolve()
+      await React.act(async () => { retry.click() })
+      await engine.idle()
+      assert.equal(rerunId, third)
+      assert.equal(q.get(third).state, 'complete')
+      assert.equal(run, 4)
+      return
+    }
+    if (paused) {
+      if (scenario === 'pending') {
+        await findButton(/Stop$/)
+        for (let i = 0; i < 80 && !container.textContent?.includes('staged input changes'); i++) {
+          await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+        }
+        const restart = [...container.querySelectorAll('button')].find(el => /Run again with the current template/.test(el.textContent ?? ''))
+        assert.ok(restart?.disabled, container.textContent?.slice(-650))
+        assert.deepEqual(q.get(paused.id), paused)
+        assert.deepEqual(commands, [])
+        return
+      }
+      try {
+        if (otherBatchId) {
+          await click(/^History$/)
+          await findButton(/^Open Extraction of/)
+          const row = [...container.querySelectorAll('li')].find(item => /paused/i.test(item.textContent ?? ''))
+          const open = row?.querySelector<HTMLButtonElement>('button[aria-label^="Open Extraction of"]')
+          assert.ok(open, container.textContent?.slice(-650))
+          await React.act(async () => open.click())
+          await click(/^Back to chat$/)
+        }
+        await click(/Run again with the current template/)
+        await findButton(/^Confirm stop$/)
+        assert.deepEqual(q.get(paused.id), paused)
+        await click(/^Confirm stop$/)
+        await findButton(/^Pause$/)
+        assert.deepEqual(commands, ['admit'])
+        assert.equal(q.get(paused.id).state, 'stopped')
+        if (otherBatchId) {
+          assert.equal(rerunId, otherBatchId)
+          assert.equal(q.get(otherBatchId).state, 'running')
+          const newest = (await ws.call('state', { projectId })).jobs[0]!
+          assert.notEqual(newest.id, otherBatchId)
+          assert.equal(newest.state, 'queued')
+          assert.equal(newest.inputs.schemaRevisionId, replacementRevision)
+        } else {
+          assert.ok(rerunId)
+          assert.equal(q.get(rerunId).inputs.schemaRevisionId, replacementRevision)
+        }
+      } finally {
+        finishRerun.resolve()
+        await engine.idle()
+      }
+      return
+    }
+    await click(/^History$/)
+    await click(/^Open Extraction of/, true)
+    await findButton(/First title/i)
+    await click(/^Back to chat$/)
+    assert.equal(lastResult, first)
+    await click(/^Open results:/)
+    await findButton(/First title/i)
+    assert.equal(lastResult, first)
+    if (scenario === 'reprocess') {
+      assert.match(container.textContent ?? '', /earlier reading of the PDF/)
+      return
+    }
+    if (scenario === 'both-current') {
+      await click(/^Open latest$/)
+      await findButton(/Another title/i)
+      assert.equal(lastResult, second)
+      return
+    }
+    if (scenario === 'only-b-current') {
+      assert.ok(![...container.querySelectorAll('button')].some(el => el.textContent?.trim() === 'Open latest'))
+      await click(/^Back to chat$/)
+      await click(/^History$/)
+      await click(/^Open Extraction of/)
+      await findButton(/Another title/i)
+      assert.equal(lastResult, third)
+      return
+    }
+
+    assert.doesNotMatch(container.textContent ?? '', /Compare with previous run/)
+    try {
+      await click(/^Re-run extraction$/)
+      // Let the rail observe this run in progress, just as on the Web.
+      await findButton(/^Pause$/)
+    } finally {
+      finishRerun.resolve()
+      await engine.idle()
+    }
+    assert.ok(rerunId)
+    await click(/^Compare with previous run$/)
+    const swap = await findButton(/^Swap earlier and later runs$/)
+    const pair = [...swap.parentElement!.querySelectorAll('select')].map(select => select.value)
+    assert.deepEqual(pair, [first, rerunId])
+  })
+}
 
 test('Round 3 HIGH #1: pinSelectedTemplateId preserves pending newly created/imported template B before async refresh includes it', () => {
   const summaries = [

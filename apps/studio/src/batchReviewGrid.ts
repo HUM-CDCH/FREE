@@ -1,4 +1,5 @@
-import type { DurablePage } from 'extraction/durable-types'
+import type { DurablePage, ResultSchemaRevision } from 'extraction/durable-types'
+import { stableJson } from 'extraction/stable-json'
 import type { SchemaNode } from 'extraction/schema'
 import { reviewDraft, reviewRevision } from './durableReviewMachine'
 import { reviewState } from './durableRailModel'
@@ -9,7 +10,7 @@ export type GridAction = 'APPROVED' | 'EDITED' | 'REJECTED' | 'PENDING'
 
 /** One top-level field across the batch. A document field (`valueSource`) holds one value per document, shown once
  *  across its records. */
-export type GridColumn = { fieldId: string; name: string; document: boolean }
+export type GridColumn = { key: string; fieldId: string; name: string; document: boolean }
 
 /** One record of one member: its values by field. */
 export type GridRecord = { key: string; index: number; values: ReadonlyMap<string, GridValue> }
@@ -17,19 +18,53 @@ export type GridRecord = { key: string; index: number; values: ReadonlyMap<strin
 /** A member's latest results laid out for the grid: its document values and its records in reading order. */
 export type GridLayout = { document: ReadonlyMap<string, GridValue>; records: GridRecord[] }
 
-/** The pinned template's top-level fields in schema order, then any field only a saved value names (its own producing
- *  field), document fields first. */
+/** The same field ID can be renamed, retyped or moved to document scope by Change inputs.
+ * Group unchanged definitions across revisions, but never decide a value under another header. */
+export const gridFieldKey = (value: GridValue) => stableJson([value.fieldId, value.node])
+
+/** Use the pinned template for ordering and each saved definition for display. */
 export function gridColumns(pages: Iterable<DurablePage>, schemaNodes: readonly SchemaNode[]): GridColumn[] {
   const columns = new Map<string, GridColumn>()
-  for (const page of pages)
-    for (const value of page.values)
-      if (!columns.has(value.fieldId))
-        columns.set(value.fieldId, { fieldId: value.fieldId, name: value.node.name, document: Boolean(value.node.valueSource) })
-  const rank = (column: GridColumn) => {
-    const at = schemaNodes.findIndex((node) => node.id === column.fieldId || node.name === column.name)
-    return at < 0 ? schemaNodes.length : at
+  const variants = new Map<string, string[]>()
+  const revisions = new Map<string, Map<string, ResultSchemaRevision>>()
+  const families = new Map<string, Set<string>>()
+  for (const page of pages) {
+    const inputs = new Map((page.schemaRevisions ?? []).map(r => [r.schemaRevisionId, r]))
+    for (const value of page.values) {
+      const key = gridFieldKey(value)
+      const name = value.node.name
+      if (!columns.has(key)) {
+        columns.set(key, { key, fieldId: value.fieldId, name, document: Boolean(value.node.valueSource) })
+        if (!variants.has(name)) variants.set(name, [])
+        variants.get(name)!.push(key)
+        revisions.set(key, new Map())
+        if (!families.has(name)) families.set(name, new Set())
+      }
+      const input = inputs.get(value.schemaRevisionId)
+      if (input) {
+        revisions.get(key)!.set(input.schemaRevisionId, input)
+        families.get(name)!.add(input.extractionSchemaId)
+      }
+    }
   }
+  const ids = new Map(schemaNodes.map((node, i) => [node.id, i]))
+  const names = new Map(schemaNodes.map((node, i) => [node.name, i]))
+  const usedNames = new Set(variants.keys())
+  const rank = (column: GridColumn) => ids.get(column.fieldId) ?? names.get(column.name) ?? schemaNodes.length
   return [...columns.values()].sort((a, b) => Number(b.document) - Number(a.document) || rank(a) - rank(b))
+    .map(column => {
+      const sameName = variants.get(column.name)!
+      if (sameName.length === 1) return column
+      const versions = [...revisions.get(column.key)!.values()].sort((a, b) => a.revisionNumber - b.revisionNumber)
+      const showTemplate = families.get(column.name)!.size > 1
+      const label = versions.map(r => (showTemplate ? r.name + ' ' : '') + 'v' + r.revisionNumber).join(', ')
+      const base = column.name + ' · ' + (label || 'variant ' + (sameName.indexOf(column.key) + 1))
+      // Template names can repeat and a real field may already be called e.g. “Date · v1”.
+      let name = base, index = 2
+      while (usedNames.has(name)) name = base + ' (' + index++ + ')'
+      usedNames.add(name)
+      return { ...column, name }
+    })
 }
 
 /** A member's values grouped into its records (by the ordinal their path names) and its document values. */
@@ -37,14 +72,15 @@ export function gridLayout(page: DurablePage): GridLayout {
   const document = new Map<string, GridValue>()
   const records = new Map<string, { key: string; index: number; values: Map<string, GridValue> }>()
   for (const value of page.values) {
-    if (value.node.valueSource) { document.set(value.fieldId, value); continue }
+    const key = gridFieldKey(value)
+    if (value.node.valueSource) { document.set(key, value); continue }
     let record = records.get(value.recordId)
     if (!record) {
       const index = typeof value.path[1] === 'number' ? value.path[1] : records.size
       record = { key: value.recordId, index, values: new Map() }
       records.set(value.recordId, record)
     }
-    record.values.set(value.fieldId, value)
+    record.values.set(key, value)
   }
   return { document, records: [...records.values()].sort((a, b) => a.index - b.index) }
 }
@@ -69,9 +105,11 @@ export const bulkApprovable = (value: GridValue) => toCheck(value) && !value.dis
 /** A value the researcher has decided: approved, edited or rejected. */
 export const decided = (value: GridValue) => reviewable(value) && !toCheck(value)
 
-/** Every value of a layout, its document values included. */
-export const layoutValues = (layout: GridLayout): GridValue[] =>
-  [...layout.document.values(), ...layout.records.flatMap((record) => [...record.values.values()])]
+/** Keep the same keys for rendering and bulk decisions, including document values exactly once. */
+export function* layoutEntries(layout: GridLayout) {
+  yield* layout.document
+  for (const record of layout.records) yield* record.values
+}
 
 /** The correction a grid decision saves: the same body the document's review saves (`durableReviewMachine`), bound to
  *  the value's latest revision so a concurrent decision reports a conflict instead of being overwritten. Setting a

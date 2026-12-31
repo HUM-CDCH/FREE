@@ -1,4 +1,4 @@
-import { refuseUnsupportedCalculations } from './calculation-compatibility.js'
+import { refuseUnusableTemplate } from './calculation-compatibility.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
@@ -136,13 +136,39 @@ test('historical Article selections without row_blocks replay without injecting 
   }
 })
 
+test('admission checks incomplete and ambiguous saved drafts even with the default reader', () => {
+  const title = { id: 'a', name: 'title', type: 'string' }
+  const group = { id: 'g', name: 'info', type: 'object', children: [] }
+  for (const strategy of ['ARTICLE', 'CATALOG'] as const) {
+    const method = activeMethod(null, {}, strategy)
+    const admit = (schemaNodes: unknown[]) => refuseUnusableTemplate(method, { recordDescription: 'Report', schemaNodes })
+    const item = { ...title, name: '_item_text' }
+    const items = [{ ...group, type: 'array', children: [item] }]
+    if (strategy === 'CATALOG') assert.throws(() => admit(items), /_item_text/)
+    else assert.doesNotThrow(() => admit(items))
+    assert.doesNotThrow(() => admit([{ ...group, children: [item] }]))
+    assert.throws(() => admit([]), /at least one field/)
+    assert.throws(() => admit([title, group]), { code: 'invalid_schema_revision', message: /each group/ })
+    assert.throws(() => admit([title, { ...title, name: 'other' }]), /unique/)
+    assert.throws(() => admit([title, { ...title, id: 'b' }]), /different name/)
+    assert.throws(() => admit([{ ...title, name: '_description' }]), /reserved/)
+    assert.doesNotThrow(() => admit([title, { ...group, children: [{ ...title, id: 'b' }] }]))
+  }
+})
+
 test('only an Article source reader admits a declared calculation', () => {
   const schema = { recordDescription: 'Report', schemaNodes: [
     { id: 'delta', name: 'delta', type: 'integer', evidencePolicy: 'derived', calculation: 'difference' },
   ] }
-  assert.doesNotThrow(() => refuseUnsupportedCalculations(activeMethod(null, {}, 'ARTICLE'), schema))
+  const method = activeMethod(null, {}, 'ARTICLE')
+  assert.doesNotThrow(() => refuseUnusableTemplate(method, schema))
+  if (!('article' in method.settings)) assert.fail('Expected Article settings')
+  const legacy = { article: { ...method.settings.article, reading: 'source_batch' as const } }
+  assert.doesNotThrow(() => refuseUnusableTemplate({ ...method, settings: legacy }, schema))
   for (const method of [activeMethod(null, {}, 'CATALOG'), activeMethod(null, { article: EXPLORE }, 'ARTICLE')])
-    assert.throws(() => refuseUnsupportedCalculations(method, schema), /Declared calculations require full-source Article/)
+    assert.throws(() => refuseUnusableTemplate(method, schema), {
+      code: 'invalid_extraction_method', message: /one record per document.*Full source, Plain text and Source labels/,
+    })
 })
 
 test('retired methods are refused instead of replayed or shown as not recorded', () => {

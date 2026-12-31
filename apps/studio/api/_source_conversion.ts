@@ -123,8 +123,10 @@ export async function withKeiChild<T>(ports: SourceConversionPorts, child: strin
 
 /** Removes a staged file once the outcome is decided. One that cannot be removed is left to garbage collection (the
  *  workflow is terminal) rather than turning that outcome into a failure. */
-export function removeStaged(ports: SourceConversionPorts, source: string): Promise<void> {
-  return ports.steps.step('removeStagedSource', () => removeStagedSource(ports.inboxRoot, source)).catch((error: unknown) => {
+export function removeStaged(ports: SourceConversionPorts, source: string, options?: { keepForRetry: boolean }): Promise<void> {
+  return ports.steps.step('removeStagedSource', async () => {
+    if (!options?.keepForRetry) await removeStagedSource(ports.inboxRoot, source)
+  }).catch((error: unknown) => {
     if (isWorkflowCancellation(error)) throw error
     console.warn(`Could not remove staged Source Document ${source}; garbage collection will.`)
   })

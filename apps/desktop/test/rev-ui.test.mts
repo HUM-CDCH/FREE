@@ -17,6 +17,7 @@ import {
 import { DurableApiProvider } from '../../studio/src/DurableApiProvider'
 import type { DurableState } from '../../studio/src/durableExtractionApi'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
+import type { CompareEvidenceDispatchDeps, CompareSourceState } from '../ui/App.tsx'
 import type { DisplayedCutInfo, ReviewFlushHandle } from '../ui/Review.tsx'
 
 // tsx uses classic JSX when transpiling Studio primitives outside Vite's react-jsx pipeline.
@@ -1075,6 +1076,15 @@ test('P2 Round 1 regressions (#3, #5, #14, #15, #16): pendingSelection resume gu
   assert.equal(afterHistoricalLoaded.parsedDocument, historicalDoc)
   assert.equal(afterHistoricalLoaded.markdown, 'Historical R1 Markdown')
   assert.ok(afterHistoricalLoaded.historicalBanner)
+  for (const view of ['chat', 'history', 'schema'] as const) {
+    const inspected = resolveViewerSource({
+      view, currentSourceId: 'src-rev-2', displayedPdfId: 'src-rev-1', shownJobId: JOB_1,
+      baseSource: { id: 'src-rev-2', source: { document: currentDoc, markdown: 'Current R2 Markdown' } },
+      pinnedSource: { extractionId: JOB_1, source: { document: historicalDoc, markdown: 'Historical R1 Markdown' } },
+      compareSource: null,
+    })
+    assert.deepEqual(inspected, afterHistoricalLoaded)
+  }
 
   // #15: Compare switches Markdown + PDF to the historical source revision AND aborts an in-flight historical fetch before taking the current-source fast path.
   let activeCompareSource: { extractionId: string; sourceRevisionId: string | null; source: { document: ParsedDocument; markdown: string } } | null = null
@@ -1084,7 +1094,8 @@ test('P2 Round 1 regressions (#3, #5, #14, #15, #16): pendingSelection resume gu
   let abortedSignals = 0
 
   const deps = {
-    getCurrentDocument: () => currentDoc,
+    getCurrentSource: () => ({ document: currentDoc, markdown: 'Current R2 Markdown' }),
+    getInspectedSourceId: () => 'src-rev-2',
     getCurrentSourceId: () => 'src-rev-2',
     getJobSourceRevisionId: (id: string) => (id === JOB_1 ? 'src-rev-1' : 'src-rev-2'),
     getCachedCompareSource: () => activeCompareSource,
@@ -1153,6 +1164,53 @@ test('P2 Round 1 regressions (#3, #5, #14, #15, #16): pendingSelection resume gu
   )
 })
 
+test('Compare opened from an earlier reading can show either source despite shared anchor IDs and late loads', async () => {
+  const earlier = { document: makeParsedDocument(), markdown: 'Earlier reading' }
+  const later = { document: makeParsedDocument(), markdown: 'Current reading' }
+  const load = Promise.withResolvers<typeof earlier>()
+  let override: CompareSourceState | null = null
+  const viewer = () => resolveViewerSource({
+    view: 'compare', currentSourceId: 'R2', displayedPdfId: 'R1', shownJobId: JOB_1,
+    baseSource: { id: 'R2', source: later },
+    pinnedSource: { extractionId: JOB_1, source: earlier },
+    compareSource: override,
+  })
+  const jumps: Array<string | null | undefined> = []
+  const deps: CompareEvidenceDispatchDeps = {
+    getCurrentSource: () => later,
+    getCurrentSourceId: () => 'R2',
+    getInspectedSourceId: () => 'R1',
+    getJobSourceRevisionId: id => id === JOB_1 ? 'R1' : 'R2',
+    getCachedCompareSource: () => override,
+    setCompareSource: next => { override = next },
+    onJump: (_anchor, _link, revision) => jumps.push(revision),
+    readPinnedSource: () => load.promise,
+    abortRef: { current: null },
+  }
+  const click = (id: string) => dispatchCompareEvidence(deps, 'bundled-anchor', undefined, undefined, {
+    extractionId: id, currentSource: id === JOB_2,
+  })
+  assert.equal(viewer().pdfId, 'R1')
+  click(JOB_1)
+  click(JOB_2)
+  load.resolve(earlier)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(jumps, ['R2'])
+  assert.equal(viewer().pdfId, 'R2')
+  assert.equal(viewer().markdown, later.markdown)
+  assert.equal(viewer().parsedDocument, later.document)
+  assert.equal(viewer().historicalBanner, null)
+  click(JOB_1)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(jumps, ['R2', 'R1'])
+  assert.equal(viewer().pdfId, 'R1')
+  assert.equal(viewer().markdown, earlier.markdown)
+  assert.equal(viewer().parsedDocument, earlier.document)
+  assert.ok(viewer().historicalBanner)
+  click(JOB_2)
+  assert.equal(viewer().pdfId, 'R2')
+})
+
 test('P2 Round 2 regressions (#6, #7, #15, #18): undefined currentSource safety, document-switch Compare isolation, History job preservation, and target token limits', async () => {
   const currentDoc = makeParsedDocument()
   const historicalDoc = {
@@ -1179,7 +1237,8 @@ test('P2 Round 2 regressions (#6, #7, #15, #18): undefined currentSource safety,
 
   const deps = {
     getCurrentDocumentId: () => currentDocId,
-    getCurrentDocument: () => currentDoc,
+    getCurrentSource: () => ({ document: currentDoc, markdown: 'Current R2 Markdown' }),
+    getInspectedSourceId: () => 'src-rev-2',
     getCurrentSourceId: () => 'src-rev-2',
     getJobSourceRevisionId: (id: string) => (id === JOB_1 ? 'src-rev-1' : 'src-rev-2'),
     getCachedCompareSource: () => activeCompareSource,
@@ -1218,7 +1277,8 @@ test('P2 Round 2 regressions (#6, #7, #15, #18): undefined currentSource safety,
   const histView = resolveViewSelection('history', { latestJobId: JOB_2, targetJobId: JOB_1 })
   assert.deepEqual(histView, { panel: 'history', jobId: JOB_1 })
   assert.equal(resolveInspectorView(histView.panel, histView.jobId ?? ''), 'history')
-  assert.equal(resolveInspectorView('chat', JOB_1), 'results')
+  assert.equal(resolveInspectorView(undefined, JOB_1), 'results')
+  assert.equal(resolveInspectorView('chat', JOB_1), 'chat')
   assert.equal(resolveInspectorView('compare', JOB_1), 'compare')
 
   // #18: desktopDurableApi.getTargetLimits exposes exact per-connection token limits.

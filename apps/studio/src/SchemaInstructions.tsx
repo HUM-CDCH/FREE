@@ -96,7 +96,9 @@ export function SchemaInstructionsDrawer({
       <div className="flex shrink-0 items-center gap-2 border-t border-line px-3.5 py-2">
         <input
           className="min-w-0 flex-1 bg-transparent font-sans text-xs text-ink outline-none placeholder:text-ink-faint"
-          placeholder={'Add a generation instruction (e.g. "Focus on names, dates, and locations")…'}
+          aria-label="Add a generation instruction"
+          placeholder="Add a generation instruction…"
+          title="For example, focus on names, dates, and locations."
           value={instructions.draft}
           onChange={(event) => instructions.setDraft(event.target.value)}
           onKeyDown={(event) => {

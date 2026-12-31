@@ -24,10 +24,10 @@ MODEL = "claude-test-1"
 def cli(tmp_path, monkeypatch):
     def configure(*, tools=("StructuredOutput",), mcp=(), blocks=None, compact=False, models=None,
                   usage=None, window=200000, result=None, structured=True, hang=False, stall=False,
-                  logged_in=True, emit_result=True):
+                  logged_in=True, emit_result=True, stream=None):
         script = tmp_path / "fake-claude"
         recorded = tmp_path / "invocation.json"
-        settings = dict(tools=list(tools), mcp=list(mcp), compact=compact, hang=hang, stall=stall,
+        settings = dict(stream=stream, tools=list(tools), mcp=list(mcp), compact=compact, hang=hang, stall=stall,
                         logged_in=logged_in, emit_result=emit_result, window=window, structured=structured,
                         blocks=blocks or [{"type": "thinking", "thinking": ""},
                                           {"type": "tool_use", "name": "StructuredOutput",
@@ -53,6 +53,11 @@ with open(RECORDED, 'w') as saved:
     json.dump({'arguments': sys.argv[1:], 'source': source, 'cwd': os.getcwd(), 'environment': dict(os.environ)}, saved)
 emit({'type': 'system', 'subtype': 'init', 'tools': settings['tools'], 'mcp_servers': settings['mcp'],
       'model': settings['models'][0]})
+if settings['stream']:
+    for _ in range(10):
+        emit({'type': 'stream_event', 'event': {'type': 'content_block_delta',
+              'delta': {'type': 'input_json_delta', 'partial_json': ' ' if settings['stream'] == 'active' else ''}}})
+        time.sleep(0.1)
 if settings['hang']:
     time.sleep(60)
 if settings['compact']:
@@ -141,6 +146,18 @@ def test_unverified_or_exceeded_budgets_and_failed_turns_are_refused(cli, settin
     cli(**settings)
     with pytest.raises(ModelOutputError):
         extract()
+
+
+def test_active_turn_can_outlive_the_timeout_without_a_preview(cli):
+    cli(stream="active")
+    reply = extract(ClaudeCodeChat(model=MODEL, timeout=0.6))
+    assert json.loads(reply.text)["identifier"] == "FREE-LOCAL-001"
+
+
+def test_empty_deltas_do_not_extend_a_turn(cli):
+    cli(stream="empty")
+    with pytest.raises(TimeoutError):
+        extract(ClaudeCodeChat(model=MODEL, timeout=0.6))
 
 
 def test_a_hung_child_is_terminated_within_the_call_deadline(cli):

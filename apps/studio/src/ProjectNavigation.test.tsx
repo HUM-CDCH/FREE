@@ -20,6 +20,7 @@ import {
   ProjectNavigationProvider,
   ProjectRoutes,
 } from './ProjectNavigation.tsx'
+import { browserNavigationDeps } from './projectNavigation'
 import { notifySchemaMutation } from './schemaRevisions'
 /** A project batch read (`latest=1`): with no Extraction run alone, each member is its document's newest. */
 const projectRead = <T extends { members: readonly { extractionId: string }[] }>(batchExtractions: readonly T[]) => ({
@@ -321,6 +322,29 @@ afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   history.replaceState(null, '', '/')
+})
+
+it('restores a blocked Back or Forward without creating a new history entry or prompting twice', () => {
+  const deps = browserNavigationDeps()
+  deps.push({ kind: 'project', projectContextId, tab: 'extractions' })
+  const editor = history.state
+  deps.push({ kind: 'root' })
+  const later = history.state
+  const go = vi.spyOn(history, 'go').mockImplementation(() => {})
+  const push = vi.spyOn(history, 'pushState')
+  const allow = vi.fn(() => false)
+  // Browser Back to the editor is allowed. A second Back tries to leave it.
+  history.replaceState(editor, '')
+  expect(deps.acceptTraversal!(() => true)).toBe(true)
+  for (const [destination, delta] of [[{ studioIndex: 0 }, 1], [later, -1]] as const) {
+    history.replaceState(destination, '')
+    expect(deps.acceptTraversal!(allow)).toBe(false)
+    expect(go).toHaveBeenLastCalledWith(delta)
+    history.replaceState(editor, '')
+    expect(deps.acceptTraversal!(allow)).toBe(false)
+  }
+  expect(allow).toHaveBeenCalledTimes(2)
+  expect(push).not.toHaveBeenCalled()
 })
 
 /** Serves the rail list, the routed branch, and the reopen read. */

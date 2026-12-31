@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ModelOperation } from '../shared/modelOperation.contract'
 import { deriveSchemaProposal, type DerivedProposal } from '../shared/schemaChanges'
 import { ApiRequestError, deleteModelOperation, listModelOperations } from './api'
@@ -40,13 +40,19 @@ const live = (operation: ModelOperation) => operation.status === 'QUEUED' || ope
 export function useModelOperationRecovery({
   schema, proposalReview, busy, appendMessage, onReopened, transport = webOperations, enabled = true,
 }: RecoveryOptions) {
-  // Hide a previous document's Stop buttons immediately, even before the next listing resolves.
+  // The controller survives template changes. Each visit gets a fresh listing,
+  // even when switching back to a template whose previous poll is still pending.
+  const readTemplate = () => schema.snapshot().extractionSchemaId
+  const extractionSchemaId = useSyncExternalStore(schema.subscribe, readTemplate, readTemplate)
+  // Closing a field or historical preview leaves both the chat and the template ID unchanged.
+  const readBusy = () => recoveryView(schema.snapshot(), busy).busy
+  const blocked = useSyncExternalStore(schema.subscribe, readBusy, readBusy)
+  const visit = useMemo(() => ({ schema, extractionSchemaId, transport }), [schema, extractionSchemaId, transport])
   const [listing, setListing] = useState<{
-    schema: SchemaEditorController
-    transport: ModelOperationTransport
+    visit: typeof visit
     running: readonly ModelOperation[]
   } | null>(null)
-  const running = enabled && listing?.schema === schema && listing.transport === transport ? listing.running : []
+  const running = enabled && listing?.visit === visit ? listing.running : []
   const latest = useRef({ proposalReview, busy, appendMessage, onReopened })
   useEffect(() => {
     latest.current = { proposalReview, busy, appendMessage, onReopened }
@@ -54,13 +60,13 @@ export function useModelOperationRecovery({
   /** Set by the recovery effect: acts on the operations that finished while the panel was busy. */
   const reconsider = useRef<(() => Promise<void>) | null>(null)
   useEffect(() => {
-    if (!busy) void reconsider.current?.()
-  }, [busy])
+    if (!blocked) void reconsider.current?.()
+  }, [blocked])
 
   useEffect(() => {
     if (!enabled) return
     const scope = schema.operationScope() // fixed at load: the operations this page found live in it
-    if (!scope) return
+    if (!scope || scope.extractionSchemaId !== visit.extractionSchemaId) return
     const abort = new AbortController()
     const watched = new Set<string>() // running at load; this tab acts on them when they settle
     const resent = new Set<string>()
@@ -86,7 +92,10 @@ export function useModelOperationRecovery({
       deferred = []
       if (plan.saveGeneration) {
         const generation = plan.saveGeneration
-        await schema.restoreGeneration(generation.template, generation.baseSchemaRevisionId, generation.sourceCoverage, generation.fieldDescriptions, generation.recordScope)
+        await schema.restoreGeneration(
+          generation.template, generation.baseSchemaRevisionId, generation.sourceCoverage, generation.fieldDescriptions,
+          generation.recordScope, base => transport.remove(generation.workflowId, base), generation.workflowId,
+        )
       } else if (plan.reopenProposal?.response?.status === 'proposed') {
         const snapshot = schema.snapshot()
         const original = snapshot.draft?.schemaNodes ?? []
@@ -116,6 +125,7 @@ export function useModelOperationRecovery({
         // The scope is gone (deleted, or never this account's): nothing to restore, now or later.
         if (error instanceof ApiRequestError && error.status === 404) {
           watched.clear()
+          deferred = []
           setListing(null)
           return
         }
@@ -129,10 +139,10 @@ export function useModelOperationRecovery({
         return
       }
       if (abort.signal.aborted) return
-      // On load every listed operation counts; afterwards only those that were running then. Operations this tab
-      // starts later follow the live path (generate() and the save coordinator). A watched operation the listing no
-      // longer returns (discarded elsewhere, or beyond the newest 20) is let go rather than polled forever.
-      const found = first ? listed : listed.filter((operation) => watched.has(operation.workflowId))
+      // Keep deferred completions in listing order while other operations run.
+      // A missing operation goes away. Once acted on, it cannot be restored by a later poll.
+      const found = first ? listed : listed.filter(operation =>
+        watched.has(operation.workflowId) || deferred.some(item => item.workflowId === operation.workflowId))
       if (first) {
         for (const operation of listed) if (live(operation)) watched.add(operation.workflowId)
       } else {
@@ -142,7 +152,7 @@ export function useModelOperationRecovery({
       const plan = await consider(found)
       if (abort.signal.aborted) return
       for (const operation of found) if (!live(operation)) watched.delete(operation.workflowId)
-      setListing({ schema, transport, running: plan.running.filter((operation) => watched.has(operation.workflowId)) })
+      setListing({ visit, running: plan.running.filter((operation) => watched.has(operation.workflowId)) })
       if (watched.size > 0) timer = setTimeout(() => void act(), POLL_MS)
     }
     void act()
@@ -151,7 +161,7 @@ export function useModelOperationRecovery({
       clearTimeout(timer)
       reconsider.current = null
     }
-  }, [enabled, schema, transport])
+  }, [enabled, schema, transport, visit])
 
   const stop = useCallback((workflowId: string) => {
     // The next poll sees a stopped operation and drops its row; a cancel Studio did not confirm is said, and the row

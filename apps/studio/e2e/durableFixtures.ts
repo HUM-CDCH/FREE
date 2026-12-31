@@ -1,13 +1,13 @@
 import { activeSettings } from 'extraction/extraction-method'
 import { createHash,randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
-import { canonicalPackageStore,pool,withPoolClientTransaction } from 'db'
+import { pool,withPoolClientTransaction } from 'db'
 import { packCanonicalPackage } from '../../../packages/db/src/artifact-store.js'
 import { initializeDurableExtraction } from 'extraction/durable'
 import type { DurableValue } from 'extraction/durable-contract'
 import { decodeParsedDocument,type ParsedDocument } from 'extraction/parsed-document'
 import type { SchemaNode } from 'extraction/schema'
-import type { InteractiveDocument } from './interactiveStack.js'
+import { fixturePackageStore, type InteractiveDocument } from './interactiveStack.js'
 
 /** Saved producer data in the guarded browser database, independent of processing. */
 export async function savedExtraction(fixture:InteractiveDocument,nodes:SchemaNode[],modelValues:unknown[],status:'QUEUED'|'RUNNING'|'PAUSED'|'FAILED'|'STOPPED'|'COMPLETED'='PAUSED',options:{provisional?:boolean;records?:unknown[][];schemaRevisionId?:string;extractionId?:string;intent?:'RUN'|'PAUSE'|'STOP';modelEvidence?:Readonly<Record<string,DurableValue['evidence']>>;empty?:boolean;disagreement?:Readonly<Record<string,NonNullable<DurableValue['disagreement']>>>;coverage?:Record<string,unknown>;finishedPublication?:boolean}={}) {
@@ -47,7 +47,7 @@ export async function savedBatchSource(fixture:InteractiveDocument,source:Parsed
   const hash=createHash('sha256').update(pdf).digest('hex')
   parsed.document.content_sha256=hash;parsed.document.source.original_filename=name;parsed.document.source.byte_size=pdf.length
   for(const anchor of parsed.evidence_index.anchors)anchor.content_sha256=hash
-  const descriptor=await canonicalPackageStore.save(packCanonicalPackage({pdf,document:decodeParsedDocument(parsed),markdown:'# Article fixture\n\n> Unit 7\n'}))
+  const descriptor=await fixturePackageStore().save(packCanonicalPackage({pdf,document:decodeParsedDocument(parsed),markdown:'# Article fixture\n\n> Unit 7\n'}))
   await pool.query(`INSERT INTO public."sourceDocument" (id,"projectContextId","contentSha256","mediaType","originalName") VALUES ($1,$2,$3,'application/pdf',$4)`,[documentId,fixture.projectContextId,hash,name])
   await pool.query(`INSERT INTO public."sourceRepresentationRevision" (id,"sourceDocumentId","revisionNumber","artifactReference","artifactSha256","contractVersion","preprocessId","parserName","parserVersion")
     VALUES ($1,$2,1,$3,$4,'parsed_document.v2',$5,'fixture','1')`,

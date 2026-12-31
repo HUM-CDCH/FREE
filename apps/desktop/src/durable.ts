@@ -1005,13 +1005,21 @@ export class DurableStore {
           prevAnswers = Object.create(null)
         }
         const nextAnswers: Record<string, string> = Object.create(null)
-        for (const [unitKey, answer] of Object.entries(packet.answers)) {
+        const attempts = packet.truncatedLeaves ? { ...packet.answers, ...packet.truncatedLeaves } : packet.answers
+        for (const [unitKey, answer] of Object.entries(attempts)) {
           const encoded = canonicalJson(answer)
-          nextAnswers[unitKey] = encoded
+          // A leaf dropped from reuse is a new call on explicit Retry, even at identical token counts.
+          if (Object.hasOwn(packet.answers, unitKey)) nextAnswers[unitKey] = encoded
           if (prevAnswers[unitKey] === encoded) continue
           capturedAttempts.add(cp.attempt)
+          const recovery = {
+            ...(answer.whitespaceLoop && { whitespaceLoop: answer.whitespaceLoop }),
+            ...(answer.terminalWhitespace && { whitespaceLoop: 'length' }),
+            ...(packet.answers['whitespace:' + unitKey]?.whitespaceLoop && { whitespaceRecovery: true }),
+          }
           const outputPayload = {
             text: answer.text,
+            ...recovery,
             inputTokens: answer.inputTokens,
             outputTokens: answer.outputTokens,
             ...(answer.finish ? { finish: answer.finish } : {}),
@@ -1040,6 +1048,7 @@ export class DurableStore {
             request: answer.request ?? null,
             outputDigest,
             output: {
+              ...recovery,
               inputTokens: answer.inputTokens,
               outputTokens: answer.outputTokens,
               ...(answer.finish ? { finish: answer.finish } : {}),

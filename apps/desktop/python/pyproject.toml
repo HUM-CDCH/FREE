@@ -16,10 +16,13 @@ dependencies = [
   "torch==2.14.0",
   "torchvision==0.29.0",
   "transformers==5.23.0",
+  "xgrammar==0.2.7",
 ]
 
 [tool.uv]
 package = false
+# The CPU reader compiles grammars only. Triton is used by GPU token masking.
+exclude-dependencies = ["triton"]
 environments = ["sys_platform == 'win32'", "sys_platform == 'linux'", "sys_platform == 'darwin'"]
 
 [tool.uv.sources]

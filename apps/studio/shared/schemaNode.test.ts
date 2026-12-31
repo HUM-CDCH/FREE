@@ -3,6 +3,7 @@ import policySchema from '../../parsing_service/tests/fixtures/contracts/evidenc
 import {
   duplicateFieldKeys,
   enumerateFieldPaths,
+  indexFieldPaths,
   nodesToTemplate,
   parseSchemaDefinition,
   parseSchemaNodes,
@@ -69,6 +70,36 @@ describe('SchemaNode conversion', () => {
     })
 
     expect(enumerateFieldPaths(nodes).map(({ key }) => key)).toEqual(['place', 'place.region'])
+  })
+
+  it('formats keys only for duplicate paths, including children of repeated groups', () => {
+    const group = (id: string): SchemaNode => ({
+      id, name: 'place.name', type: 'object',
+      children: [{ id: id + '-region', name: 'region', type: 'string' }],
+    })
+    const fields = enumerateFieldPaths([group('a'), group('b')])
+    const reads = fields.map(field => vi.spyOn(field, 'key', 'get'))
+
+    expect(duplicateFieldKeys(fields)).toEqual(['place\\.name', 'place\\.name.region'])
+    expect(reads.map(read => read.mock.calls.length)).toEqual([0, 0, 1, 1])
+  })
+
+  it('looks up unique IDs without guessing across repeated groups or literal dots', () => {
+    const group = (id: string, child: string): SchemaNode => ({
+      id, name: 'place', type: 'object',
+      children: [{ id: id + '-child', name: child, type: 'string' }],
+    })
+    const fields = enumerateFieldPaths([
+      group('a', 'name'), group('b', 'name'), group('c', 'region'),
+      { id: 'flat', type: 'string', name: 'place.region' },
+    ])
+    const index = indexFieldPaths(fields)
+    expect(index.unique(['place'])).toBeUndefined()
+    expect(index.unique(['place', 'name'])).toBeUndefined()
+    expect(index.unique(['place', 'missing'])).toBeUndefined()
+    expect(index.unique(['place', 'region'])?.id).toBe('c-child')
+    expect(index.unique(['place.region'])?.id).toBe('flat')
+    expect(duplicateFieldKeys(fields)).toEqual(['place', 'place.name'])
   })
 
   it('reports duplicate opaque keys', () => {

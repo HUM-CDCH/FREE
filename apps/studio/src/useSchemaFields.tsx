@@ -93,6 +93,22 @@ type Fields = Pick<SchemaEditorController, 'inputHandle' | 'beginInput' | 'commi
   snapshot(): Pick<SchemaEditorSnapshot, 'draft' | 'input' | 'editingBlockedReason' | 'replacementVersion'>
 }
 
+/** Avoid repeating long ancestor names across thousands of destination options.
+ *  Show the complete path once, for the selected group. */
+function destinationLabel(path: readonly string[], index: number) {
+  let first = path.length - 1
+  let available = 256 - path[first]!.length
+  while (first > 0 && available >= 3 + path[first - 1]!.length) {
+    first--
+    available -= 3 + path[first]!.length
+  }
+  if (first === 0 && available >= 0) return { label: path.join(' / '), fullPath: undefined }
+  const suffix = available < 0
+    ? path[first]!.slice(-256).replace(/^[\uDC00-\uDFFF]/u, '')
+    : path.slice(first).join(' / ')
+  return { label: `Group ${index + 1} · …${suffix}`, fullPath: path }
+}
+
 export function useSchemaFields({
   schema, nodes, editorReadOnly = false, proposalReview, revealed, view = 'fields',
 }: {
@@ -449,7 +465,11 @@ export function useSchemaFields({
     )
   }
 
-  const destinations = moving ? [{ id: null, label: 'Root', children: nodes }, ...enumerateFieldPaths(nodes).filter(field => field.node.children !== undefined).map(field => ({ id: field.id, label: field.path.join(' / '), children: field.node.children! }))] : []
+  const destinations = moving ? [
+    { id: null, label: 'Root', fullPath: undefined, children: nodes },
+    ...enumerateFieldPaths(nodes).filter(field => field.node.children !== undefined)
+      .map((field, index) => ({ id: field.id, ...destinationLabel(field.path, index), children: field.node.children! })),
+  ] : []
   const destination = destinations.find(item => item.id === moveParent)
   const selectedMove = moving && moving.epoch === snap.replacementVersion && destination
     ? moveSchemaNodes(nodes, moving, { type: 'slot', parentId: moveParent, index: moveIndex }, 0, 0) : null
@@ -463,6 +483,7 @@ export function useSchemaFields({
           {destinations.map(item => <option key={item.id ?? 'root'} value={item.id ?? ''}>{item.label}</option>)}
         </select>
         </label>
+        {destination?.fullPath && <p className="max-h-24 overflow-auto [overflow-wrap:anywhere]">{destination.fullPath.join(' / ')}</p>}
         <label htmlFor={movePositionId} className="flex min-w-0 flex-col gap-1 font-semibold">Insertion position
         <select id={movePositionId} className="min-h-9 w-full min-w-0 rounded-md border border-line-strong bg-surface px-2 font-normal outline-none focus-visible:border-accent" value={moveIndex} onChange={event => setMoveIndex(Number(event.target.value))}>
           {Array.from({ length: (destination?.children.length ?? 0) + 1 }, (_, index) => <option key={index} value={index}>{destination?.children[index] ? `Before ${destination.children[index]!.name}` : 'End'}</option>)}

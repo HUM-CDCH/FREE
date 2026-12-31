@@ -2,8 +2,8 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Reac
 import type { SchemaNode } from 'extraction/schema'
 import { byMostMissing, supersededMember, type BatchExtraction, type BatchExtractionMember } from '../../shared/batchExtraction.contract'
 import {
-  bulkApprovable, decided, fillable, filledIn, finalizable, gridColumns, gridLayout, layoutValues, reviewable,
-  type GridAction, type GridColumn, type GridLayout, type GridRecord, type GridValue,
+  bulkApprovable, decided, fillable, filledIn, finalizable, gridColumns, gridLayout, layoutEntries, reviewable,
+  type GridAction, type GridLayout, type GridRecord, type GridValue,
 } from '../batchReviewGrid'
 import { durableRailRow } from '../durableRailModel'
 import { reviewedValueSummary, rowText, stateLabel } from '../reviewVocabulary'
@@ -181,8 +181,8 @@ function gridRows(batch: BatchExtraction, members: ReadonlyMap<string, MemberGri
 }
 
 /**
- * The batch's review grid: each completed member's latest saved values, one row per record and one column per
- * top-level field. A decision saves at once as a correction of that value, as in the document's review; bulk Approve
+ * The batch's review grid: each reviewable member's latest saved values, one row per record and one column per
+ * distinct top-level field definition. A decision saves at once as a correction of that value, as in the document's review; bulk Approve
  * decides only values still To check with one reading. Each document's review is saved on its own row: finalizing
  * names that member's shown results and Decision Version.
  */
@@ -196,12 +196,12 @@ export default function BatchReviewGrid({ batch, schemaNodes, documentName, onBa
   onOpenMember(sourceDocumentId: string, extractionId?: string): void
   /** Opens comparison between this superseded member and its document's newer run. */
   onCompareSuperseded?(sourceDocumentId: string, extractionId: string): void
+  /** The current review was saved or invalidated. Refresh the parent batch. */
   onFinalized?(): void
   /** The Extraction each of the project's documents shows (its newest); null when the server does not say. */
   newest?: ReadonlySet<string> | null
 }) {
-  // A member whose document was run again since: only that newer run is reviewed (in its document and the chat), so
-  // here it is said and not reviewed.
+  // A later run is available for comparison. Decisions still target this batch’s member.
   const superseded = useMemo(() => new Set(batch.members.filter((member) => supersededMember(member, newest))
     .map((member) => member.extractionId)), [batch.members, newest])
   const grid = useBatchReviewGrid(batch, onFinalized)
@@ -211,32 +211,37 @@ export default function BatchReviewGrid({ batch, schemaNodes, documentName, onBa
   const [openCell, setOpenCell] = useState<string | null>(null)
   const [editingCell, setEditingCell] = useState<string | null>(null)
   const [filter, setFilter] = useState<'all' | 'needs-review'>('all')
-  const columns = gridColumns(grid.pages, schemaNodes)
+  const columns = useMemo(() => gridColumns(grid.pages, schemaNodes), [grid.pages, schemaNodes])
+  const allRows = useMemo(() => gridRows(batch, grid.members), [batch, grid.members])
 
   const ready = [...grid.members].flatMap(([id, state]) => state.status === 'ready' ? [[id, state] as const] : [])
   const loading = [...grid.members.values()].some((state) => state.status === 'loading')
   const busy = ready.some(([, state]) => state.saving) || editingCell !== null
-  const open = (state: Extract<MemberGridState, { status: 'ready' }>) => !state.saving
-  const approvable = (predicate: (value: GridValue) => boolean): GridDecision[] =>
-    ready.flatMap(([id, state]) => open(state)
-      ? layoutValues(gridLayout(state.page)).filter((value) => bulkApprovable(value) && predicate(value))
-        .map((value) => ({ extractionId: id, value, action: 'APPROVED' as const }))
-      : [])
-  const remaining = approvable(() => true)
+  const remaining: GridDecision[] = []
+  const byColumn = new Map<string, GridDecision[]>()
+  for (const row of allRows) {
+    if (row.kind !== 'values' || !row.first || row.state.saving) continue
+    for (const [key, value] of layoutEntries(row.layout)) {
+      if (!bulkApprovable(value)) continue
+      const decision = { extractionId: row.member.extractionId, value, action: 'APPROVED' as const }
+      remaining.push(decision)
+      if (!byColumn.has(key)) byColumn.set(key, [])
+      byColumn.get(key)!.push(decision)
+    }
+  }
   const toCheckCount = ready.reduce((total, [, state]) => total + state.page.reviewCounts.toCheck, 0)
-  const reviewed = batch.members.filter((member) => member.currentReview !== null).length
+  const isReviewed = (member: BatchExtractionMember) => {
+    const state = grid.members.get(member.extractionId)
+    return state?.status === 'ready' ? reviewState(state.page) === 'reviewed' : member.currentReview !== null
+  }
+  const reviewed = batch.members.filter(isReviewed).length
   const outside = batch.members.filter((member) => !gridMember(member)).length
   const needsReview = (row: Row) => row.kind === 'values' ? reviewState(row.state.page) !== 'reviewed'
-    : row.member.currentReview === null
-  const rows = gridRows(batch, grid.members).filter((row) => filter === 'all' || needsReview(row))
-  const needsReviewCount = batch.members.filter((member) => {
-    const state = grid.members.get(member.extractionId)
-    return state?.status === 'ready' ? reviewState(state.page) !== 'reviewed'
-      : gridMember(member) && member.currentReview === null
-  }).length
+    : gridMember(row.member) && row.member.currentReview === null
+  const rows = allRows.filter((row) => filter === 'all' || needsReview(row))
+  const needsReviewCount = batch.members.filter(member => gridMember(member) && !isReviewed(member)).length
 
   const decide = (decisions: GridDecision[]) => { setOpenCell(null); setEditingCell(null); if (decisions.length) void grid.decide(decisions) }
-  const columnValues = (column: GridColumn) => approvable((value) => value.fieldId === column.fieldId)
 
   return (
     <div className="flex flex-col gap-4">
@@ -249,7 +254,7 @@ export default function BatchReviewGrid({ batch, schemaNodes, documentName, onBa
             <p className="min-w-0 text-[11px] text-ink-faint" role="status" aria-atomic="true">
               {batch.members.length} Source Document{batch.members.length === 1 ? '' : 's'} · {reviewed} reviewed
               {' · '}{loading ? 'Loading values…' : `${toCheckCount} value${toCheckCount === 1 ? '' : 's'} to check`}
-              {outside > 0 && ` · ${outside} not in the grid while running, without saved values, or run again since`}
+              {outside > 0 && ` · ${outside} not in the grid while running or without saved values`}
             </p>
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -287,9 +292,9 @@ export default function BatchReviewGrid({ batch, schemaNodes, documentName, onBa
               <tr>
                 <th className="sticky left-0 top-0 z-20 min-w-[14rem] border-b border-r border-line bg-surface px-3 py-2 text-left font-semibold text-ink-muted">Documents</th>
                 {columns.map((column) => {
-                  const pending = columnValues(column)
+                  const pending = byColumn.get(column.key) ?? []
                   return (
-                    <th key={column.fieldId} className="group sticky top-0 z-10 min-w-[10rem] border-b border-line bg-surface px-3 py-2 text-left font-semibold text-ink-muted">
+                    <th key={column.key} className="group sticky top-0 z-10 min-w-[10rem] border-b border-line bg-surface px-3 py-2 text-left font-semibold text-ink-muted">
                       <span className="flex min-w-0 max-w-[16rem] items-center gap-1">
                         <span className="min-w-0 truncate" title={column.document ? `${column.name} (one per document)` : column.name}>{column.name}</span>
                         <BulkBadge tone="approve" label={`Approve ${pending.length} to check in ${column.name}`} count={busy ? 0 : pending.length}
@@ -370,10 +375,10 @@ export default function BatchReviewGrid({ batch, schemaNodes, documentName, onBa
                     </td>
                     {columns.map((column) => {
                       if (column.document && !row.first) return null
-                      const value = column.document ? layout.document.get(column.fieldId) : record.values.get(column.fieldId)
-                      const cellKey = `${id}#${value?.id ?? column.fieldId}`
+                      const value = column.document ? layout.document.get(column.key) : record.values.get(column.key)
+                      const cellKey = `${id}#${value?.id ?? column.key}`
                       return (
-                        <td key={column.fieldId} rowSpan={column.document ? row.span : undefined} className="max-w-[16rem] align-top">
+                        <td key={column.key} rowSpan={column.document ? row.span : undefined} className="max-w-[16rem] align-top">
                           {value ? (
                             <GridCell value={value} open={openCell === cellKey} editing={editingCell === cellKey}
                               locked={state.saving || (editingCell !== null && editingCell !== cellKey)}

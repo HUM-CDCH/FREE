@@ -109,6 +109,19 @@ describe('durable Extraction admission', () => {
     expect(onInProgress).toHaveBeenCalledOnce()
   })
 
+  it.each(['invalid_schema_revision', 'invalid_extraction_method'])('shows %s without polling or reloading the template', async code => {
+    const message = 'Choose a compatible template before running.'
+    const { reads } = server({ post: () => Response.json({ error: { code, message } }, { status: 422 }) })
+    const onPinsInvalid = vi.fn()
+    const { result, onError, onMethodChanged } = render({ onPinsInvalid })
+    await act(async () => { await result.current.runExtraction(method, target) })
+    expect(onError).toHaveBeenCalledExactlyOnceWith(message)
+    expect(onPinsInvalid).not.toHaveBeenCalled()
+    expect(onMethodChanged).not.toHaveBeenCalled()
+    expect(reads).toEqual([])
+    expect(result.current.canRun).toBe(true)
+  })
+
   it('invokes onPinsInvalid on 409 invalid_extraction_pins without calling onError, and falls back to onError when omitted', async () => {
     server({
       post: () =>

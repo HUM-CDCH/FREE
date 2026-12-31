@@ -1,4 +1,4 @@
-import type { NavigableRoute, ProjectResource } from '../../studio/src/projectNavigation'
+import type { DocumentCompareRoute, NavigableRoute, ProjectResource } from '../../studio/src/projectNavigation'
 import type { InspectorView } from './Inspector.tsx'
 
 export const MAX_ROUTE_HISTORY = 100
@@ -39,6 +39,7 @@ export function sameNavigableRoute(a: NavigableRoute, b: NavigableRoute): boolea
       a.projectContextId === b.projectContextId
       && a.sourceDocumentId === b.sourceDocumentId
       && (a.extractionId ?? null) === (b.extractionId ?? null)
+      && Boolean(a.fromSchemaBuilder) === Boolean(b.fromSchemaBuilder)
       && (a.fromBatchExtractionId ?? null) === (b.fromBatchExtractionId ?? null)
       && (a.fromBatchCompare?.baselineBatchId ?? null) === (b.fromBatchCompare?.baselineBatchId ?? null)
       && (a.fromBatchCompare?.targetBatchId ?? null) === (b.fromBatchCompare?.targetBatchId ?? null)
@@ -49,8 +50,36 @@ export function sameNavigableRoute(a: NavigableRoute, b: NavigableRoute): boolea
   return false
 }
 
+/** An admission and a subsequent explicit Open results visit the same place. */
+export function resolveInspectorView(panel: InspectorView | undefined, jobId: string): InspectorView {
+  return panel ?? (jobId ? 'results' : 'chat')
+}
+
+function panelFor({ route, panel }: DesktopRouteEntry) {
+  if (route.kind !== 'document') return panel
+  return route.compare ? 'compare' : resolveInspectorView(panel, route.extractionId ?? '')
+}
+
 export function sameRouteEntry(a: DesktopRouteEntry, b: DesktopRouteEntry): boolean {
-  return sameNavigableRoute(a.route, b.route) && (a.panel ?? null) === (b.panel ?? null)
+  return sameNavigableRoute(a.route, b.route) && panelFor(a) === panelFor(b)
+}
+
+/** A panel switch on the same PDF keeps the way back to its batch. */
+export function retainDocumentOrigin(current: NavigableRoute, next: NavigableRoute): NavigableRoute {
+  if (current.kind !== 'document' || next.kind !== 'document' ||
+      current.projectContextId !== next.projectContextId || current.sourceDocumentId !== next.sourceDocumentId) return next
+  return {
+    ...(current.fromBatchExtractionId && { fromBatchExtractionId: current.fromBatchExtractionId }),
+    ...(current.fromBatchCompare && { fromBatchCompare: current.fromBatchCompare }),
+    ...(current.fromSchemaBuilder && { fromSchemaBuilder: true }),
+    ...next,
+  }
+}
+
+/** An asynchronous comparison load can finish after the document has changed. */
+export function rememberComparison(state: RouteHistoryState, expected: DesktopRouteEntry, compare: DocumentCompareRoute) {
+  if (currentRouteEntry(state) !== expected || expected.route.kind !== 'document' || panelFor(expected) !== 'compare') return state
+  return pushRoute(state, { ...expected, route: { ...expected.route, compare } }, true)
 }
 
 export function currentRouteEntry(state: RouteHistoryState): DesktopRouteEntry {

@@ -266,6 +266,7 @@ function makeMockDurableApi(overrides: Partial<DurableApi> = {}): DurableApi {
 function makeMockBatchApi(overrides: Partial<BatchApi> = {}): BatchApi {
   const batch = makeBatch()
   return {
+    readBatchHistory: vi.fn(async () => []),
     listProjectExtractions: vi.fn(async () => ({
       batchExtractions: [batch],
       latestExtractions: [],
@@ -440,6 +441,7 @@ describe('BatchApi and ProjectApi fail-closed Desktop guards', () => {
     expect(() => getDefaultProjectApi()).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
 
     expect(() => defaultHttpBatchApi.listProjectExtractions(PROJECT_ID)).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+    expect(() => defaultHttpBatchApi.readBatchHistory(PROJECT_ID, { batchExtractionId: PROJECT_ID })).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
     expect(() =>
       defaultHttpBatchApi.openBatchExtraction({
         projectContextId: PROJECT_ID,
@@ -467,7 +469,7 @@ describe('BatchApi and ProjectApi fail-closed Desktop guards', () => {
     await expect(defaultHttpBatchApi.readSavedMethod()).rejects.toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
     expect(() => defaultHttpBatchApi.subscribeSavedMethod?.(() => {})).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
     expect(() => defaultHttpBatchApi.listSchemaSuggestions(PROJECT_ID)).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
-    expect(() => defaultHttpBatchApi.createSchemaSuggestion(PROJECT_ID, [DOC_A_ID])).toThrow(
+    expect(() => defaultHttpBatchApi.createSchemaSuggestion(PROJECT_ID, [DOC_A_ID], 'displayed routes')).toThrow(
       DESKTOP_HTTP_FORBIDDEN_ERROR,
     )
     expect(() => defaultHttpBatchApi.applySchemaSuggestion(PROJECT_ID, 'sug-1')).toThrow(
@@ -476,7 +478,7 @@ describe('BatchApi and ProjectApi fail-closed Desktop guards', () => {
     expect(() => defaultHttpBatchApi.stopSchemaSuggestion(PROJECT_ID, 'sug-1')).toThrow(
       DESKTOP_HTTP_FORBIDDEN_ERROR,
     )
-    expect(() => defaultHttpBatchApi.retrySchemaSuggestion(PROJECT_ID, 'sug-1', 1)).toThrow(
+    expect(() => defaultHttpBatchApi.retrySchemaSuggestion(PROJECT_ID, 'sug-1', 1, 'displayed routes')).toThrow(
       DESKTOP_HTTP_FORBIDDEN_ERROR,
     )
     await expect(

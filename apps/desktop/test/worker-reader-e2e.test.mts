@@ -689,6 +689,112 @@ function answerCatalogBySchema(
   return JSON.stringify({ title: matched })
 }
 
+for (const mode of ['stream', 'length', 'retry', 'second-loop'] as const) {
+  test('E2E: vLLM ' + mode + ' loop checkpoints one bounded recovery with the original guidance', async t => {
+    if (!existsSync(pythonExe)) return t.skip('Parsing service venv unavailable')
+    const runDir = mkdtempSync(join(tmpdir(), 'free-loop-'))
+    t.after(() => rmSync(runDir, { recursive: true, force: true }))
+    const { gen, sourceSha256, digest } = buildMultiPageRunDir(runDir, { 1: ['Entry 1: Alpha artifact'] }, 'catalog.pdf')
+    const db = new DatabaseSync(':memory:')
+    t.after(() => db.close())
+    migrate(db)
+    const q = new Queue(db)
+    new Reviews(q)
+    const store = new DurableStore(q)
+    const source = {
+      id: randomUUID(), documentId: randomUUID(), projectId: randomUUID(), sha256: sourceSha256,
+      name: 'catalog.pdf', generation: gen, digest, info: { incompletePages: [] }, runDir, pdf: '',
+    }
+    const target = {
+      id: randomUUID(), provider: 'vllm' as const, model: 'test-model', baseUrl: 'http://127.0.0.1:1/v1',
+      contextTokens: 32768, maxTokens: 1024, credential: 'none' as const,
+    }
+    const config = { ...target, providerId: target.provider, id: target.model }
+    const title = { id: 'f-title', name: 'title', type: 'string' as const }
+    const { id } = q.admit(randomUUID(), {
+      projectId: source.projectId, sourceRevisionId: source.id, schemaRevisionId: randomUUID(), selectionId: randomUUID(),
+      strategy: 'CATALOG', generation: gen, sourceSha256, sourceDigest: digest, sourceName: source.name, incompletePages: [],
+      model: target.model, target, replayKeyVersion: 3, catalogConcurrency: 1,
+      schema: { recordScope: 'records', recordDescription: 'Museum catalog entries', schemaNodes: [title] },
+      options: { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } },
+    })
+    const requests: any[] = []
+    let stage = '', content = '', pause: () => void
+    let guidance = [{ id: 'corr', included: true, candidate: { id: 'example', fieldId: title.id, node: title,
+      meaning: fieldMeaning(title), value: 'Earlier example', grounded: false } }]
+    const usage = { prompt_tokens: 90, completion_tokens: 22 }
+    t.mock.method(globalThis, 'fetch', async (_url, init) => {
+      const body = JSON.parse(init.body)
+      if (stage === 'entry') {
+        requests.push(body)
+        if ((mode === 'retry' || mode === 'second-loop') && requests.length === 2) {
+          const truncated = mode === 'retry' ? '{' : '{               '
+          return Response.json({ choices: [{ message: { content: truncated }, finish_reason: 'length' }], usage })
+        }
+        if (requests.length === 1) {
+          guidance = []
+          if (mode === 'stream') {
+            pause()
+            const event = JSON.stringify({ choices: [{ index: 0, delta: { content: ' '.repeat(256) } }] })
+            return new Response('data: ' + event + '\n\n', { headers: { 'content-type': 'text/event-stream' } })
+          }
+          return Response.json({ choices: [{ message: { content: '{       ' }, finish_reason: 'length' }], usage })
+        }
+      }
+      return Response.json({ choices: [{ message: { content }, finish_reason: 'stop' }], usage })
+    })
+    const run = async () => {
+      const handle = start(q, q.claim()!, source, async () => async (request, signal) => {
+        stage = request.stage
+        content = answerCatalogBySchema(request.schema!, request.user, { 'Entry 1:': 'Alpha artifact' }, '')
+        return complete(config, request, signal)
+      }, spawnRealReader(), validator(source, q), {
+        loadGuidance: async () => guidance,
+        tokenize: async () => ({ context: 32768, count: 90, fingerprint: 'f'.repeat(64) }),
+      })
+      pause = () => { q.command(id, 'PAUSE'); handle.control('PAUSE') }
+      await handle.finished
+    }
+    await run()
+    if (mode === 'stream') {
+      assert.equal(q.get(id).state, 'paused', q.get(id).error ?? undefined)
+      assert.equal(requests.length, 1)
+      assert.deepEqual(q.unknown(id), [])
+      assert.ok(Object.values(q.latest(id)!.answers).some(a => a.whitespaceLoop === 'stream'))
+      q.resume(id)
+      await run()
+    }
+    if (mode === 'retry' || mode === 'second-loop') {
+      assert.equal(q.get(id).state, 'failed')
+      assert.equal(requests.length, 2, 'bounded truncation must not trigger another automatic retry')
+      const records = store.history(id).captures.filter(c => c.descriptor.stage === 'entry')
+      assert.equal(records.length, 2)
+      assert.deepEqual(records[1].output, { whitespaceRecovery: true, inputTokens: 90, outputTokens: 22, finish: 'length',
+        ...(mode === 'second-loop' && { whitespaceLoop: 'length' }) })
+      assert.deepEqual(q.unknown(id), [])
+      q.resume(id)
+      await run()
+      assert.deepEqual(requests[2], requests[1])
+    }
+    assert.equal(q.get(id).state, 'complete', q.get(id).error ?? undefined)
+    assert.equal(requests.length, mode === 'retry' || mode === 'second-loop' ? 3 : 2)
+    assert.ok(requests[0].response_format)
+    assert.match(requests[0].messages[0].content, /Earlier example/)
+    assert.equal(requests[1].response_format, undefined)
+    assert.match(requests[1].structured_outputs.grammar, /root.*::=/)
+    assert.equal(requests[1].max_tokens, requests[0].max_tokens)
+    assert.deepEqual(requests[1].messages, requests[0].messages)
+    assert.deepEqual(q.latest(id)!.snapshot.records, [{ title: 'Alpha artifact' }])
+    const events = store.history(id).captures.filter(c => c.descriptor.stage === 'entry')
+    assert.equal(events.length, requests.length)
+    assert.equal(events[0].inputDigest, events[1].inputDigest)
+    assert.deepEqual(events[0].request, events[1].request)
+    assert.deepEqual(events[0].output, { whitespaceLoop: mode === 'stream' ? 'stream' : 'length', finish: 'length',
+      inputTokens: mode === 'stream' ? null : 90, outputTokens: mode === 'stream' ? null : 22 })
+    assert.deepEqual(events.at(-1)!.output, { whitespaceRecovery: true, inputTokens: 90, outputTokens: 22 })
+  })
+}
+
 test('E2E: real dual-role (fields + reasoning) Node worker.ts + transport.ts complete() <-> real Python reader.py across two HTTP servers with replayKeyVersion 3 and single-role switch reuse', async (t) => {
   if (!existsSync(pythonExe)) {
     t.skip(`Parsing service Python venv not found at ${pythonExe}`)

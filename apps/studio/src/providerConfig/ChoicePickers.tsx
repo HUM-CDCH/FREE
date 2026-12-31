@@ -114,7 +114,7 @@ export function ListingPicker({
     <ModelPicker
       ariaLabel={ariaLabel}
       value={value}
-      groups={[{ key: 'deployment', label: group, note: choices ? undefined : 'This deployment could not list its models.', options }]}
+      groups={[{ key: 'deployment', label: group, note: choices ? undefined : 'Could not list available models.', options }]}
       reset={{ value: '', label: fallback }}
       onChange={onChange}
       displayTitle={value ? `${nameOf(value)}${unlisted && choices ? ` ${NOT_OFFERED}` : ''}` : fallback}

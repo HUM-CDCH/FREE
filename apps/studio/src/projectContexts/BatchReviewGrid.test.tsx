@@ -53,6 +53,9 @@ it('shows a completed member one row per record and a running one outside the gr
   expect(vi.mocked(readDurable).mock.calls[0]![0]).toBe('first')
   fireEvent.click(screen.getByRole('button', { name: 'b.pdf' }))
   expect(onOpenMember).toHaveBeenCalledWith('doc-b', 'second')
+  fireEvent.click(screen.getByRole('button', { name: 'Needs review (1)' }))
+  expect(screen.queryByRole('button', { name: 'b.pdf' })).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'a.pdf · Record 1' })).toBeVisible()
 })
 
 it('shows a member stopped or failed partway with its saved values, as the document reviews it', async () => {
@@ -118,6 +121,28 @@ it('fills in a missing value, and empties a filled-in one again, as the document
     { expectedRevision: 1, snapshotVersion: 4, action: 'PENDING', value: null, included: false, evidence: [] }))
 })
 
+it('approves only the displayed definition when two producing revisions share a field id', async () => {
+  const first = value('a', 'title', 0, { node: { id: 'title', name: 'Birth date', type: 'string' }, modelValue: '1922' })
+  const second = value('b', 'title', 0, {
+    node: { id: 'title', name: 'Death date', type: 'string', valueSource: 'document' },
+    schemaRevisionId: 'revision-b', modelValue: '1997',
+  })
+  const both = { ...batch, members: [member('first', 'doc-a'), member('second', 'doc-b')] } as BatchExtraction
+  vi.mocked(readDurable).mockImplementation(async id => ({
+    state: {} as never, page: { ...page([id === 'first' ? first : second]), extractionId: id },
+  }))
+  vi.mocked(durableRequest).mockResolvedValue({})
+  render(<BatchReviewGrid batch={both} schemaNodes={nodes} documentName={id => id}
+    onBack={vi.fn()} onOpenMember={vi.fn()} onFinalized={vi.fn()} />)
+  const button = await screen.findByRole('button', { name: 'Approve 1 to check in Death date' })
+  expect(screen.getByText('1997')).toBeVisible()
+  expect(screen.getByText('1922')).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Approve 1 to check in Birth date' })).toBeVisible()
+  fireEvent.click(button)
+  await waitFor(() => expect(readDurable).toHaveBeenCalledTimes(3))
+  expect(vi.mocked(durableRequest).mock.calls.map(([url]) => url)).toEqual(['/api/extractions/second/durable/values/b'])
+})
+
 it('approves only values still To check with one reading, then saves the member’s review by name', async () => {
   const disagreement = [{ path: [], alternatives: [{ value: 'a', segments: ['s1'] }, { value: 'b', segments: ['s2'] }] }]
   const before = [value('t0', 'title', 0), value('y0', 'year', 0, { disagreement }), value('t1', 'title', 1, { correction: approved })]
@@ -138,6 +163,26 @@ it('approves only values still To check with one reading, then saves the member�
   await waitFor(() => expect(durableRequest).toHaveBeenLastCalledWith('/api/extractions/first/durable/finalize', { snapshotVersion: 4, feedbackVersion: 9 }))
   await waitFor(() => expect(onFinalized).toHaveBeenCalledOnce())
   expect(await screen.findByText('Reviewed')).toBeVisible()
+})
+
+it('clears the reviewed count and refreshes the batch when only part of an undo succeeds', async () => {
+  const title = value('t0', 'title', 0, { correction: approved })
+  const year = value('y0', 'year', 0, { correction: approved })
+  const review = { snapshotVersion: 4, feedbackVersion: 9, createdAt: batch.createdAt, schemaRevisionId: 'schema' }
+  const marked = { ...batch, members: [member('first', 'doc-a', { currentReview: review })] }
+  vi.mocked(readDurable).mockResolvedValueOnce({ state: {} as never, page: page([title, year], review) })
+    .mockResolvedValue({ state: {} as never, page: page([value('t0', 'title', 0), year]) })
+  vi.mocked(durableRequest).mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('Conflict on year'))
+  const refresh = vi.fn()
+  render(<BatchReviewGrid batch={marked} schemaNodes={nodes} documentName={() => 'a.pdf'}
+    onBack={vi.fn()} onOpenMember={vi.fn()} onFinalized={refresh} />)
+  const undo = await screen.findByRole('button', { name: 'Set 2 decided in this row back to To check' })
+  expect(screen.getByText(/1 reviewed/)).toBeVisible()
+  fireEvent.click(undo)
+  await waitFor(() => expect(refresh).toHaveBeenCalledOnce())
+  expect(await screen.findByRole('alert')).toHaveTextContent('Conflict on year')
+  expect(screen.getByText(/0 reviewed/)).toBeVisible()
+  expect(screen.getByText('Needs review (1)')).toBeVisible()
 })
 
 it('keeps a refused decision’s reason on its row', async () => {

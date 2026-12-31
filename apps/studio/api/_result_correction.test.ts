@@ -214,6 +214,19 @@ describe('correctionProposalOf: the model reports facts, Studio routes them (ADR
     expect(proposal.dropped).toEqual(['A change to "v9", which is not a listed value.', 'A second change to Record 1 · sex.'])
   })
 
+  it('rejects empty or malformed replies before they can route the message to another model', async () => {
+    for (const output of [
+      {}, { items: [] }, { items: [], reply: '  ' }, { items: 'text', reply: 'ok' },
+      { items: [{}] }, { items: [[]] }, { items: [null] },
+      { items: [fact({ about: 'missing target' })] },
+      { items: [fact({ value: 3 })] }, { items: [fact({ scope: 'unknown', template: 'Add title' })] },
+      { items: [fact({ value: 'v1', remove: true }), {}] },
+    ]) {
+      await expect(correctionProposalOf(JSON.stringify(output), RESULT_READ, table, 'Fix record 3'))
+        .rejects.toMatchObject({ code: 'invalid_model_output' })
+    }
+  })
+
   it('asks when the message is unclear, and refuses a reply that is no JSON object', async () => {
     const unclear = await correctionProposalOf('{"items":[],"reply":"Which record?"}', RESULT_READ, table, 'fix it')
     expect(unclear).toMatchObject({ corrections: [], templateChange: null, rerun: null, reply: 'Which record?' })

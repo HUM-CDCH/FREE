@@ -19,6 +19,7 @@ type ExtractionRunRequest = Readonly<{
   strategy: ExtractionStrategy
   /** One-based page the researcher was reading when Run was clicked. */
   startPage?: number
+  restart?: { extractionId: string; expectedVersion: number }
   /** The saved method read at the click; admission refuses it if the account's changed since. */
   method: ExtractionMethodIntent
 }>
@@ -241,8 +242,10 @@ export function useExtraction({
     const running = monitorRef.current
     const unacknowledged = JSON.stringify(request)
     const latest = currentAttemptRef.current
+    const replacing = latest?.extractionId === request.restart?.extractionId &&
+      (latest?.executionStatus === 'PAUSED' || latest?.executionStatus === 'FAILED')
     if (!schemaReady || admitting || indexing ||
-      (latest && latest.executionStatus !== 'COMPLETED' && latest.executionStatus !== 'STOPPED') ||
+      (latest && !replacing && latest.executionStatus !== 'COMPLETED' && latest.executionStatus !== 'STOPPED') ||
       (running !== null && (!running.paused || (running.unacknowledged && running.unacknowledged !== unacknowledged))))
       return null
     stopMonitor()
@@ -303,6 +306,7 @@ export function useExtraction({
     target: ReviewTarget | null = reviewTarget,
     strategy: ExtractionStrategy = 'ARTICLE',
     startPage: number | null = null,
+    restart?: ExtractionRunRequest['restart'],
   ) {
     if (!target?.schemaRevisionId) return null
     return runRequest(attempt !== null, {
@@ -310,6 +314,7 @@ export function useExtraction({
       schemaRevisionId: target.schemaRevisionId,
       strategy,
       ...(startPage === null ? {} : { startPage }),
+      ...(restart && { restart }),
       method,
     })
   }

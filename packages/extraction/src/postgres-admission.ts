@@ -1,4 +1,4 @@
-import { refuseUnsupportedCalculations } from './calculation-compatibility.js'
+import { refuseUnusableTemplate } from './calculation-compatibility.js'
 /**
  * Owns admission: the identities an Extraction or a Batch Extraction is admitted under, and the transactions that
  * commit each row, its durable coordination head and its dispatch reconciliation on one pooled client (ADR 0012:
@@ -12,6 +12,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { Error as DBOSErrors } from '@dbos-inc/dbos-sdk'
 import {
   isUniqueViolation,
+  lockExtractionSchemaRow,
   lockModelConfiguration,
   lockSourceDocumentRow,
   stableJson,
@@ -64,6 +65,22 @@ export async function savedMethodStillCurrent(
   const document = await lockModelConfiguration(client, owner)
   const saved = accountMethod(document, strategy)
   return isDeepStrictEqual(saved, method)
+}
+
+/** Lock the parent after the documents and settings, then read the current revision in
+ * a fresh statement. Deletion and the foreign key check for a concurrent append
+ * both serialize with this admission. Already admitted identities bypass this check. */
+async function lockCurrentSchema(
+  transaction: DatabaseTransaction,
+  client: Parameters<typeof lockExtractionSchemaRow>[0],
+  projectContextId: string,
+  extractionSchemaId: string,
+  schemaRevisionId: string,
+): Promise<boolean> {
+  if (!(await lockExtractionSchemaRow(client, projectContextId, extractionSchemaId))) return false
+  const head = await transaction.orm.public.SchemaRevision.where({ extractionSchemaId })
+    .select('id').orderBy(revision => revision.revisionNumber.desc()).first()
+  return head?.id === schemaRevisionId
 }
 
 function canonicalIds(ids: readonly string[]): string[] {
@@ -165,6 +182,44 @@ function sameAdmission(row: AdmittedIdentity, pins: AdmissionPins): boolean {
     isDeepStrictEqual(row.requestedSettings, pins.requestedSettings)
 }
 
+/** The replacement owns its restart receipt. The original can be collected
+ * independently when it belongs to a template that was later deleted. */
+const restartCommandId = (id: string) => stableUuid('extraction-restart', id)
+
+async function sameRestart(client: Parameters<typeof initializeDurableExtraction>[0], input: RunSingleInput) {
+  const prior = (await client.query(`SELECT payload FROM extraction_runtime.command
+    WHERE id=$1 AND "extractionId"=$2 AND payload->>'action'='restart'`,
+    [restartCommandId(input.extractionId), input.extractionId])).rows[0]
+  if (!input.restart) return !prior
+  return prior?.payload.extractionId === input.restart.extractionId && prior.payload.expectedVersion === input.restart.expectedVersion
+}
+
+/** The document and template are locked. Only stop a settled run on this
+ * very reading and owned project. A concurrent change, refused insert or
+ * failed dispatch rolls the entire replacement back, including this Stop. */
+async function stopForReplacement(
+  client: Parameters<typeof initializeDurableExtraction>[0],
+  pins: AdmissionPins,
+  replacementExtractionId: string,
+  restart: NonNullable<RunSingleInput['restart']>,
+) {
+  const { extractionId, expectedVersion } = restart
+  const stopped = await client.query(`UPDATE extraction_runtime.head
+    SET intent='STOP',acknowledgement='STOPPED',"controlVersion"="controlVersion"+1
+    WHERE id=$1 AND "sourceRevisionId"=$2 AND "projectId"=$3 AND NOT deleted
+      AND "controlVersion"=$4 AND "pendingSelectionId" IS NULL AND NOT "pendingResume"
+      AND intent<>'STOP' AND (acknowledgement='FAILED' OR (acknowledgement='PAUSED' AND intent='PAUSE'))
+    RETURNING "controlVersion"`, [extractionId, pins.sourceRepresentationRevisionId, pins.projectContextId, expectedVersion])
+  if (!stopped.rowCount)
+    throw new ExtractionError('invalid_extraction_pins', 'The open extraction changed. Check its inputs before restarting.')
+  const id = restartCommandId(replacementExtractionId)
+  const receipt = await client.query(`INSERT INTO extraction_runtime.command (id,"extractionId",payload,response)
+    VALUES ($1,$2,$3,$4) ON CONFLICT (id) DO NOTHING`, [id, replacementExtractionId,
+    { id, action: 'restart', extractionId, expectedVersion },
+    { controlVersion: stopped.rows[0].controlVersion, status: 'STOPPED', pendingResume: false }])
+  if (!receipt.rowCount) throw new ExtractionError('extraction_id_conflict', 'This restart identity has already been used.')
+}
+
 /** DBOS refused the workflow ID (workflowIDReusePolicy 'reject'): its Extraction is gone, so the ID is spent. */
 function workflowIdInUse(error: unknown): boolean {
   return DBOSErrors.isWorkflowIDInUseError(error)
@@ -191,7 +246,7 @@ export async function admitInteractiveExtraction(
       // Another researcher's Extraction under this ID is concealed behind the same missing answer.
       const replay = async (row: AdmittedIdentity) => {
         const head = await transaction.orm.extraction_runtime.Head.select('id').first({ id: input.extractionId, deleted: false })
-        if (head && sameAdmission(row, pins)) return 'replayed' as const
+        if (head && sameAdmission(row, pins) && await sameRestart(client, input)) return 'replayed' as const
         return await ownsResearcherExtraction(transaction, researcherAccountId, input.extractionId)
           ? 'conflict' as const
           : 'missing' as const
@@ -219,32 +274,20 @@ export async function admitInteractiveExtraction(
         { models: pins.requestedModels, settings: pins.requestedSettings })))
         return 'method-changed'
 
+      if (!(await lockCurrentSchema(transaction, client, pins.projectContextId, pins.extractionSchemaId, pins.schemaRevisionId)))
+        throw new ExtractionError('invalid_extraction_pins', 'The template changed. Review the current revision before starting.')
+
       const admittedMethod = { models: pins.requestedModels, settings: pins.requestedSettings }
       refuseIncompatibleGliformer(admittedMethod, pins.schemaTree)
-      refuseUnsupportedCalculations(admittedMethod, pins.schemaTree)
+      refuseUnusableTemplate(admittedMethod, pins.schemaTree)
       // ADR 0020, as Studio's Run: a single run waits while the newest Extraction on this revision, a batch member
       // included, is unfinished. Read under the document lock, so of two concurrent runs one is refused.
       const { heads, candidates } = await documentAttempts(transaction.orm, pins.sourceDocumentId)
       const newest = candidates.find((candidate) => candidate.sourceRepresentationRevisionId === current.id)
       const status = newest && durableStatus(heads.get(newest.id)!)
-      if (newest && status !== 'COMPLETED' && status !== 'STOPPED')
+      if (newest && newest.id !== input.restart?.extractionId && status !== 'COMPLETED' && status !== 'STOPPED')
         throw new ExtractionError('extraction_in_progress',
           'This document\'s latest Extraction is unfinished. No new Extraction was started.', { extractionId: newest.id })
-      // R2-9: Lock the parent ExtractionSchema FOR SHARE before inserting Extraction so a concurrent
-      // non-force schema deletion (`lockExtractionSchemaRow`) serializes with this admission and sees it.
-      const lockedSchema = await client.query(
-        `SELECT s.id FROM public."schemaRevision" r
-         JOIN public."extractionSchema" s ON s.id = r."extractionSchemaId"
-         WHERE r.id = $1 AND s."projectContextId" = $2
-         FOR SHARE OF s`,
-        [pins.schemaRevisionId, pins.projectContextId],
-      )
-      if (lockedSchema.rows.length === 0) {
-        throw new ExtractionError(
-          'invalid_extraction_pins',
-          'Use a Schema Revision and Source Document in this Project Context.',
-        )
-      }
       await transaction.orm.public.Extraction.create({
         id: input.extractionId,
         sourceDocumentId: pins.sourceDocumentId,
@@ -257,6 +300,7 @@ export async function admitInteractiveExtraction(
         startPage: pins.startPage,
       })
       await initializeDurableExtraction(client,input.extractionId,pins)
+      if (input.restart) await stopForReplacement(client, pins, input.extractionId, input.restart)
       await execution.enqueue(client,{workflowName:DURABLE_RECONCILE,
         workflowID:`durable-dispatch:${input.extractionId}`,queueName:EXTRACTION_QUEUE,
         authenticatedUser:pins.owner,attributes:extractionAttributes({...pins,batchExtractionId:null})},input.extractionId)
@@ -331,17 +375,19 @@ export async function admitBatchExtraction(
         new Set(input.sourceDocumentIds).size !== input.sourceDocumentIds.length
       )
         return 'invalid' as const
-      // Resolve both ordinary and explicit repeats before consulting today's settings.
-      if (input.repetition !== 'create-new') {
-        const previous = await newestEqualBatch(orm, { ...input, method })
-        if (previous) {
-          replayId = previous
-          return 'existing' as const
-        }
-      }
+      // Match the newest admission, including a Run again with a random ID.
       // A spent deterministic identity must never silently dispatch more work.
-      if (await orm.public.BatchExtraction.select('id').first({ id: batchExtractionId }))
-        return 'existing' as const
+      const existingAdmission = async () => {
+        if (input.repetition !== 'create-new') {
+          const previous = await newestEqualBatch(orm, { ...input, method })
+          if (previous) {
+            replayId = previous
+            return true
+          }
+        }
+        return Boolean(await orm.public.BatchExtraction.select('id').first({ id: batchExtractionId }))
+      }
+      if (await existingAdmission()) return 'existing' as const
       const schema =
         await orm.public.SchemaRevision.select(
           'extractionSchemaId',
@@ -414,23 +460,17 @@ export async function admitBatchExtraction(
           preprocessId: representation.preprocessId,
         })
       }
-      // An equal selection may have committed while this one waited for the document locks: it replays, and today's
-      // settings are not consulted, as in single admission.
-      if (await orm.public.BatchExtraction.select('id').first({ id: batchExtractionId }))
-        return 'existing' as const
+      // A concurrent first admission or Run again may have committed while these locks were pending.
+      // Recheck the selection under the locks before consulting today's settings or dispatching work.
+      if (await existingAdmission()) return 'existing' as const
       // Every Source Document row is locked (sorted) before the configuration row, as in single admission.
       if (!(await savedMethodStillCurrent(client, researcherAccountId, input.strategy, method)))
         return 'method-changed' as const
 
+      if (!(await lockCurrentSchema(transaction, client, input.projectContextId, schema.extractionSchemaId, input.schemaRevisionId)))
+        return 'invalid' as const
       refuseIncompatibleGliformer(method, schema.schemaTree)
-      refuseUnsupportedCalculations(method, schema.schemaTree)
-      // R2-9: Lock the parent ExtractionSchema FOR SHARE before inserting BatchExtraction/Extractions
-      // so a concurrent non-force schema deletion (`lockExtractionSchemaRow`) serializes with this admission.
-      const lockedBatchSchema = await client.query(
-        `SELECT id FROM public."extractionSchema" WHERE id = $1 AND "projectContextId" = $2 FOR SHARE`,
-        [schema.extractionSchemaId, input.projectContextId],
-      )
-      if (lockedBatchSchema.rows.length === 0) return 'invalid' as const
+      refuseUnusableTemplate(method, schema.schemaTree)
       await orm.public.BatchExtraction.create({
         id: batchExtractionId,
         projectContextId: input.projectContextId,

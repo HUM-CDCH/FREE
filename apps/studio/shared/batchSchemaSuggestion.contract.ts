@@ -19,6 +19,7 @@ export const batchSchemaSuggestionCreateRequestSchema = z
   .object({
     projectContextId: canonicalUuidSchema,
     sourceDocumentIds: sourceDocumentIdsSchema,
+    expectedModels: z.string().trim().min(1),
   })
   .strict()
 
@@ -36,7 +37,7 @@ export const batchSchemaSuggestionCreateFromSpreadsheetRequestSchema = z
 
 /** A retry names the attempt it follows, so a repeated POST replays its successor instead of starting another. */
 export const batchSchemaSuggestionRetryRequestSchema = z
-  .object({ expectedAttempt: z.number().int().positive() })
+  .object({ expectedAttempt: z.number().int().positive(), expectedModels: z.string().trim().min(1) })
   .strict()
 
 const operationFailureSchema = z
@@ -119,6 +120,7 @@ export const batchSchemaSuggestionErrorSchema = z
       'unexpected_failure',
       'operation_not_ready',
       'attempt_conflict',
+      'spreadsheet_changed',
     ]),
     message: z.string(),
   })

@@ -83,6 +83,9 @@ function start(
     undefined,
     options?.send,
     options?.httpModels,
+    undefined,
+    undefined,
+    null, // Never inspect a developer's Claude CLI when loading test configuration.
   )
   const call = (m, p = {}) => app.call(m, p)
   return { call, q, lib, file, root, c, engine, probes, starts, reviews, weightCalls }
@@ -269,6 +272,92 @@ test('target must match full consent and assignment', async (t) => {
   await assert.rejects(call('admit', request))
   assert.equal(starts.length, 0)
 })
+test('workspace keeps the producing template until a changed selection actually publishes', async t => {
+  const { call, projectId, schemaId, extractionSchemaId, request, engine, q } = await project(t)
+  const [id] = await call('admit', { ...request, mode: 'single' })
+  await engine.idle()
+  await approveTitle(call, id)
+  const b = await call('initializeSchemaRevision', {
+    projectId, name: 'Second', origin: 'researcher-edit', summary: 'Initial', definition,
+  })
+  const head = q.get(id)
+  const pending = q.stageSelection(id, head.controlVersion, { ...head.inputs, schemaRevisionId: b.id, selectionId: randomUUID() })
+  q.adoptSelection(id, pending.controlVersion, pending.selectionId, [])
+  const state = async () => (await call('state', { projectId })).jobs[0]
+  const paused = await state()
+  assert.equal(paused.inputs.schemaRevisionId, b.id)
+  assert.equal(paused.extractionSchemaId, extractionSchemaId)
+  assert.equal(paused.resultSchemaRevisionId, schemaId)
+  assert.equal(paused.reviewedSchemaRevisionId, schemaId)
+  q.durableCommand(id, { id: randomUUID(), action: 'resume', expectedVersion: q.get(id).controlVersion })
+  const run = q.claim()!
+  const previous = q.latest(id)!.snapshot
+  const values = previous.values.map(value => ({ ...value, selectionId: pending.selectionId, schemaRevisionId: b.id }))
+  q.publish(run, 1, { answers: {}, snapshot: { records: previous.records, values, coverage: { processingComplete: true } } }, true)
+  const after = await state()
+  assert.equal(after.extractionSchemaId, b.extractionSchemaId)
+  assert.deepEqual(after.templateChanges, [
+    { from: 1, extractionSchemaId }, { from: 2, extractionSchemaId: b.extractionSchemaId },
+  ])
+  const headB = q.get(id)
+  const same = q.stageSelection(id, headB.controlVersion, { ...headB.inputs, selectionId: randomUUID() })
+  q.adoptSelection(id, same.controlVersion, same.selectionId, [])
+  q.resume(id)
+  const repeated = q.claim()!
+  const snapshot = { records: previous.records, values: values.map(value => ({ ...value, selectionId: same.selectionId })) }
+  q.publish(repeated, 1, { answers: {}, snapshot: { ...snapshot, coverage: { processingComplete: false } } })
+  q.publish(q.get(id), 2, { answers: {}, snapshot: { ...snapshot, coverage: { processingComplete: true } } }, true)
+  assert.deepEqual((await state()).templateChanges, after.templateChanges)
+})
+
+test('a displaced completion is reviewable in History without approving either template', async t => {
+  const { call, projectId, schemaId, extractionSchemaId, request, engine, q } = await project(t)
+  const [id] = await call('admit', { ...request, mode: 'single' })
+  await engine.idle()
+  const b = await call('initializeSchemaRevision', {
+    projectId, name: 'Second', origin: 'researcher-edit', summary: 'Initial', definition,
+  })
+  const head = q.get(id)
+  const next = q.stageSelection(id, head.controlVersion, { ...head.inputs, schemaRevisionId: b.id, selectionId: randomUUID() })
+  q.adoptSelection(id, next.controlVersion, next.selectionId, [])
+  q.resume(id)
+  const run = q.claim()!
+  q.publish(run, 1, { answers: {}, snapshot: { records: [{}], values: [], coverage: { processingComplete: false } } })
+  q.finish(run)
+  const check = async (reviewed: boolean) => {
+    const listing = await call('listProjectExtractions', { projectId })
+    assert.deepEqual(listing.latestExtractions, [], 'a review on A does not promote the partial result on B')
+    assert.deepEqual(listing.coveredSourceRevisions.map(pair => pair.schemaRevisionId), [schemaId])
+    assert.deepEqual(listing.coveredSourceRevisions[0].earlierResult, { extractionId: id, snapshotVersion: 1, reviewed })
+    const summaries = (await call('state', { projectId })).projects.find(p => p.id === projectId).schemaSummaries
+    const a = summaries.find(s => s.extractionSchemaId === extractionSchemaId)
+    assert.equal(a.pendingExtractionSourceDocumentCount, 0)
+    assert.equal(a.extractedSourceDocumentCount, 1)
+    assert.equal(a.reviewedSourceDocumentCount, reviewed ? 1 : 0)
+    assert.equal(a.reviewed, false)
+    const other = summaries.find(s => s.extractionSchemaId === b.extractionSchemaId)
+    assert.equal(other.pendingExtractionSourceDocumentCount, 1)
+    assert.equal(other.reviewedSourceDocumentCount, 0)
+    assert.equal(other.reviewed, false)
+  }
+  await check(false)
+  await call('durableSaveCorrection', {
+    id, valueId: 'text', snapshotVersion: 1, expectedRevision: 0, action: 'APPROVED', evidence: [],
+  })
+  await call('durableFinalize', { id, snapshotVersion: 1, feedbackVersion: 1 })
+  await check(true)
+  await assert.rejects(call('stabiliseSchemaRevision', { schemaRevisionId: schemaId }), /schema_not_ready_to_stabilise/)
+  await call('durableSaveCorrection', {
+    id, valueId: 'text', snapshotVersion: 1, expectedRevision: 1, action: 'EDITED', value: 'Revised', evidence: [],
+  })
+  assert.equal((await call('durablePage', { id, snapshotVersion: 1 })).review.changed, true)
+  await check(false)
+  assert.deepEqual((await call('listProjectExtractions', { projectId })).reviewedExtractions[0].review,
+    { snapshotVersion: 1, feedbackVersion: 1 })
+  await call('durableFinalize', { id, snapshotVersion: 1, feedbackVersion: 2 })
+  await check(true)
+})
+
 test('single/pilot before approval, finalised-review first approval, sibling re-approval, and batch gate', async (t) => {
   const { call, projectId, target, schemaId, extractionSchemaId, request, engine, starts, q } = await project(t)
   await assert.rejects(call('stabiliseSchemaRevision', { schemaRevisionId: schemaId }), /schema_not_ready_to_stabilise/)
@@ -282,6 +371,7 @@ test('single/pilot before approval, finalised-review first approval, sibling re-
   await assert.rejects(call('stabiliseSchemaRevision', { schemaRevisionId: schemaId }), /schema_not_ready_to_stabilise/)
   await approveTitle(call, ids[0])
   assert.equal((await call('state', { projectId })).jobs[0].reviewed, true)
+  assert.equal((await call('state', { projectId })).jobs[0].reviewedSchemaRevisionId, schemaId)
   const approved = await call('stabiliseSchemaRevision', { schemaRevisionId: schemaId })
   assert.equal(approved.approved, true)
   assert.ok(approved.stabilisedAt)
@@ -478,6 +568,38 @@ test('codexModels RPC, strict validation, and saving discovered Codex model conn
   await call('assign', { extract: target.id })
   const state = await call('state')
   assert.equal(state.roles.extract.model, 'gpt-5.3-codex')
+})
+
+test('model settings preserve automatic OCR until an engine is explicitly selected, and Reset restores it', async t => {
+  const inventory = [{ kind: 'ocr', installed: false }, { kind: 'surya', installed: false }]
+  const { call } = start(t, undefined, { inventory: () => inventory, read: () => null })
+  const load = () => call('providerConfigLoad')
+  const apply = async (ocr?: string) => {
+    const { config, configRevision } = await load()
+    await call('providerConfigApply', {
+      expectedConfigRevision: configRevision,
+      config: { ...config, ingestionModels: { layout: 'heron_101', ...(ocr ? { ocr } : {}) } },
+    })
+  }
+  const initial = await load()
+  assert.equal(initial.ocrModel, null)
+  assert.equal(initial.config.ingestionModels.ocr, undefined)
+  await call('providerConfigApply', {
+    expectedConfigRevision: initial.configRevision,
+    config: { ...initial.config, extractionSettings: { article: { grounding: 'off' } } },
+  })
+  inventory[0].installed = true
+  const auto = await load()
+  assert.equal(auto.ingestionListing.defaults.ocr, 'granite_docling_v2_2b')
+  assert.equal(auto.config.ingestionModels.ocr, undefined)
+  assert.equal((await call('state')).preferences.ocrModel, 'granite_docling_v2_2b')
+  await apply('surya')
+  assert.equal((await call('state')).preferences.ocrModel, 'surya')
+  assert.equal((await load()).config.ingestionModels.ocr, 'surya')
+  await apply()
+  assert.equal((await load()).ocrModel, null)
+  assert.equal((await call('state')).preferences.ocrModelChosen, false)
+  assert.equal((await call('state')).preferences.ocrModel, 'granite_docling_v2_2b')
 })
 
 test('preferences, wizardNeeded logic, batch downloadWeights, verifyWeights, deleteWeights, and ocrModel passthrough', async (t) => {

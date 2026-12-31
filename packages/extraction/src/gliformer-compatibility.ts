@@ -34,7 +34,7 @@ export function refuseIncompatibleGliformer(method: ExtractionMethodIntent, sche
   if (method.models?.fields !== 'gliformer' && method.models?.reasoning !== 'gliformer') return
   let nodes
   try { nodes = parseExtractionSchema(schemaTree).schemaNodes }
-  catch { throw new ExtractionError('invalid_extraction_pins', 'The selected Schema Revision is invalid.') }
+  catch { throw new ExtractionError('invalid_schema_revision', 'The selected Schema Revision is invalid.') }
   const issues = gliformerIssues(method, nodes)
   if (issues.length) throw new ExtractionError('incompatible_extraction_model',
     `GLiFormer cannot run this Extraction: ${issues.join('; ')}. Choose a compatible model or explicitly edit the schema or advanced settings.`)

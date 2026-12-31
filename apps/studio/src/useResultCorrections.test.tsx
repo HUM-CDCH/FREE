@@ -2,6 +2,7 @@
 import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { ResultCorrectionProposal } from '../shared/resultCorrection.contract'
+import { useRailCorrections } from './useRailReview'
 import { NO_RESULTS_REPLY, useResultCorrections, type CorrectionTarget, type ResultCorrectionsTransport } from './useResultCorrections'
 
 const { requestResultCorrections, deleteModelOperation, durableRequest } = vi.hoisted(() => ({
@@ -20,6 +21,22 @@ const PROPOSAL: ResultCorrectionProposal = {
     { valueId: 'v-name', label: 'Record 3 · name', action: 'REJECTED', current: 'Ane', expectedRevision: 2, reason: null },
   ],
 }
+
+it('returns from History to the extraction whose correction arrived, even when it is an older run', async () => {
+  const onView = vi.fn()
+  const chat = { appendMessage: vi.fn(), proposeTemplateChange: vi.fn() }
+  const hook = renderHook(({ view }: { view: 'history' | 'results' }) =>
+    useRailCorrections({ chat, target: TARGET, onSaved: vi.fn(), view, onView }),
+    { initialProps: { view: 'results' as 'history' | 'results' } })
+  let finish!: (proposal: ResultCorrectionProposal) => void
+  requestResultCorrections.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  let pending!: Promise<void>
+  act(() => { pending = hook.result.current.corrections.propose('Record 3 is 1854', []) })
+  hook.rerender({ view: 'history' })
+  await act(async () => { finish(PROPOSAL); await pending })
+  expect(onView).toHaveBeenCalledExactlyOnceWith('results', TARGET.extractionId)
+  expect(hook.result.current.proposed?.extractionId).toBe(TARGET.extractionId)
+})
 
 function setup(target: CorrectionTarget | null = TARGET) {
   const say = vi.fn()

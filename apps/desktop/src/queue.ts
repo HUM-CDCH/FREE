@@ -68,9 +68,9 @@ type Value = { id: string; selectionId: string; lineage?: unknown; [key: string]
 export type StoredAnswer = {
   reviewTokens?: [number, number | null][]
   text: string
-  inputTokens: number
-  outputTokens: number
   finish?: 'length'
+  /** Only the first, interrupted call can retain the original guided system across a restart. */
+  guidedSystem?: string
   promptDigest?: string
   stage?: string
   request?: {
@@ -78,7 +78,10 @@ export type StoredAnswer = {
     omissions: unknown[]
     budget: unknown
   }
-}
+} & (
+  | { inputTokens: number; outputTokens: number; whitespaceLoop?: 'length'; terminalWhitespace?: true }
+  | { inputTokens: null; outputTokens: null; whitespaceLoop: 'stream'; finish: 'length'; terminalWhitespace?: never }
+)
 export type Packet = {
   // Elapsed worker time for an uninterrupted first attempt, never queue or pause time.
   workerMs?: number
@@ -89,6 +92,8 @@ export type Packet = {
     [key: string]: unknown
   }
   answers: Record<string, StoredAnswer>
+  /** Failed leaves removed from reuse at this checkpoint, retained for call history. */
+  truncatedLeaves?: Record<string, StoredAnswer>
 }
 type Hook = (point: 'admit' | 'snapshot' | 'commit') => void
 
@@ -529,7 +534,7 @@ export class Queue {
   durableCommand(
     id: string,
     cmd: DurableCommandInput,
-    options?: { clearUnknown?: boolean; hasUnknown?: () => boolean },
+    options?: { clearUnknown?: boolean; hasUnknown?: () => boolean; beforeResume?: (inputs: Inputs) => void },
   ): {
     response: DurableCommandResult
     replayed: boolean
@@ -566,6 +571,7 @@ export class Queue {
         if (head.state === 'complete') throw Error('control_conflict')
         if (idle) {
           if (options?.hasUnknown?.() && options.clearUnknown !== true) throw Error('unknown_call')
+          options?.beforeResume?.(head.inputs)
           const clearedUnknownCallIds = options?.clearUnknown === true ? this.unknown(id) : []
           if (options?.clearUnknown === true) {
             this.db.prepare('UPDATE call SET answered=1 WHERE job=? AND answered=0').run(id)

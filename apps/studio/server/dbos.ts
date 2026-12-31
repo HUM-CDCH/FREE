@@ -1,6 +1,7 @@
 import { DBOS, DBOSClient, type DBOSConfig } from '@dbos-inc/dbos-sdk'
 import { KEI_APPLICATION } from 'extraction/kei-handoff'
 import pg from 'pg'
+import { STOPPED_STATUSES, workflowBoot, type WorkflowBoot } from './workflowQuiescence.js'
 import { startTracing } from './tracing.js'
 
 export const STUDIO_APPLICATION = 'studio'
@@ -36,10 +37,7 @@ export type StudioDbosOptions = Readonly<{
   executorId?: string
 }>
 
-export type StudioDbos = Readonly<{
-  /** The database clock (ms since the epoch) read before launch, after the previous Studio process exited. M6 deletes
-   *  cancelled Studio history only when it was updated before this (spec, *Cancelled Studio history*). */
-  bootTimestampMs: number
+export type StudioDbos = WorkflowBoot & Readonly<{
   /** Enqueues Studio's own workflows by name: in a caller's transaction for row-backed admission, or not. */
   admission: DBOSClient
   /** Enqueues, reads and cancels kei's workflows in kei_dbos. It never registers a queue: a client's registerQueue
@@ -90,6 +88,22 @@ export function launchStudioDbos(options: StudioDbosOptions): Promise<StudioDbos
   return launching
 }
 
+/** Before launch the client can list existing workflows but DBOS may not yet have created or upgraded
+ *  its schema. In that case no interrupted history can be collected until a subsequent boot. */
+async function readBoot(admission: DBOSClient, bootTimestampMs: number): Promise<WorkflowBoot> {
+  try {
+    const stopped = await admission.listWorkflows({
+      status: [...STOPPED_STATUSES], loadInput: false, loadOutput: false,
+    })
+    return workflowBoot(bootTimestampMs, stopped)
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && ['42P01', '3F000', '42703'].includes(String(error.code))) {
+      return workflowBoot(bootTimestampMs, [])
+    }
+    throw error
+  }
+}
+
 async function start(options: StudioDbosOptions): Promise<StudioDbos> {
   const bootTimestampMs = await databaseClockMs(options.databaseUrl)
   options.register()
@@ -115,7 +129,7 @@ async function start(options: StudioDbosOptions): Promise<StudioDbos> {
       applicationName: KEI_APPLICATION,
     })
     clients.push(kei)
-    const dbos = { bootTimestampMs, admission, kei }
+    const dbos = { ...await readBoot(admission, bootTimestampMs), admission, kei }
     launch.launched = dbos
     await DBOS.launch()
     // Queues live in the system database, so they are registered after launch.

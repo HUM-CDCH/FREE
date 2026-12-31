@@ -7,11 +7,15 @@ import { awaitWorkflowOutcome } from '../server/workflowOutcome.js'
 import { ApiError, persistenceUnavailable } from './_http.js'
 
 /** Only a digest of the displayed, non-secret destinations enters workflow history. */
+export function modelRoutesDigest(displayed: string): string {
+  return createHash('sha256').update(displayed).digest('hex')
+}
+
 export function expectedModelRoutes(form: FormData): { expectedModels?: string } {
   const displayed = form.get('expected_models')
   if (displayed === null) return {}
   if (typeof displayed !== 'string' || !displayed.length) throw new ApiError(400, 'invalid_request', 'Invalid model selection.')
-  return { expectedModels: createHash('sha256').update(displayed).digest('hex') }
+  return { expectedModels: modelRoutesDigest(displayed) }
 }
 
 /** One model call's limit (spec: each call keeps a 10-minute timeout). */

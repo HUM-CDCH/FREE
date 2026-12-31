@@ -9,6 +9,7 @@ import type { SchemaRevision } from '../../studio/shared/schemaRevision.contract
 import type {
   BatchActionConfirmation,
   BatchApi,
+  BatchExtractionRecipients,
   ExtractionSchemaListItem,
   OpenBatchExtractionResponse,
   ProjectExtractionsResponse,
@@ -32,7 +33,11 @@ import {
   destination,
   errorCodeOf,
   explainDesktopError,
+  extractionDestinationsLabel,
+  extractionModelBinding,
   extractDestinations,
+  formatConnectionIdentity,
+  reasoningDestination,
   sameTarget,
   type DesktopExtractionSchemaSummary,
   type DesktopWorkspaceState,
@@ -150,8 +155,36 @@ export function mapDesktopExtractionSchemaToListItem(
   }
 }
 
+export function desktopBatchRecipients(ws: DesktopWorkspaceState | undefined): BatchExtractionRecipients {
+  const ready = ws && destination(ws, 'extract') && reasoningDestination(ws)
+  return {
+    binding: ws ? extractionModelBinding(ws) : '',
+    label: ws ? extractionDestinationsLabel(ws) : 'Extraction models unavailable',
+    unavailableReason: ready ? null : 'Check the field and reasoning models in Configure models before running.',
+  }
+}
+
+function batchChatRecipients(ws: DesktopWorkspaceState | undefined) {
+  const recipient = (role: 'chat' | 'schema') => {
+    const target = ws && destination(ws, role)
+    if (!target || !ws) return null
+    return {
+      label: `${formatConnectionIdentity(target.id, ws.connectionRecords)} · ${target.model} (${target.provider})`,
+      binding: [target.id, target.provider, target.baseUrl, target.credential, target.model, ws.credentialGenerations?.[target.id]],
+    }
+  }
+  const assistant = recipient('chat')
+  const template = recipient('schema')
+  return {
+    assistant: assistant?.label ?? null,
+    template: template?.label ?? null,
+    binding: JSON.stringify([assistant?.binding ?? null, template?.binding ?? null]),
+  }
+}
+
 function createBatchPreparationChatTransport(
   invoke: DesktopInvoke,
+  expectedModels: string,
   getWorkspace?: () => DesktopWorkspaceState | undefined,
 ): SchemaChatTransport {
   const getTargets = () => {
@@ -185,7 +218,14 @@ function createBatchPreparationChatTransport(
   return {
     ...base,
     disableRecovery: true,
+    // Snapshot synchronously at Send, before autosave. A stale display never falls back to live targets.
+    captureTargets: () => batchChatRecipients(getWorkspace?.()).binding === expectedModels ? base.captureTargets!() : null,
+    async chat(context, message, signal, operationId, history, offer, capturedTargets) {
+      if (!capturedTargets) throw toDesktopBatchError('connection_changed')
+      return base.chat(context, message, signal, operationId, history, offer, capturedTargets)
+    },
     async edit(context, instruction, signal, operationId, history, offer, direct, where, editToken, capturedTargets) {
+      if (!capturedTargets) throw toDesktopBatchError('connection_changed')
       let currentSchema: SchemaRevision | null = null
       if (context.schemaRevisionId) {
         currentSchema = await getDesktopSchemaRevision(context.schemaRevisionId, invoke)
@@ -275,11 +315,13 @@ export function createDesktopBatchApi(
   async function requestSuggestion(
     projectId: string,
     request: { sourceDocumentIds: readonly string[] } | { batchSchemaSuggestionId: string; expectedAttempt: number },
+    expectedModels: string,
     signal?: AbortSignal,
   ): Promise<BatchSchemaSuggestion> {
     checkAborted(signal)
     const ws = options?.getWorkspace?.()
     if (!ws || ws.projectId !== projectId) throw toDesktopBatchError('invalid_batch_selection')
+    if (batchChatRecipients(ws).binding !== expectedModels) throw toDesktopBatchError('connection_changed')
     const live = destination(ws, 'schema')
     if (!live) throw toDesktopBatchError('connection_missing')
     // Snapshot the route and only its credential generation before even an asynchronous retry lookup.
@@ -326,6 +368,7 @@ export function createDesktopBatchApi(
 
   let pendingConfirmedOpen: {
     actionKey: string
+    binding: string
     target: Target
     reasoningTarget: Target | null
   } | null = null
@@ -336,6 +379,20 @@ export function createDesktopBatchApi(
       try {
         const result = await invoke<ProjectExtractionsResponse>('listProjectExtractions', {
           projectId: projectContextId,
+        })
+        checkAborted(signal)
+        return result
+      } catch (reason) {
+        if (signal?.aborted) throw makeAbortError()
+        throw toDesktopBatchError(reason)
+      }
+    },
+
+    async readBatchHistory(projectContextId, request, signal) {
+      checkAborted(signal)
+      try {
+        const result = await invoke<ProjectExtractionsResponse['batchExtractions']>('listProjectExtractions', {
+          projectId: projectContextId, ...request,
         })
         checkAborted(signal)
         return result
@@ -359,6 +416,8 @@ export function createDesktopBatchApi(
         pendingConfirmedOpen = null
 
         const workspace = options?.getWorkspace?.()
+        if (confirmed && (!workspace || extractionModelBinding(workspace) !== confirmed.binding))
+          throw toDesktopBatchError('connection_changed')
         const live = workspace
           ? extractDestinations(workspace)
           : { fields: undefined, reasoning: undefined }
@@ -390,6 +449,17 @@ export function createDesktopBatchApi(
           reasoningTarget = live.reasoning
         }
         if (!target) throw toDesktopBatchError('connection_missing')
+        if (workspace && !reasoningDestination(workspace)) throw toDesktopBatchError('connection_missing')
+        const generations = workspace?.credentialGenerations
+        const expectedCredentialGenerations: Record<string, number> = {}
+        if (generations) {
+          for (const recipient of [target, reasoningTarget]) {
+            if (!recipient) continue
+            const generation = generations[recipient.id]
+            if (generation === undefined) throw toDesktopBatchError('connection_changed')
+            expectedCredentialGenerations[recipient.id] = generation
+          }
+        }
         const opened = await invoke<OpenBatchExtractionResponse>('openBatchExtraction', {
           projectId: request.projectContextId,
           schemaRevisionId: request.schemaRevisionId,
@@ -397,6 +467,7 @@ export function createDesktopBatchApi(
           sourceDocumentIds: [...request.sourceDocumentIds],
           ...(request.force !== undefined ? { force: request.force } : {}),
           method: request.method,
+          ...(generations ? { expectedCredentialGenerations } : {}),
           target,
           ...(reasoningTarget ? { reasoningTarget } : {}),
         })
@@ -477,8 +548,11 @@ export function createDesktopBatchApi(
 
     listSchemaSuggestions,
 
-    createSchemaSuggestion(projectId, sourceDocumentIds, signal) {
-      return requestSuggestion(projectId, { sourceDocumentIds }, signal)
+    getChatRecipients: () => batchChatRecipients(options?.getWorkspace?.()),
+    getExtractionRecipients: () => desktopBatchRecipients(options?.getWorkspace?.()),
+
+    createSchemaSuggestion(projectId, sourceDocumentIds, expectedModels, signal) {
+      return requestSuggestion(projectId, { sourceDocumentIds }, expectedModels, signal)
     },
 
     async applySchemaSuggestion(projectId, batchSchemaSuggestionId, signal) {
@@ -491,8 +565,8 @@ export function createDesktopBatchApi(
       return suggestionRpc<BatchSchemaSuggestion>('stopSchemaSuggestion', { projectId, batchSchemaSuggestionId }, signal)
     },
 
-    retrySchemaSuggestion(projectId, batchSchemaSuggestionId, expectedAttempt, signal) {
-      return requestSuggestion(projectId, { batchSchemaSuggestionId, expectedAttempt }, signal)
+    retrySchemaSuggestion(projectId, batchSchemaSuggestionId, expectedAttempt, expectedModels, signal) {
+      return requestSuggestion(projectId, { batchSchemaSuggestionId, expectedAttempt }, expectedModels, signal)
     },
 
     async exportBatch(batch, members, format, choices, signal, durableApi) {
@@ -602,7 +676,7 @@ export function createDesktopBatchApi(
       return persistence
     },
 
-    schemaChatTransport: createBatchPreparationChatTransport(invoke, options?.getWorkspace),
+    schemaChatTransport: expectedModels => createBatchPreparationChatTransport(invoke, expectedModels, options?.getWorkspace),
 
     capabilities: {
       schemaSuggestions: Boolean(options?.getWorkspace),
@@ -614,6 +688,7 @@ export function createDesktopBatchApi(
         ? {
             confirmBatchAction: async (action: BatchActionConfirmation): Promise<boolean> => {
               const wsBefore = options.getWorkspace?.()
+              const binding = wsBefore ? extractionModelBinding(wsBefore) : ''
               const snapBefore = wsBefore
                 ? extractDestinations(wsBefore)
                 : { fields: undefined, reasoning: undefined }
@@ -636,6 +711,7 @@ export function createDesktopBatchApi(
                     : null
                 pendingConfirmedOpen = pinnedTarget
                   ? {
+                      binding,
                       actionKey: batchOpenActionKey({
                         kind: action.kind,
                         projectContextId: action.projectContextId,

@@ -3,6 +3,7 @@ import { randomBytes,randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { Client,Pool } from 'pg'
 import { createDisposableRuntime } from 'db/postgres-test-helpers'
+import { createResearcherProjectStore } from '../../db/src/project-store.js'
 import { migrate,provisionDatabase,seedResearchPins,ARTICLE_TREE } from '../../db/src/postgres-fixture.js'
 import { createGarbageReferences } from '../../db/src/garbage-references.js'
 import { createDurableRepository,initializeDurableExtraction,DurableConflict,DurableNotFound,collectDeletedDurableGraphs,reconcileDurableAttempts,setFeedbackIncluded } from './durable-repository.js'
@@ -375,6 +376,15 @@ test('native pilot finalization drives batch progress and unlocks only its produ
   const persistence=createResearcherExtractionPersistence(fixture.accountId,{enqueue:async()=>{},statuses:async()=>new Map()},{database:createDisposableRuntime(source)})
   const input={projectContextId:fixture.projectContextId,schemaRevisionId:fixture.revisions.article}
   assert.equal(await persistence.stabiliseSchemaRevision(input),'not-ready')
+  const store = createResearcherProjectStore(fixture.accountId, createDisposableRuntime(source))
+  const remaining = async (revision: string) => {
+    const project = (await store.listProjectContexts()).find(row => row.projectContextId === fixture.projectContextId)!
+    const status = project.templateSummaries!.find(item => item.summary.currentSchemaRevisionId === revision)!.summary
+    return status.pendingExtractionSourceDocumentCount
+  }
+  const count = (await store.listProjectContexts()).find(row => row.projectContextId === fixture.projectContextId)!.sourceDocumentCount
+  await admin.query(`UPDATE extraction_runtime.head SET acknowledgement='PAUSED', intent='PAUSE' WHERE id=$1`, [ids[0]])
+  assert.equal(await remaining(fixture.revisions.article), count - 1)
   const repository=createDurableRepository(fixture.accountId,source)
   await repository.saveCorrection(ids[0],'value',{snapshotVersion:1,expectedRevision:0,action:'APPROVED',evidence:[]},async()=>{})
   await repository.finalize(ids[0],{snapshotVersion:1,feedbackVersion:1})
@@ -385,8 +395,11 @@ test('native pilot finalization drives batch progress and unlocks only its produ
     ?.members.find(member=>member.extractionId===ids[0])?.currentReview
   await repository.saveCorrection(ids[1],'value',{snapshotVersion:1,expectedRevision:0,action:'APPROVED',evidence:[]},async()=>{})
   assert.equal((await reviewed())?.feedbackVersion,1)
+  assert.equal(await remaining(fixture.revisions.article), count - 2)
+  assert.equal((await store.listLatestExtractions(fixture.projectContextId))?.coveredSourceRevisions?.length, 2)
   await repository.saveCorrection(ids[0],'value',{snapshotVersion:1,expectedRevision:1,action:'EDITED',value:'Revised',evidence:[]},async()=>{})
   assert.equal(await reviewed(),null)
+  assert.equal(await remaining(fixture.revisions.article), count - 1)
   assert.equal(await persistence.stabiliseSchemaRevision(input),'not-ready')
   await repository.finalize(ids[0],{snapshotVersion:1,feedbackVersion:3})
   assert.equal((await reviewed())?.feedbackVersion,3)
@@ -403,6 +416,25 @@ test('native pilot finalization drives batch progress and unlocks only its produ
   assert.equal(pending.schemaTree.recordScope,'document')
   assert.deepEqual(pending.method.settings.article,REFERENCE_ARTICLE)
   await repository.adoptSelection(ids[0],{expectedVersion:selected.controlVersion,selectionId:selected.selectionId,reprocessValueIds:[]})
+  const updated = await persistence.readBatch({projectContextId:fixture.projectContextId,batchExtractionId:batchId})
+  assert.deepEqual(updated?.members.filter(member=>member.inputsRevised).map(member=>member.extractionId),[ids[0]])
+  const retained = updated?.members.find(member => member.extractionId === ids[0])
+  assert.equal(retained?.resultSchemaRevisionId, fixture.revisions.article)
+  assert.equal(retained?.resultReviewed, true)
+  await admin.query(`UPDATE extraction_runtime.attempt SET outcome='COMPLETED' WHERE "extractionId"=$1`, [ids[0]])
+  await admin.query(`INSERT INTO extraction_runtime.snapshot (id,"extractionId",version,"selectionId",digest,values,coverage)
+    VALUES ($1,$2,2,$3,$4,'[]','{}')`, [randomUUID(), ids[0], selected.selectionId, 'b'.repeat(64)])
+  await admin.query('UPDATE extraction_runtime.head SET "snapshotVersion"=2 WHERE id=$1', [ids[0]])
+  const republished = await persistence.readBatch({ projectContextId: fixture.projectContextId, batchExtractionId: batchId })
+  const changed = republished?.members.find(member => member.extractionId === ids[0])
+  assert.equal(changed?.resultSchemaRevisionId, revised)
+  assert.equal(changed?.resultReviewed, false)
+  const covered = (await store.listLatestExtractions(fixture.projectContextId))!.coveredSourceRevisions!
+  assert.deepEqual(covered.filter(row => row.sourceDocumentId === fixture.documents.d1.sourceDocumentId)
+    .map(row => row.schemaRevisionId), [fixture.revisions.article])
+  assert.deepEqual(covered.find(row => row.sourceDocumentId === fixture.documents.d1.sourceDocumentId)?.earlierResult,
+    { extractionId: ids[0], snapshotVersion: 1, reviewed: true })
+  assert.equal(await remaining(revised), count)
   // A later revision of an approved schema needs no pilot of its own to be approved.
   assert.notEqual(await persistence.stabiliseSchemaRevision({...input,schemaRevisionId:revised}),'not-ready')
 })
@@ -500,6 +532,11 @@ test('durable controls, concurrent corrections, fixed pages and deletion retain 
   assert.equal(reopened?.latestReviewed?.extractionId,id)
   assert.equal(reopened?.latestReviewed?.schemaRevisionId,numeric)
   assert.equal(reopened?.latestAttempt?.schemaRevisionId,numeric)
+  const earlier = await extractionPersistence.readDocumentExtractions({
+    sourceDocumentId:document.sourceDocumentId,extractionId:id,snapshotVersion:1,
+  })
+  assert.equal(earlier?.latestAttempt?.schemaRevisionId,fixture.revisions.article)
+  assert.equal(earlier?.latestReviewed?.schemaRevisionId,numeric)
   state=await repository.read(id)
   await repository.command(id,{id:randomUUID(),expectedVersion:state.controlVersion,action:'resume'})
   const dispatched:string[]=[]

@@ -118,12 +118,10 @@ export function resolveWizardOcrModel(
   selected: WizardSelection,
   inventory: readonly ComponentInventory[],
   chosen: OcrModel,
-): OcrModel {
-  const suryaActive = selected.surya || isKindInstalled(inventory, 'surya')
-  const ocrActive = selected.ocr || isKindInstalled(inventory, 'ocr')
-  if (suryaActive && !ocrActive) return 'surya'
-  if (ocrActive && !suryaActive) return 'granite_docling_v2_2b'
-  return chosen
+): OcrModel | undefined {
+  // A download choice is independent of the default OCR engine. Without a
+  // picker, preserve any saved choice or keep following the installed models.
+  return showWizardOcrSelector(selected, inventory) ? chosen : undefined
 }
 
 export function wizardDownloadItems(
@@ -309,7 +307,7 @@ export default function SetupWizard({
   const itemsToDownload = wizardDownloadItems(selected, inventory)
   const missingBytes = wizardMissingTotalBytes(selected, inventory)
   const showOcrPicker = showWizardOcrSelector(selected, inventory)
-  const effectiveOcr = resolveWizardOcrModel(selected, inventory, ocrChoice)
+  const ocrPreference = resolveWizardOcrModel(selected, inventory, ocrChoice)
 
   const pendingQueue = pendingQueueItems(
     submittedItems.length ? submittedItems : itemsToDownload,
@@ -350,7 +348,7 @@ export default function SetupWizard({
       const ok = await work('Saving preferences…', async () => {
         await call('setPreferences', {
           setupWizard: { completed: true, skipped: false },
-          ocrModel: effectiveOcr,
+          ...(ocrPreference ? { ocrModel: ocrPreference } : {}),
         })
       })
       if (ok) onClose()
@@ -369,7 +367,7 @@ export default function SetupWizard({
     const ok = await work('Saving preferences…', async () => {
       await call('setPreferences', {
         setupWizard: { completed: true, skipped: false },
-        ocrModel: effectiveOcr,
+        ...(ocrPreference ? { ocrModel: ocrPreference } : {}),
       })
     })
     if (ok) onClose()

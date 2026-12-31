@@ -1,4 +1,4 @@
-"""`kei-worker worker`: take the slot, read the boot timestamp, launch DBOS, register the lanes, serve until signalled.
+"""`kei-worker worker`: take the slot, capture the boot boundary, launch DBOS, register the lanes, serve until signalled.
 
 DBOS.launch() migrates kei_dbos and recovers this executor's pending workflows (executor `kei-<slot>`, version
 `kei@1`); a crash re-executes the step that was running and reuses every checkpointed one.
@@ -79,7 +79,7 @@ def serve(slot_name: str, database_url: str, *, until: Callable[[], None] = _unt
         # Every exit keeps the slot until the process ends, even if cleanup fails.
         try:
             configure(database_url)
-            boot.set_timestamp(boot.database_clock_ms(database_url))
+            boot.set_boundary(boot.read_boundary(database_url))
             if config.TRACES_ENDPOINT:
                 from opentelemetry.instrumentation.requests import RequestsInstrumentor
                 RequestsInstrumentor().instrument()

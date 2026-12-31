@@ -108,6 +108,8 @@ export type FreshExtractionInput = Readonly<{
   /** The page the researcher was reading when Run was clicked (one-based): the order kei reads records in, never which
    *  records. Absent or null when none was named (a Batch Extraction, an API client). Not part of the admission identity. */
   startPage?: number | null
+  /** Only a successful replacement permanently stops this paused or failed Extraction. */
+  restart?: Readonly<{ extractionId: string; expectedVersion: number }>
 }>
 
 export type RunSingleInput = FreshExtractionInput
@@ -122,6 +124,11 @@ export type BatchExtractionMemberSnapshot = Readonly<{
   executionStatus: ExtractionExecutionStatus
   /** Whether any durable attempt completed, including after Stop or revised input adoption. */
   completed: boolean
+  /** A later selection was adopted, even if its settings now match the original ones. */
+  inputsRevised?: boolean
+  /** The latest publication and its review status, independent of pilot eligibility. */
+  resultSchemaRevisionId?: string
+  resultReviewed?: boolean
   /** Whether its current result cut holds saved values to review. */
   reviewable: boolean
   /** How many values its current result cut found nothing for: the review queue leads with the most. */
@@ -174,6 +181,7 @@ export type StabiliseSchemaRevisionResult = Readonly<{
 export type ListBatchesInput = Readonly<{
   projectContextId: string
   limit?: number
+  beforeBatchExtractionId?: string
 }>
 
 export type ReadBatchInput = Readonly<{
@@ -185,6 +193,8 @@ export type ReadDocumentExtractionsInput = Readonly<{
   sourceDocumentId: string
   extractionSchemaId?: string
   extractionId?: string
+  /** A direct History link follows the template producing this snapshot. */
+  snapshotVersion?: number
 }>
 
 export type DocumentExtractionsSnapshot = Readonly<{

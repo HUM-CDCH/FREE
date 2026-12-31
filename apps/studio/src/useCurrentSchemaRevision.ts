@@ -175,8 +175,8 @@ export function useDurableCurrentSchemaRevision(
                 built.extractionSchemaId(),
                 signal,
               ),
-            listRevisions: (extractionSchemaId, limit, signal) =>
-              listSchemaRevisions(scope.projectContextId, extractionSchemaId, limit, signal),
+            listRevisions: (extractionSchemaId, limit, signal, before) =>
+              listSchemaRevisions(scope.projectContextId, extractionSchemaId, limit, signal, before),
             getRevision: (extractionSchemaId, schemaRevisionId, signal) =>
               getSchemaRevision(scope.projectContextId, extractionSchemaId, schemaRevisionId, signal),
           })

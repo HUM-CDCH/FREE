@@ -23,7 +23,7 @@ export async function run({ firstRun, env }: { firstRun: boolean; env: NodeJS.Pr
   })
   const projectContextId = required('FREE_TEST_PROJECT')
   const store = suggestionResearcherStore(required('FREE_TEST_ACCOUNT'))
-  if (firstRun) await store.createBatchSchemaSuggestion(projectContextId, required('FREE_TEST_SOURCES').split(','))
+  if (firstRun) await store.createBatchSchemaSuggestion(projectContextId, required('FREE_TEST_SOURCES').split(','), 'a'.repeat(64))
   const [suggestion] = (await store.listBatchSchemaSuggestions(projectContextId, 1)) ?? []
   if (!suggestion) throw new Error('The scenario\'s Batch Schema Suggestion is missing.')
   // The first run never gets past this wait.

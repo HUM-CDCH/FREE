@@ -3,14 +3,13 @@ import { RETIRED_NATIVE_PLACEHOLDER } from 'extraction/value-disagreement'
 import { liveDecisionRevision, liveSavedRevision } from './durable-helpers.ts'
 import {
   MAX_SCHEMA_DEFINITION_BYTES,
-  duplicateFieldKeys,
+  executableSchemaIssue,
   enumerateFieldPaths,
   hasCalculation,
   isRecord,
   recordScopeSchema,
   savedSchemaDefinitionSchema,
   schemaDefinitionSchema,
-  schemaDefinitionToTemplate,
   type RecordScope,
   type SavedSchemaDefinition,
   type SchemaNode,
@@ -104,7 +103,6 @@ export type AppendSchemaRevisionInput = {
 
 const canonicalUuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
 const summarySchema = z.string().trim().min(1).max(500)
-const FORBIDDEN_FIELD_KEYS = new Set(['__proto__', 'constructor', 'prototype', '_description'])
 
 // The IPC and archived format also bound omission counts and opaque revision identifiers.
 export const sourceCoverageSchema = coverageSchema({ omissions: 10_000, revisionId: 256 })
@@ -174,19 +172,8 @@ export function validateExecutableDefinition(raw: unknown): ExecutableSchemaDefi
   if (def.recordScope === null || !recordScopeSchema.safeParse(def.recordScope).success)
     throw Error('missing_scope')
   assertCalculationScope(def)
-  const fields = enumerateFieldPaths(def.schemaNodes)
-  if (!fields.some(({ node }) => node.children === undefined)) throw Error('invalid_schema')
-  if (new Set(fields.map(field => field.id)).size !== fields.length ||
-      fields.some(({ node }) => !node.id.trim() || node.children?.length === 0 ||
-        FORBIDDEN_FIELD_KEYS.has(node.name))) {
-    throw Error('invalid_schema')
-  }
-  if (duplicateFieldKeys(fields).length > 0) throw Error('duplicate')
-  try {
-    schemaDefinitionToTemplate(def)
-  } catch {
-    throw Error('invalid_schema')
-  }
+  const issue = executableSchemaIssue(def.schemaNodes, def.recordScope)
+  if (issue) throw Error(issue.kind === 'duplicate' ? 'duplicate' : 'invalid_schema')
   return def as ExecutableSchemaDefinition
 }
 
@@ -303,17 +290,17 @@ export class DefinitionStore {
     return rows.map(row => this.summaryFor(row))
   }
 
-  listSchemaRevisions(extractionSchemaId: string, limit?: number): DesktopSchemaRevisionSummary[] {
+  listSchemaRevisions(extractionSchemaId: string, limit?: number, beforeRevisionNumber?: number): DesktopSchemaRevisionSummary[] {
     const sid = parseUuid(extractionSchemaId)
     if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 500))
+      throw Error('invalid_request')
+    if (beforeRevisionNumber !== undefined && (!Number.isInteger(beforeRevisionNumber) || beforeRevisionNumber < 1 || beforeRevisionNumber > 2_147_483_647))
       throw Error('invalid_request')
     if (!this.q.db.prepare('SELECT 1 FROM extraction_schema WHERE id=?').get(sid))
       throw Error('unknown_schema')
     const sql =
-      "SELECT id,projectId,extractionSchemaId,revisionNumber,origin,summary,createdAt,stabilisedAt,approved,sourceCoverage,json_extract(definition,'$.recordScope') AS recordScope FROM schema_revision WHERE extractionSchemaId=? ORDER BY revisionNumber DESC"
-    const rows = limit === undefined
-      ? this.q.db.prepare(sql).all(sid)
-      : this.q.db.prepare(`${sql} LIMIT ?`).all(sid, limit)
+      "SELECT id,projectId,extractionSchemaId,revisionNumber,origin,summary,createdAt,stabilisedAt,approved,sourceCoverage,json_extract(definition,'$.recordScope') AS recordScope FROM schema_revision WHERE extractionSchemaId=? AND revisionNumber<? ORDER BY revisionNumber DESC"
+    const rows = this.q.db.prepare(`${sql} LIMIT ?`).all(sid, beforeRevisionNumber ?? 2_147_483_648, limit ?? -1)
     return rows.map(row => rowToRevisionSummary(row))
   }
 
@@ -565,12 +552,14 @@ export class DefinitionStore {
         ).get()
         if (!hasReviewsTable) throw Error('schema_not_ready_to_stabilise')
 
+        // A review names a published result, even if the job is paused or has
+        // adopted other inputs since then. Only its producing selection counts.
         const candidates = this.q.db.prepare(`
           SELECT j.id, j.version, j.state, s.inputs
           FROM job j
-          JOIN selection s ON s.job=j.id AND s.id=j.selection
-          JOIN checkpoint c ON c.job=j.id AND c.version=j.version AND c.selection=s.id
-          WHERE j.project=? AND j.state IN ('complete','stopped') AND j.version>0
+          JOIN checkpoint c ON c.job=j.id AND c.version=j.version
+          JOIN selection s ON s.job=j.id AND s.id=c.selection
+          WHERE j.project=? AND j.version>0
             AND json_extract(s.inputs,'$.schemaRevisionId')=?
             AND json_extract(s.inputs,'$.projectId')=j.project
             AND json_extract(s.inputs,'$.sourceRevisionId')=j.source
@@ -588,7 +577,7 @@ export class DefinitionStore {
             if (!supplied.success || JSON.stringify(supplied.data) !== expected) continue
           }
           const published = this.q.latest(String(candidate.id), Number(candidate.version))
-          if (published && (candidate.state === 'stopped' || published.snapshot.coverage.processingComplete)) {
+          if (published && (candidate.state !== 'complete' || published.snapshot.coverage.processingComplete)) {
             ready = true
             break
           }

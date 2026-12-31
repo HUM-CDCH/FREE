@@ -4,6 +4,7 @@ import type { ProjectApi } from '../projectApi'
 import type { DurableApi } from '../durableApi'
 import SchemaNameEditor from '../SchemaNameEditor'
 import SchemaRevisionDiffView from '../SchemaRevisionDiffView'
+import { useTemplateHistory } from '../useTemplateHistory'
 import SchemaView from '../SchemaView'
 import { ExtractionSchemaHasExtractionsError } from '../schemaRevisions'
 import { extractBatchErrorCode } from '../batchApi'
@@ -145,7 +146,7 @@ export default function ProjectTemplates({ schemas, ...actions }: TemplateAction
 // Only expanded rows fetch revisions. Keep an existing comparison visible during
 // refresh, but never let a late response replace a more recent head or project.
 function TemplateRow({
-  schema, durableApi, projectContextId, syncVersion, historyLimit, allowForceDelete,
+  schema, durableApi, projectContextId, syncVersion, historyLimit = 20, allowForceDelete,
   onSelect, onOpen, onDeleted, onRenamed, projectApi, explainError, activeId,
 }: TemplateActions & { schema: Template }) {
   const returnFocusRef = useRef<HTMLElement>(null)
@@ -197,9 +198,10 @@ function TemplateRow({
     setExpanded(!expanded)
   }
 
-  const orderedRevisions = history?.status === 'ready'
-    ? [...history.revisions].sort((a, b) => b.revisionNumber - a.revisionNumber)
-    : []
+  const { revisions: orderedRevisions, more } = useTemplateHistory(
+    history?.status === 'ready' ? history.revisions : undefined,
+    (before, signal) => durableApi.listSchemaRevisions(projectContextId, schema.id, historyLimit, signal, before),
+  )
   const [latestRevision, previousRevision] = orderedRevisions
   return (
     <li className="px-1 py-3">
@@ -379,6 +381,7 @@ function TemplateRow({
                   </li>
                 ))}
               </ul>
+              {more}
             </div>
           )}
         </div>
@@ -479,7 +482,7 @@ function TemplateRow({
           layout="wide"
           projectContextId={projectContextId}
           extractionSchemaId={schema.id}
-          revisions={history.revisions}
+          revisions={orderedRevisions}
           initialFromRevisionId={comparingSchema.fromRevisionId}
           initialToRevisionId={comparingSchema.toRevisionId}
           loadRevision={(id, signal) => durableApi.getSchemaRevision(projectContextId, schema.id, id, signal)}

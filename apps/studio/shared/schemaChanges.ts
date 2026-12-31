@@ -2,6 +2,7 @@ import { RECORD_SCOPE_WORDS } from './recordScopeWords.js'
 import type { FieldEdit, ProposedSchemaEdit, SchemaAddition, SchemaEditIssue } from './schemaEdit.contract.js'
 import {
   enumerateFieldPaths,
+  indexFieldPaths,
   isRecordIdentityFieldType,
   mkId,
   type RecordScope,
@@ -220,16 +221,7 @@ export function preserveNodeIdsFromBase(
   if (baseNodes.length === 0) return nodes.map(cloneNode)
   const baseFields = enumerateFieldPaths(baseNodes)
   const baseIds = new Set(baseFields.map((entry) => entry.id))
-  const pathCounts = new Map<string, number>()
-  const baseIdByPath = new Map<string, string>()
-  for (const entry of baseFields) {
-    const key = JSON.stringify(entry.path)
-    pathCounts.set(key, (pathCounts.get(key) ?? 0) + 1)
-    baseIdByPath.set(key, entry.id)
-  }
-  for (const [key, count] of pathCounts) {
-    if (count !== 1) baseIdByPath.delete(key)
-  }
+  const byPath = indexFieldPaths(baseFields)
 
   const reservedIds = new Set<string>()
   const collectReserved = (level: readonly SchemaNode[]) => {
@@ -246,12 +238,11 @@ export function preserveNodeIdsFromBase(
   const visit = (level: readonly SchemaNode[], parentPath: readonly string[]): SchemaNode[] =>
     level.map((node) => {
       const path = [...parentPath, node.name]
-      const pathKey = JSON.stringify(path)
       let id: string
       if (baseIds.has(node.id) && !usedIds.has(node.id)) {
         id = node.id
       } else {
-        const matchedByPath = baseIdByPath.get(pathKey)
+        const matchedByPath = byPath.unique(path)?.id
         if (matchedByPath && !usedIds.has(matchedByPath) && !reservedIds.has(matchedByPath)) {
           id = matchedByPath
         } else if (!usedIds.has(node.id) && !reservedIds.has(node.id)) {

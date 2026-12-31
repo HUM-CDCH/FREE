@@ -99,7 +99,7 @@ export const providerDescriptorSchema = z
 export type ProviderDescriptor = z.infer<typeof providerDescriptorSchema>
 
 /** Studio uses NuExtract's own protocol exactly when a route's connection can pass NuExtract's chat-template
- *  controls (vLLM) and its model ID names NuExtract. Only Schema Suggestion runs it. Nothing stores this choice. */
+ *  controls (vLLM) and its model ID names NuExtract. Desktop also uses this for field extraction and its probe. */
 export function usesNuextractProtocol(provider: Pick<ProviderDescriptor, 'supportsNuextract'>, modelId: string): boolean {
   return provider.supportsNuextract && /nuextract/i.test(modelId)
 }
@@ -162,7 +162,7 @@ export function selectedRoute(routes: ModelConfig['routes'], key: RouteKey, defa
     : routes.interaction ?? defaultRoute
 }
 
-export type ChatRecipients = Readonly<{ assistant: string | null; template: string | null }>
+export type ChatRecipients = Readonly<{ assistant: string | null; template: string | null; extraction?: string }>
 
 /** Resolve the same two public destinations for the composer and the provider. Display names
  * may change freely. A different connection, endpoint, model or key policy requires a fresh click. */

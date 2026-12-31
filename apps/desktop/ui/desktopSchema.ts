@@ -96,10 +96,12 @@ export async function listDesktopSchemaRevisions(
   extractionSchemaId: string,
   invoke: DesktopInvoke = call,
   limit?: number,
+  beforeRevisionNumber?: number,
 ): Promise<SchemaRevisionSummary[]> {
   const list = await invoke<unknown[]>('listSchemaRevisions', {
     extractionSchemaId,
     ...(limit != null ? { limit } : {}),
+    ...(beforeRevisionNumber !== undefined ? { beforeRevisionNumber } : {}),
   })
   return list.map(normalizeSchemaRevisionSummary)
 }
@@ -326,9 +328,9 @@ export function createDesktopSchemaPersistence(
     fetchCurrent(signal?: AbortSignal) {
       return fetchLatestHead(persistence.extractionSchemaId(), signal)
     },
-    async listRevisions(extractionSchemaId: string, limit: number, signal?: AbortSignal) {
+    async listRevisions(extractionSchemaId: string, limit: number, signal?: AbortSignal, beforeRevisionNumber?: number) {
       if (signal?.aborted) throw abortError()
-      const revisions = await listDesktopSchemaRevisions(extractionSchemaId, invoke, limit)
+      const revisions = await listDesktopSchemaRevisions(extractionSchemaId, invoke, limit, beforeRevisionNumber)
       if (signal?.aborted) throw abortError()
       for (const rev of revisions) {
         const key = revKey(rev.extractionSchemaId, rev.revisionNumber)
@@ -935,10 +937,10 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
         }
         return controller.operationScope()
       },
-      restoreGeneration: (template, baseSchemaRevisionId, sourceCoverage, fieldDescriptions, recordScope) =>
+      restoreGeneration: (...args) =>
         hydrationBlocker()
           ? Promise.resolve(false)
-          : controller.restoreGeneration(template, baseSchemaRevisionId, sourceCoverage, fieldDescriptions, recordScope),
+          : controller.restoreGeneration(...args),
       confirmDefinition: (definition) => {
         const blocked = hydrationBlocker()
         if (blocked) return Promise.reject(new Error(blocked))
@@ -960,6 +962,7 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
         if (hydrationBlocker()) return
         controller.setRecordScope(recordScope)
       },
+      listOlderRevisions: (before, signal) => controller.listOlderRevisions(before, signal),
       previewHistoricalRevision: (schemaRevisionId) => {
         const blocked = hydrationBlocker()
         if (blocked) return Promise.reject(new Error(blocked))

@@ -45,7 +45,9 @@ export function useSchemaProposalReview(
   useSyncExternalStore(schema.subscribe, schema.snapshot)
   const marker = useRef<ReturnType<SchemaEditorController['markProposal']> | null>(null)
   useEffect(() => () => marker.current?.release(), [schema])
-  const [pending, setPending] = useState<PendingSchemaProposal | null>(null)
+  // A proposal can stay open when another PDF is selected. Its local operation
+  // still belongs to the source that produced it.
+  const [pending, setPending] = useState<(PendingSchemaProposal & { remove: typeof deleteModelOperation }) | null>(null)
   const [acceptedChangeIds, setAcceptedChangeIds] = useState<Set<string>>(
     new Set(),
   )
@@ -90,10 +92,11 @@ export function useSchemaProposalReview(
         ...proposal,
         original,
         workflowId,
+        remove: removeOperation,
         ownership: marker.current,
       })
     },
-    [schema],
+    [schema, removeOperation],
   )
 
   const toggle = useCallback((changeId: string) => {
@@ -138,12 +141,12 @@ export function useSchemaProposalReview(
     // Discard persists: the proposal's workflow goes, so a reload cannot bring it back. Apply does not delete — the
     // base moves, so the proposal no longer restores.
     if (pending.workflowId)
-      void removeOperation(pending.workflowId).catch(() =>
+      void pending.remove(pending.workflowId).catch(() =>
         appendMessage('The proposal could not be discarded. It may return after a reload.'),
       )
     appendMessage('Okay — discarded, no changes made.')
     reset()
-  }, [appendMessage, pending, removeOperation, reset])
+  }, [appendMessage, pending, reset])
 
   return {
     pending,

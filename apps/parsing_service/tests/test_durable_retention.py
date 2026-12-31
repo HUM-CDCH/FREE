@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 import pytest
+from kei_exp.workflows import boot
 from kei_exp.workflows.durable_extract import delete_quiescent_history
 
 GRAPH={"attempts":[{"id":"old","workflowId":"root-old"},{"id":"new","workflowId":"root-new"}],"captures":[{"id":"capture"}]}
@@ -11,8 +12,23 @@ def test_native_history_waits_for_all_linked_calls_and_the_worker_boot_boundary(
     def statuses(ids):
         assert ids==IDS
         return [SimpleNamespace(workflow_id=id,status=state if id==IDS[2] else "SUCCESS",updated_at=updated) for id in ids]
-    assert delete_quiescent_history(GRAPH,100,statuses,deleted.extend) is expected
+    boundary = boot.Boundary(100, frozenset({(IDS[2], state, updated)}))
+    assert delete_quiescent_history(GRAPH,boundary,statuses,deleted.extend) is expected
     assert deleted==(IDS if expected else [])
+
+
+@pytest.mark.parametrize("reason", boot.STOPPED)
+def test_a_backdated_call_stop_preserves_the_graph_until_the_next_worker(reason):
+    deleted = []
+
+    def statuses(ids):
+        return [SimpleNamespace(workflow_id=IDS[2], status=reason, updated_at=99)]
+
+    assert not delete_quiescent_history(GRAPH, boot.Boundary(100), statuses, deleted.extend)
+    assert deleted == []
+    following = boot.Boundary(101, frozenset({(IDS[2], reason, 99)}))
+    assert delete_quiescent_history(GRAPH, following, statuses, deleted.extend)
+    assert deleted == IDS
 
 
 def test_failed_status_read_deletes_no_history():
@@ -20,7 +36,7 @@ def test_failed_status_read_deletes_no_history():
     def failed(ids):
         raise OSError("database unavailable")
     with pytest.raises(OSError):
-        delete_quiescent_history(GRAPH,100,failed,deleted.extend)
+        delete_quiescent_history(GRAPH,boot.Boundary(100),failed,deleted.extend)
     assert deleted==[]
 
 

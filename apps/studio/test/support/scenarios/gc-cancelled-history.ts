@@ -41,7 +41,10 @@ export async function run({ firstRun, env }: { firstRun: boolean; env: NodeJS.Pr
         return databaseClockMs(url)
       },
     }) }),
-    schedule: applyStudioSchedules,
+    schedule: async () => {
+      await applyStudioSchedules()
+      await DBOS.pauseSchedule('collectGarbage')
+    },
   })
   try {
     if (firstRun) {
@@ -50,7 +53,8 @@ export async function run({ firstRun, env }: { firstRun: boolean; env: NodeJS.Pr
       await studioDbos().admission.cancelWorkflow(first.workflowID)
       writeFileSync(release, 'release\n')
       await first.getResult().catch(() => undefined)
-      await backdateWorkflow(url, schema, first.workflowID, 60 * 24 * 3600_000)
+      // Even if PostgreSQL stepped back before this cancellation, its step could still be writing.
+      await backdateWorkflow(url, schema, first.workflowID, 60 * 24 * 3600_000, studioDbos().bootTimestampMs - 1)
       const current = await (await DBOS.triggerSchedule('collectGarbage')).getResult() as GarbageSummary
       writeFileSync(observations, JSON.stringify({
         firstId: first.workflowID, currentDeleted: current.deletedStudioHistory,

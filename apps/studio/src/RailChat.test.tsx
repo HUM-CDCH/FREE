@@ -64,6 +64,22 @@ describe('RailChat', () => {
     expect(screen.getByText('Generate template (1 instruction)', { selector: 'span' })).toBeInTheDocument()
   })
 
+  it('switching to an existing template from History does not announce a new generation', () => {
+    const schema = createSchemaEditorController(testSchemaPersistence({
+      extractionSchemaId: () => 'schema-B', reconcile: () => 'adopted',
+    }))
+    renderChat({ schema, onGenerate: vi.fn() })
+    act(() => {
+      expect(schema.reconcileServerState({
+        schemaRevisionId: 'revision-A', extractionSchemaId: 'schema-A', revisionNumber: 1,
+        stabilisedAt: null, recordScope: 'document',
+        recordDescription: 'One letter.', schemaNodes: [{ id: 'sender', name: 'sender', type: 'string' }],
+      }, { allowSchemaSwitch: true })).toBe('adopted')
+    })
+    expect(schema.snapshot().view).toBe('editing')
+    expect(screen.queryByRole('region', { name: 'Template ready' })).not.toBeInTheDocument()
+  })
+
   it('stops at Template ready once a generation finishes, until the researcher goes on', async () => {
     // A generation joins a durable chain: this one initializes it.
     const schema = createSchemaEditorController({ ...testSchemaPersistence(),
@@ -84,7 +100,7 @@ describe('RailChat', () => {
     expect(screen.getByRole('region', { name: 'Template ready' })).toBeInTheDocument()
   })
 
-  it('runs the current template again once the halted Extraction on an earlier one has stopped, once', async () => {
+  it('submits one replacement and never starts another run on a late STOPPED notification', async () => {
     let saved: import('./schemaSaveCoordinator').SchemaSaveState | null = null
     const listeners = new Set<() => void>()
     const schema = createSchemaEditorController({ ...testSchemaPersistence(),
@@ -101,23 +117,26 @@ describe('RailChat', () => {
         return revision as never
       } })
     const command = vi.fn()
-    const start = vi.fn()
+    const start = vi.fn(), restart = vi.fn()
     const props = { schema, sourceDocumentName: 'letters.pdf', onShowView: vi.fn(), recordScope: { value: 'document' as const, onChange: vi.fn() },
       onGenerate: vi.fn(), control: { command, busy: false, continueBlocked: null, continueDescription: 'Continue.', pauseDescription: 'Pause.' } }
     const at = (status: 'FAILED' | 'STOPPING' | 'STOPPED', available = false) => ({
-      ...props, run: { start, available, unavailableReason: null },
+      ...props, run: { start, restart, available, unavailableReason: null },
       latest: { extractionId: 'extraction-1', schemaRevisionId: 'revision-1', status, progress: null, toCheck: null } })
     const view = render(<Harness {...at('FAILED')} />)
     await act(async () => { await schema.generate(async () => ({ _description: 'One letter.', sender: 'string' })) })
     fireEvent.click(within(screen.getByRole('region', { name: 'Template ready' })).getByRole('button', { name: /Continue/ }))
     fireEvent.click(within(screen.getByRole('region', { name: 'Extraction' })).getByRole('button', { name: /Run again with the current template/ }))
-    expect(command).toHaveBeenCalledExactlyOnceWith('stop')
+    expect(command).not.toHaveBeenCalled()
+    expect(restart).toHaveBeenCalledExactlyOnceWith()
     view.rerender(<Harness {...at('STOPPING')} />)
     expect(start).not.toHaveBeenCalled()
     view.rerender(<Harness {...at('STOPPED', true)} />)
-    expect(start).toHaveBeenCalledOnce()
+    expect(start).not.toHaveBeenCalled()
+    expect(restart).toHaveBeenCalledOnce()
     view.rerender(<Harness {...at('STOPPED', true)} />)
-    expect(start).toHaveBeenCalledOnce()
+    expect(start).not.toHaveBeenCalled()
+    expect(restart).toHaveBeenCalledOnce()
   })
 
   it('stops at Results ready once a run seen at work completes, until the researcher goes on', () => {
@@ -564,8 +583,10 @@ describe('changes to the results (ADR 0035)', () => {
     // A "yes" beside it runs as well.
     const again = corrections({ rerun: { ...rerun, request: 3 }, dismissRerun: vi.fn() })
     view.rerender(<Offered results={again} />)
-    const card = { key: 'rerun-offer:3', title: 'Run extraction again', options: [] }
-    view.rerender(<Offered results={again} heard={{ action: 'confirm', offer: { card, picked: [] } }} />)
+    const card = { key: 'rerun-offer:3', title: 'Run extraction again',
+      options: [{ action: 'run' as const, label: 'Re-run extraction', tone: 'positive' as const }] }
+    const extraction = { revisionId: schema.snapshot().extractableSchemaRevisionId, draftVersion: schema.snapshot().draftVersion }
+    view.rerender(<Offered results={again} heard={{ action: 'confirm', offer: { card, picked: [], extraction } }} />)
     expect(start).toHaveBeenCalledTimes(2)
     cleanup()
     // A run that cannot start says why.
@@ -742,7 +763,7 @@ describe('auto-resize chat composers (#490)', () => {
       recordScope={{ value: null, onChange: vi.fn() }} />)
     fireEvent.click(screen.getByRole('button', { name: 'Show the One record or many? step' }))
     const stepCard = screen.getByRole('region', { name: 'One record or many?' })
-    expect(stepCard.className).toContain('max-h-[50dvh]')
+    expect(stepCard.className).toContain('max-h-[25dvh]')
     expect(stepCard.className).not.toContain('max-h-[60%]')
     expect(stepCard.className).toContain('overflow-y-auto')
     expect(stepCard.className).toContain('shrink-0')
@@ -789,7 +810,7 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     await act(async () => {
       await schema.previewHistoricalRevision('rev-1')
     })
-    expect(screen.getByPlaceholderText('Close the historical preview in Template to continue editing in chat.')).toBeDisabled()
+    expect(screen.getByPlaceholderText('Close the historical preview in Template to edit.')).toBeDisabled()
     expect(schema.snapshot().historicalPreview).not.toBeNull()
     act(() => schema.closeHistoricalPreview())
     expect(screen.getByPlaceholderText('Describe a change to the template…')).toBeEnabled()
@@ -858,7 +879,7 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     expect(screen.queryByText(/Results ready · Compare/)).not.toBeInTheDocument()
   })
 
-  it('clears restartFor when stop confirmation is canceled so a later ordinary Stop never starts an extraction', async () => {
+  it('leaves a canceled restart independent of a later manual Stop', async () => {
     const def = { recordDescription: 'Letters', schemaNodes: [{ id: 'sender', name: 'sender', type: 'string' as const }] }
     const acknowledged = {
       schemaRevisionId: 'current-rev',
@@ -885,9 +906,8 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     )
     const start = vi.fn()
     const stopConfirmation = Promise.withResolvers<boolean>()
-    const command = vi.fn((action: 'pause' | 'resume' | 'retry' | 'stop') =>
-      action === 'stop' ? stopConfirmation.promise : undefined,
-    )
+    const restart = vi.fn(() => stopConfirmation.promise)
+    const command = vi.fn()
     let latest: RailChatProps['latest'] = {
       extractionId: 'ext-old',
       schemaRevisionId: 'earlier-rev',
@@ -904,7 +924,7 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
           chat={chat}
           sourceDocumentName="letters.pdf"
           recordScope={{ value: 'records', onChange: vi.fn() }}
-          run={{ start, available: true, unavailableReason: null }}
+          run={{ start, restart, available: true, unavailableReason: null }}
           control={{
             busy: false,
             continueBlocked: null,
@@ -921,7 +941,8 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     const view = render(<Harness />)
     // Choose "Run again with the current template", then cancel the stop confirmation (resolves false).
     fireEvent.click(within(screen.getByRole('region', { name: 'Extraction' })).getByRole('button', { name: /Run again with the current template/ }))
-    expect(command).toHaveBeenCalledExactlyOnceWith('stop')
+    expect(command).not.toHaveBeenCalled()
+    expect(restart).toHaveBeenCalledOnce()
     await act(async () => {
       stopConfirmation.resolve(false)
       await stopConfirmation.promise
@@ -932,6 +953,8 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     fireEvent.click(within(screen.getByRole('region', { name: 'Extraction' })).getByRole('button', { name: /Stop/ }))
     latest = { ...latest, status: 'STOPPED' }
     view.rerender(<Harness />)
+    expect(command).toHaveBeenCalledExactlyOnceWith('stop')
+    expect(restart).toHaveBeenCalledOnce()
     expect(start).not.toHaveBeenCalled()
   })
 
@@ -1827,7 +1850,9 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     //     manual click on Try on 1 omits extractToken (2 args only).
     const startProject = vi.fn()
     const clearHeard = vi.fn()
+    const extraction = { revisionId: schema.snapshot().extractableSchemaRevisionId, draftVersion: schema.snapshot().draftVersion }
     const pilotOffer = {
+      extraction,
       card: {
         key: 'pilot:rev-1',
         title: 'Try template on a few documents',
@@ -1894,6 +1919,7 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     //     manual click omits extractToken (0 args).
     const startRun = vi.fn()
     const runOffer = {
+      extraction,
       card: {
         key: 'run:first',
         title: 'Run extraction',
@@ -1939,6 +1965,7 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     // (c) Chat-confirmed "yes" beside a rerun-offer card forwards extractToken to run.start(token).
     startRun.mockClear()
     const rerunOffer = {
+      extraction,
       card: {
         key: 'rerun-offer:7',
         title: 'Run extraction again',
@@ -1955,7 +1982,7 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     expect(startRun).toHaveBeenCalledExactlyOnceWith(RERUN_TOKEN)
     runView.unmount()
 
-    // (d) Chat-confirmed "yes" on restart (stop paused earlier run, then start once STOPPED) forwards extractToken!
+    // (d) Chat confirmation sends the extract token only to the atomic restart.
     const restartStart = vi.fn()
     const stopCommand = vi.fn(() => Promise.resolve(true))
     const rev2Ack = { ...acknowledged, schemaRevisionId: 'rev-2', revisionNumber: 2 }
@@ -1970,6 +1997,7 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
       { initialDraft: def, initialRevisionNumber: 2, initialExtractableRevisionId: 'rev-2' },
     )
     const restartOffer = {
+      extraction: { revisionId: 'rev-2', draftVersion: rev2Schema.snapshot().draftVersion },
       card: {
         key: 'extraction:ext-old',
         title: 'Extraction',
@@ -1992,7 +2020,7 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
           chat={{ ...chat, heard, clearHeard }}
           sourceDocumentName="a.pdf"
           recordScope={{ value: 'records', onChange: vi.fn() }}
-          run={{ start: restartStart, available: true, unavailableReason: null }}
+          run={{ start: vi.fn(), restart: restartStart, available: true, unavailableReason: null }}
           control={{
             busy: false,
             continueBlocked: null,
@@ -2008,8 +2036,8 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     const restartView = render(
       <RestartHarness heard={{ action: 'confirm', offer: restartOffer, extractToken: RESTART_TOKEN }} />,
     )
-    expect(stopCommand).toHaveBeenCalledExactlyOnceWith('stop')
-    expect(restartStart).not.toHaveBeenCalled()
+    expect(stopCommand).not.toHaveBeenCalled()
+    expect(restartStart).toHaveBeenCalledExactlyOnceWith(RESTART_TOKEN)
     restartLatest = { ...restartLatest, status: 'STOPPED' }
     restartView.rerender(<RestartHarness heard={null} />)
     expect(restartStart).toHaveBeenCalledExactlyOnceWith(RESTART_TOKEN)
@@ -2035,6 +2063,7 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
       ownership: { validity: () => ({ ok: true }), apply: () => ({ ok: true }), release: () => {} },
     }
     const applyRunOffer = {
+      extraction,
       card: {
         key: 'proposal',
         title: 'Proposed template change',
@@ -2071,7 +2100,7 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     applyRunView.unmount()
   })
 
-  it('notifies control.onRestartTarget while awaiting STOPPED for cross-template restart and clears after start or cancel (Round 17 #3)', async () => {
+  it('cannot stop a halted extraction when the host does not provide an atomic replacement', () => {
     const def = { recordDescription: 'Letters', schemaNodes: [{ id: 'f1', name: 'sender', type: 'string' as const }] }
     const rev2Ack = {
       schemaRevisionId: 'rev-2',
@@ -2093,11 +2122,9 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
       { ...testSchemaPersistence(), saveState: () => saved },
       { initialDraft: def, initialRevisionNumber: 1, initialExtractableRevisionId: 'rev-2' },
     )
-    const restartTargets: Array<string | null> = []
     const startRun = vi.fn()
-    let stopGate = Promise.withResolvers<boolean>()
-    const command = vi.fn(() => stopGate.promise)
-    let latest: RailChatProps['latest'] = {
+    const command = vi.fn()
+    const latest: RailChatProps['latest'] = {
       extractionId: 'ext-template-A',
       schemaRevisionId: 'rev-A1',
       status: 'PAUSED',
@@ -2119,7 +2146,6 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
             continueDescription: 'Continue',
             pauseDescription: 'Pause',
             command,
-            onRestartTarget: id => restartTargets.push(id),
           }}
           latest={latest}
           onShowView={vi.fn()}
@@ -2127,34 +2153,12 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
       )
     }
 
-    const view = render(<CrossTemplateHarness />)
-    restartTargets.length = 0
-
-    // 1. Clicking Run again with the current template notifies onRestartTarget('ext-template-A') synchronously.
-    fireEvent.click(screen.getByRole('button', { name: /Run again with the current template/i }))
-    expect(restartTargets[0]).toBe('ext-template-A')
-
-    // 2. Canceling Stop clears onRestartTarget back to null.
-    await act(async () => {
-      stopGate.resolve(false)
-      await stopGate.promise
-    })
-    expect(restartTargets.at(-1)).toBeNull()
+    render(<CrossTemplateHarness />)
+    const button = screen.getByRole('button', { name: /Run again with the current template/i })
+    expect(button).toBeDisabled()
+    fireEvent.click(button)
+    expect(command).not.toHaveBeenCalled()
     expect(startRun).not.toHaveBeenCalled()
-
-    // 3. Confirming Stop keeps target pinned until STOPPED arrives -> fires run.start() -> clears pin!
-    stopGate = Promise.withResolvers<boolean>()
-    fireEvent.click(screen.getByRole('button', { name: /Run again with the current template/i }))
-    expect(restartTargets.at(-1)).toBe('ext-template-A')
-    await act(async () => {
-      stopGate.resolve(true)
-      await stopGate.promise
-    })
-    latest = { ...latest, status: 'STOPPED' }
-    view.rerender(<CrossTemplateHarness />)
-    expect(startRun).toHaveBeenCalledOnce()
-    expect(restartTargets.at(-1)).toBeNull()
-    view.unmount()
   })
 
   it('ignores Escape and hides/disables dismiss while an accepted correction batch is saving (Round 18 #12)', () => {

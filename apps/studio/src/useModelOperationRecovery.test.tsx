@@ -114,6 +114,25 @@ afterEach(() => {
 })
 
 describe('useModelOperationRecovery', () => {
+  it('switches running operations and pending proposals with a new template on the same controller', async () => {
+    const { schema } = durableSchema(revision(1, 'title'))
+    const next = { ...revision(2, 'title'), extractionSchemaId: 'schema-2' }
+    const { requests } = stubFetch([[generation(1, 'RUNNING')], [proposal(2, 'SUCCEEDED', { baseSchemaRevisionId: R2 })]])
+    const { hook, proposalReview } = renderRecovery(schema)
+    await tick(0)
+    expect(hook.result.current.running).toHaveLength(1)
+    act(() => {
+      expect(schema.reconcileServerState(next, { allowSchemaSwitch: true })).toBe('adopted')
+    })
+    expect(hook.result.current.running).toEqual([])
+    await tick(0)
+    expect(requests.at(-1)).toContain('extractionSchemaId=schema-2')
+    expect(proposalReview.start).toHaveBeenCalledOnce()
+    expect(proposalReview.start.mock.calls[0]?.[3]).toBe(R2)
+    await tick(2_000)
+    expect(requests).toHaveLength(2)
+  })
+
   it('uses the injected store only after hydration and ignores a listing from the previous source', async () => {
     const { schema } = durableSchema(revision(1, 'title'))
     const review = reviewFake()
@@ -297,6 +316,76 @@ describe('useModelOperationRecovery', () => {
 
     expect(appends).toEqual([1])
     expect(schema.snapshot().draft?.recordDescription).toBe('One restored record.')
+  })
+
+  it.each(['field', 'preview'])('defers a rewrite across polls until the %s closes and never reopens a dismissal', async kind => {
+    const initial = revision(1, 'title')
+    initial.schemaNodes[0]!.description = 'Original'
+    const candidate = generation(1, 'SUCCEEDED', {
+      template: { _description: initial.recordDescription, title: 'string' },
+      fieldDescriptions: [{ path: ['title'], description: 'Rewrite' }],
+    })
+    const running = generation(2, 'RUNNING')
+    const { listings } = stubFetch([[candidate, running], [candidate, running], [candidate, generation(2, 'FAILED')]])
+    const { schema, appends } = durableSchema(initial)
+    if (kind === 'field') schema.beginInput('field', 'Original', () => initial)
+    else await schema.previewHistoricalRevision('older')
+    renderRecovery(schema)
+    await tick(2_000)
+    expect(listings()).toBe(2)
+    expect(schema.snapshot().noteRewrites).toEqual([])
+
+    act(() => {
+      if (kind === 'field') schema.inputHandle()!.cancel()
+      else schema.closeHistoricalPreview()
+    })
+    await tick(0)
+    const [rewrite] = schema.snapshot().noteRewrites
+    expect(rewrite?.proposed).toBe('Rewrite')
+    act(() => schema.resolveNoteRewrite(rewrite!, 'discard'))
+    await act(async () => { await schema.previewHistoricalRevision('older') })
+    act(() => schema.closeHistoricalPreview())
+    await tick(4_000)
+    expect(listings()).toBe(3)
+    expect(schema.snapshot().noteRewrites).toEqual([])
+    expect(appends).toEqual([])
+  })
+
+  it('drops deferred work if a manual save advanced the base before the editor closed', async () => {
+    const initial = revision(1, 'title')
+    const { schema, appends } = durableSchema(initial)
+    const edit = schema.beginInput('field', 'Manual', description => ({
+      recordDescription: initial.recordDescription, schemaNodes: [{ ...initial.schemaNodes[0]!, description }],
+    }))
+    stubFetch([[generation(1, 'SUCCEEDED')]])
+    renderRecovery(schema)
+    await tick(0)
+    act(() => { expect(edit.save()).toBe(true) })
+    await tick(0)
+    expect(appends).toEqual([1])
+    expect(schema.snapshot().extractableSchemaRevisionId).toBe(R2)
+    expect(schema.snapshot().draft?.recordDescription).toBe(initial.recordDescription)
+  })
+
+  it('retires a recovered rewrite only after explicit rejection on an unchanged base', async () => {
+    const initial = revision(1, 'title')
+    initial.schemaNodes[0]!.description = 'Original'
+    const candidate = generation(1, 'SUCCEEDED', {
+      template: { _description: initial.recordDescription, title: 'string' },
+      fieldDescriptions: [{ path: ['title'], description: 'Rewrite' }],
+    })
+    const { requests } = stubFetch([[candidate]])
+    const { schema, appends } = durableSchema(initial)
+    renderRecovery(schema)
+    await tick(0)
+    expect(appends).toEqual([])
+    expect(requests).toHaveLength(1)
+    const [rewrite] = schema.snapshot().noteRewrites
+    expect(rewrite?.proposed).toBe('Rewrite')
+    act(() => schema.resolveNoteRewrite(rewrite!, 'discard'))
+    await tick(0)
+    expect(schema.snapshot().noteRewrites).toEqual([])
+    expect(requests.at(-1)).toBe(`DELETE /api/model-operations/${encodeURIComponent(candidate.workflowId)}?discardNoteRewritesFor=${R1}`)
   })
 
   it('a Stop whose cancel fails says so and keeps the row', async () => {

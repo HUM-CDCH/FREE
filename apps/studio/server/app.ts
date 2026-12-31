@@ -217,12 +217,48 @@ function authErrorResponse(error: unknown): Response {
   return noStoreResponse(apiErrorResponse(error))
 }
 
-function sizeRefusal(message: string): Response {
-  return noStoreResponse(apiErrorResponse(new ApiError(413, 'invalid_request', message)))
+// Hono can reject a declared length before reading any bytes. Closing the socket while a client
+// is still uploading can hide the 413, especially on Windows. Use the Node adapter's discard
+// budgets, only after rejection. Never buffer the discarded chunks or call the route handler.
+const MAX_DISCARD_BYTES = 64 * 1024 * 1024
+const DISCARD_TIMEOUT_MS = 500
+
+async function discardRejectedBody(request: Request): Promise<boolean> {
+  const { body, headers } = request
+  let remaining = Number(headers.get('content-length'))
+  if (!body || body.locked || request.bodyUsed || headers.has('transfer-encoding') ||
+    !Number.isSafeInteger(remaining) || remaining <= 0 || remaining > MAX_DISCARD_BYTES) return false
+
+  const reader = body.getReader()
+  const deadline = performance.now() + DISCARD_TIMEOUT_MS
+  // Releasing rejects a pending read. Cancelling would destroy the incoming socket before the reply.
+  const timeout = setTimeout(() => reader.releaseLock(), DISCARD_TIMEOUT_MS)
+  try {
+    while (remaining > 0 && performance.now() < deadline) {
+      const chunk = await reader.read()
+      if (chunk.done) return false
+      remaining -= chunk.value.byteLength
+    }
+    return remaining === 0
+  } catch {
+    return false
+  } finally {
+    clearTimeout(timeout)
+    reader.releaseLock()
+  }
 }
 
-function bodyTooLarge(): Response {
-  return sizeRefusal('The request body is too large.')
+function limitedBody(maxSize: number, message = 'The request body is too large.'): MiddlewareHandler<StudioEnvironment> {
+  return bodyLimit({
+    maxSize,
+    async onError(context) {
+      const response = noStoreResponse(apiErrorResponse(new ApiError(413, 'invalid_request', message)))
+      const drained = context.get('authentication') && await discardRejectedBody(context.req.raw)
+      if (!drained && context.env?.incoming?.httpVersionMajor === 1)
+        response.headers.set('Connection', 'close')
+      return response
+    },
+  })
 }
 
 function publicAsset(
@@ -458,26 +494,20 @@ export async function createStudioApp(
   app.use('/api', authGuard)
   app.use('/api/*', authGuard)
 
-  const generalBodyLimit: MiddlewareHandler<StudioEnvironment> = bodyLimit({
-    maxSize: GENERAL_API_REQUEST_LIMIT,
-    onError: bodyTooLarge,
-  })
-  const ingestionBodyLimit: MiddlewareHandler<StudioEnvironment> = bodyLimit({
-    maxSize: SOURCE_DOCUMENT_INGESTION_REQUEST_LIMIT,
-    onError: bodyTooLarge,
-  })
-  const importBodyLimit: MiddlewareHandler<StudioEnvironment> = bodyLimit({ maxSize: IMPORT_LIMITS.compressed, onError: bodyTooLarge })
+  const generalBodyLimit = limitedBody(GENERAL_API_REQUEST_LIMIT)
+  const ingestionBodyLimit = limitedBody(SOURCE_DOCUMENT_INGESTION_REQUEST_LIMIT)
+  const importBodyLimit = limitedBody(IMPORT_LIMITS.compressed)
   // Multipart boundaries, file names and the project or revision identity are
   // outside the payload measured by the owning handler.
   const envelope = 64 * 1024
-  const projectSheetBodyLimit: MiddlewareHandler<StudioEnvironment> = bodyLimit({
-    maxSize: PROJECT_SHEET_LIMITS.compressed + envelope,
-    onError: () => sizeRefusal('Spreadsheet requests allow a 5 MiB workbook plus 64 KiB of form data.'),
-  })
-  const templateBodyLimit: MiddlewareHandler<StudioEnvironment> = bodyLimit({
-    maxSize: MAX_SCHEMA_DEFINITION_BYTES + envelope,
-    onError: () => sizeRefusal('Template requests allow a 4 MiB definition plus 64 KiB of request data.'),
-  })
+  const projectSheetBodyLimit = limitedBody(
+    PROJECT_SHEET_LIMITS.compressed + envelope,
+    'Spreadsheet requests allow a 5 MiB workbook plus 64 KiB of form data.',
+  )
+  const templateBodyLimit = limitedBody(
+    MAX_SCHEMA_DEFINITION_BYTES + envelope,
+    'Template requests allow a 4 MiB definition plus 64 KiB of request data.',
+  )
   const apiBodyLimit: MiddlewareHandler<StudioEnvironment> = (context, next) => {
     const { pathname } = new URL(context.req.url)
     if (isSourceDocumentIngestionPath(pathname)) return ingestionBodyLimit(context, next)

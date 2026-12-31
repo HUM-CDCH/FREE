@@ -189,6 +189,9 @@ export function createGetDocumentReopen(
       const [, projectContextId, sourceDocumentId] = match
       const extractionId = url.searchParams.get('extractionId')
       const preferred = url.searchParams.get('extractionSchemaId')
+      const snapshotVersion = url.searchParams.get('snapshotVersion')
+      if (snapshotVersion !== null && (!extractionId || !/^[1-9]\d*$/.test(snapshotVersion) || !Number.isSafeInteger(Number(snapshotVersion))))
+        throw new ApiError(422, 'invalid_request', 'A snapshot version must be a positive integer for a named Extraction.')
       if (
         !canonicalUuidSchema.safeParse(projectContextId).success ||
         !canonicalUuidSchema.safeParse(sourceDocumentId).success ||
@@ -207,6 +210,7 @@ export function createGetDocumentReopen(
           .readDocumentExtractions({
             sourceDocumentId,
             ...(extractionId ? { extractionId } : extractionSchemaId ? { extractionSchemaId } : {}),
+            ...(snapshotVersion !== null ? { snapshotVersion: Number(snapshotVersion) } : {}),
           })
           .catch((cause) => {
             throw persistenceUnavailable(cause)

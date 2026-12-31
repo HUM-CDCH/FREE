@@ -1675,7 +1675,7 @@ test('P2 Round 1 fixes #13, #14, #17: advanced extraction method options, model 
       return {
         text: JSON.stringify({
           reply: 'Updating title back to Gamma.',
-          items: [{ value: 'v1', desired: 'Gamma', from: 'message', about: 'Change title to Gamma' }],
+          items: [{ scope: 'value', value: 'v1', desired: 'Gamma', from: 'message', about: 'Change title to Gamma' }],
         }),
         inputTokens: 100,
         outputTokens: 30,

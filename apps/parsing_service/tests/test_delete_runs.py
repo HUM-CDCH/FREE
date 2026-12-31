@@ -21,7 +21,7 @@ BOOT = 1_000_000
 
 
 def status(name, updated_at=None):
-    return SimpleNamespace(status=name, updated_at=updated_at)
+    return SimpleNamespace(workflow_id="w", status=name, updated_at=updated_at)
 
 
 @pytest.mark.parametrize("found, expected", [
@@ -33,7 +33,18 @@ def status(name, updated_at=None):
     (status("ENQUEUED"), False), (status("PENDING"), False), (status("DELAYED"), False),
 ])
 def test_eligibility_follows_the_boot_boundary(found, expected):
-    assert gc.eligible(found, BOOT) is expected
+    stops = frozenset({("w", found.status, found.updated_at)}) if found and found.status in boot.STOPPED else frozenset()
+    assert gc.eligible(found, boot.Boundary(BOOT, stops)) is expected
+
+
+@pytest.mark.parametrize("reason", boot.STOPPED)
+def test_a_backdated_stop_must_match_the_exact_row_observed_at_boot(reason):
+    found = status(reason, BOOT - 3000)
+    other = next(state for state in boot.STOPPED if state != reason)
+    assert not gc.eligible(found, boot.Boundary(BOOT))
+    mismatches = frozenset({("other", reason, found.updated_at), ("w", other, found.updated_at),
+                            ("w", reason, found.updated_at - 1)})
+    assert not gc.eligible(found, boot.Boundary(BOOT, mismatches))
 
 
 def age(directory, seconds=gc.MIN_AGE_SECONDS + 60):
@@ -73,8 +84,11 @@ def staging(kei, workflow_id):
 
 
 def restart(kei):
-    """What the next kei process reads after taking the slot (Task 9 restarts a real one)."""
-    boot.set_timestamp(kei.db_now_ms())
+    """Simulate a later boot using the stopped rows the next worker reads after taking the slot."""
+    boundary = boot.read_boundary(kei.url)
+    # The simulated restart is strictly later even if the host clock stepped back during this test.
+    after_stops = max((updated + 1 for _, _, updated in boundary.stopped), default=0)
+    boot.set_boundary(boot.Boundary(max(boundary.timestamp_ms, after_stops), boundary.stopped))
 
 
 def settled_sweep(kei):
@@ -195,8 +209,9 @@ def test_a_live_conversion_keeps_its_old_run(kei, fake):
     assert (output["kept_runs"], output["kept_history"]) == ([run_id], [live]) and (kei.runs / run_id).is_dir()
 
 
+@pytest.mark.parametrize("clock_back", [False, True])
 def test_prepare_leftovers_go_once_their_conversion_can_no_longer_write(kei, fake, conversions_returned,
-                                                                         monkeypatch):
+                                                                         monkeypatch, clock_back):
     monkeypatch.setattr(cancel, "MIN_INTERVAL", 0.0)
     done = converted(kei, "kei-convert:ingest:p:h")
     kei.output(done)
@@ -207,6 +222,12 @@ def test_prepare_leftovers_go_once_their_conversion_can_no_longer_write(kei, fak
                            "updated_at = %s where workflow_uuid = %s", (kei.db_now_ms(), exceeded))
     stopped = "kei-convert:ingest:p:j"
     cancelled_conversion(kei, fake, conversions_returned, stopped)
+    if clock_back:  # Both stops happened in this process, but the database clock moved behind its boot time.
+        with psycopg.connect(kei.url, autocommit=True) as connection:
+            changed = connection.execute(
+                "update kei_dbos.workflow_status set updated_at = %s where workflow_uuid in (%s, %s)",
+                (boot.boundary().timestamp_ms - 3000, exceeded, stopped))
+            assert changed.rowcount == 2
     live = "kei-convert:ingest:p:k"
     fake.hold(live)
     converted(kei, live)

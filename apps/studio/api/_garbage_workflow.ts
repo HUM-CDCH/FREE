@@ -1,4 +1,5 @@
 import { DBOS, type DBOSClient, type WorkflowStatus, type WorkflowStatusString } from '@dbos-inc/dbos-sdk'
+import type { WorkflowBoot } from '../server/workflowQuiescence.js'
 import {
   canonicalPackageStore, createGarbageReferences, LIVE_WORKFLOW_STATUSES,
   type CanonicalPackageStore, type GarbageReferences,
@@ -21,7 +22,7 @@ const LIVE_STATUSES = [...LIVE_WORKFLOW_STATUSES] as WorkflowStatusString[]
 
 export type GarbagePorts = Readonly<{
   steps: WorkflowSteps
-  bootTimestampMs(): number
+  boot(): WorkflowBoot
   clock(): Promise<number>
   studio: Pick<DBOSClient, 'listWorkflows' | 'cancelWorkflow' | 'deleteWorkflows'>
   kei: Pick<DBOSClient, 'listWorkflows' | 'cancelWorkflow'>
@@ -89,7 +90,7 @@ export async function collectStudioHistory(ports: GarbagePorts, nowMs: number): 
   }))
   const scopes = await ports.references.scopes(scopeIdsOf(terminal))
   const due = planStudioHistory({
-    rows: terminal, scopes, nowMs, bootTimestampMs: ports.bootTimestampMs(), policy: ports.policy,
+    rows: terminal, scopes, nowMs, boot: ports.boot(), policy: ports.policy,
   })
   for (let start = 0; start < due.length; start += 100)
     await ports.studio.deleteWorkflows(due.slice(start, start + 100))
@@ -104,7 +105,7 @@ export async function collectKei(ports: GarbagePorts, nowMs: number, workflowId:
   const parents = byId(await listed(ports.studio, unique(kei.map((row) => keiParentOf(row.workflowID)))))
   const referencedPreprocessIds = await ports.references.referencedPreprocessIds()
   const request = planKeiCleanup({
-    kei, parents, referencedPreprocessIds, nowMs, bootTimestampMs: ports.bootTimestampMs(), policy: ports.policy,
+    kei, parents, referencedPreprocessIds, nowMs, boot: ports.boot(), policy: ports.policy,
   })
   if (request) await ports.keiHandoff.requestDeleteRuns(workflowId, request)
   return request
@@ -183,7 +184,7 @@ export function garbagePorts(overrides: Partial<GarbagePorts> = {}): GarbagePort
   if (!databaseUrl) throw new Error('DATABASE_URL is required for garbage collection.')
   return {
     steps: dbosSteps,
-    bootTimestampMs: () => launched.bootTimestampMs,
+    boot: () => launched,
     clock: () => databaseClockMs(databaseUrl),
     studio: launched.admission,
     kei: launched.kei,

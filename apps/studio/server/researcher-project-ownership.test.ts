@@ -1,3 +1,4 @@
+import { workflowBoot } from './workflowQuiescence.js'
 import * as documentSearch from '../../../packages/db/src/document-search.js'
 import { createResearcherApiHandlers as createDocumentSearchHandlers } from '../api/source_document_search.js'
 import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
@@ -739,7 +740,7 @@ function ownershipRegistry(fixture: TwoAccountStores) {
       }) as never
       return {
         GET: createSourceIngestionListing(store, dbos),
-        DELETE: createSourceIngestionDismissal(store, dbos, () => 0),
+        DELETE: createSourceIngestionDismissal(store, dbos, () => workflowBoot(0, [])),
       }
     }),
     '../api/source_representations.ts': researcherModule((store) => {
@@ -1417,6 +1418,7 @@ describe('two-account reopen, extraction, result, review, and batch isolation', 
         ids.accountA,
         '/api/batch-schema-suggestions',
         jsonRequest('POST', {
+          expectedModels: 'displayed routes',
           projectContextId: ids.projectA,
           sourceDocumentIds: [ids.documentB],
         }),
@@ -1453,7 +1455,7 @@ describe('two-account reopen, extraction, result, review, and batch isolation', 
         fixture,
         ids.accountA,
         `/api/batch-schema-suggestions/${ids.batchSuggestionB}/retry?projectContextId=${ids.projectA}`,
-        jsonRequest('POST', { expectedAttempt: 1 }),
+        jsonRequest('POST', { expectedAttempt: 1, expectedModels: 'displayed routes' }),
       ),
       forbiddenB,
     )
@@ -1461,11 +1463,13 @@ describe('two-account reopen, extraction, result, review, and batch isolation', 
     expect(aliceStore.createBatchSchemaSuggestion).toHaveBeenCalledWith(
       ids.projectA,
       [ids.documentB],
+      expect.stringMatching(/^[a-f0-9]{64}$/),
     )
     expect(aliceStore.retryBatchSchemaSuggestion).toHaveBeenCalledWith(
       ids.projectA,
       ids.batchSuggestionB,
       1,
+      expect.stringMatching(/^[a-f0-9]{64}$/),
     )
   })
 })

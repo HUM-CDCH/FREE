@@ -43,6 +43,31 @@ it('loads only expanded history and ignores the superseded response when the tem
   expect(listSchemaRevisions).toHaveBeenCalledTimes(2)
 })
 
+it('keeps pages of older versions available for inspection and retries a failed page with the same cursor', async () => {
+  const versions = (n: number) => ({
+    extractionSchemaId: 'template', schemaRevisionId: String(n), revisionNumber: n, summary: 'Update', createdAt,
+  })
+  const listSchemaRevisions = vi.fn()
+    .mockResolvedValueOnce(Array.from({ length: 20 }, (_, i) => versions(22 - i)))
+    .mockRejectedValueOnce(new Error('Unavailable'))
+    .mockResolvedValueOnce([versions(2), versions(1)])
+  render(<ProjectTemplates
+    schemas={[{ id: 'template', name: 'Books', latestRevisionId: '22', createdAt }]}
+    projectContextId="project" syncVersion={0}
+    durableApi={{ listSchemaRevisions, getSchemaRevision: vi.fn() }}
+    projectApi={{}} onRenamed={vi.fn()} onDeleted={vi.fn()}
+  />)
+  fireEvent.click(screen.getByText('Show version history'))
+  fireEvent.click(await screen.findByText('Show older versions'))
+  expect(await screen.findByRole('alert')).toHaveTextContent('Could not load older versions')
+  expect(screen.getByText('v3')).toBeVisible()
+  fireEvent.click(screen.getByText('Show older versions'))
+  expect(await screen.findByText('v1')).toBeVisible()
+  expect(screen.getByText('v22')).toBeVisible()
+  expect(screen.queryByText('Show older versions')).not.toBeInTheDocument()
+  for (const call of [2, 3]) expect(listSchemaRevisions).toHaveBeenNthCalledWith(call, 'project', 'template', 20, expect.any(AbortSignal), 3)
+})
+
 it('retries a retained PDF once, shows only the public failure and requests a file when the PDF is gone', async () => {
   const pending = Promise.withResolvers<void>()
   const onRetry = vi.fn(() => pending.promise)

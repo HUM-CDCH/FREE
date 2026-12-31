@@ -45,7 +45,7 @@ const NOTHING = <p className="m-0 px-4 pt-1 pb-3 text-secondary text-ink-muted">
  * filled, what an automatic check says is dashed, and one of the rest between them is plain.
  */
 export default function ReviewList({
-  model, article, hasParts = false, finding, filter, selectedKey, linkedKeys, selection, isOpen, onToggle, renderRow, prioritized = [], order, documentRecords = Boolean(order), moves = [], onKeep, children,
+  model, article, hasParts = false, finding, completed, filter, selectedKey, linkedKeys, selection, isOpen, onToggle, renderRow, prioritized = [], order, documentRecords = Boolean(order), moves = [], onKeep, children,
 }: {
   /** The open value's review, portalled into its row: rendered here it stays one instance wherever that row is shown. */
   children?: ReactNode
@@ -55,6 +55,7 @@ export default function ReviewList({
   hasParts?: boolean
   /** Before discovery: the one block that becomes the list. */
   finding: boolean
+  completed: boolean
   filter: ValueFilter
   selectedKey: string | null
   linkedKeys: ReadonlySet<string>
@@ -100,7 +101,9 @@ export default function ReviewList({
     </div>
   )
   if (model.records.length === 0 && model.document.length === 0)
-    return <p className="m-0 px-1 py-6 text-center text-secondary text-ink-muted">No records were found in the source.</p>
+    return <p className="m-0 px-1 py-6 text-center text-secondary text-ink-muted">
+      {completed ? 'No records were found in the source.' : 'No values have been saved for this extraction.'}
+    </p>
   // One listener for the list: a row a decision drops from under the pointer is let go at its next move. It follows
   // the pointer's own movement, so a row that scrolls in under a still pointer is not lit.
   const onMouseMove = (event: MouseEvent) => {

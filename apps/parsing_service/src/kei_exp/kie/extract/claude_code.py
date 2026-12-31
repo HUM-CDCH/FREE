@@ -14,11 +14,11 @@ import re
 import signal
 import subprocess
 import tempfile
-import threading
 import time
 from contextlib import suppress
 from dataclasses import dataclass
 
+from kei_exp.kie.extract.cli_inactivity import CliWatchdog
 from kei_exp.kie.extract.llm import EXTRACT_TIMEOUT, ModelOutputError, Reply, _plain
 
 # The budget bounds system, source and schema bytes below Linux's 128 KiB limit on one argument, so the CLI's inline
@@ -51,6 +51,18 @@ def _environment(directory: str, max_tokens: int | None = None) -> dict[str, str
     if max_tokens is not None:
         environment["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max_tokens)
     return environment
+
+
+def _model_output(event: dict) -> bool:
+    if event.get("type") == "result":
+        return isinstance(event.get("structured_output"), dict)
+    if event.get("type") != "stream_event":
+        return False
+    delta = event["event"].get("delta")
+    if not isinstance(delta, dict):
+        return False
+    key = {"input_json_delta": "partial_json", "text_delta": "text", "thinking_delta": "thinking"}.get(delta.get("type"))
+    return key is not None and isinstance(delta.get(key), str) and bool(delta[key])
 
 
 def _binary() -> str:
@@ -143,17 +155,7 @@ class ClaudeCodeChat:
             process = subprocess.Popen(arguments, cwd=directory, env=_environment(directory, reserve),
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                        text=True, encoding="utf-8", start_new_session=True)
-            # The deadline covers the source write too: a child that stops reading would otherwise block past it.
-            expired = threading.Event()
-
-            def expire():
-                expired.set()
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-
-            watchdog = threading.Timer(self.timeout, expire)
-            watchdog.daemon = True
-            watchdog.start()
+            watchdog = CliWatchdog(process.pid, self.timeout)
             result = None
             try:
                 try:
@@ -167,15 +169,22 @@ class ClaudeCodeChat:
                     except ValueError:
                         raise ModelOutputError("Claude Code wrote an unreadable event") from None
                     result = self._allowed(event, on_text) or result
-                process.wait()
-                if expired.is_set():
+                    if _model_output(event):
+                        watchdog.progress()
+                watchdog.close()
+                if watchdog.expired:
                     raise TimeoutError("Claude Code extraction call timed out")
+                try:
+                    process.wait(timeout=watchdog.remaining())
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    raise TimeoutError("Claude Code extraction call timed out") from None
                 if result is None:
                     raise ModelOutputError("Claude Code ended before completing extraction")
                 return result
             finally:
-                watchdog.cancel()
-                watchdog.join()  # never signal the group once it is reaped and its id may be reused
+                watchdog.close()
                 if process.poll() is None:
                     with suppress(ProcessLookupError):
                         os.killpg(process.pid, signal.SIGTERM)

@@ -152,7 +152,7 @@ it('lights Results rows and collapsed headers directly, including a hovered part
   const model: RailModel = { document: [], records: [{ index: 0, key: 'record', label: 'Record 1', state: 'finished', page: 1, rows, toCheck: 150 }],
     counts: { toCheck: 150, doubtful: 0, notReviewable: 0, required: 150, approved: 0, edited: 0, rejected: 0 } }
   const selection = createSelectionChannel(), renderRow = vi.fn((row: RailRow) => <span>{row.key}</span>)
-  const props = { model, article: false, finding: false, filter: 'all' as const, selectedKey: null,
+  const props = { model, article: false, finding: false, completed: true, filter: 'all' as const, selectedKey: null,
     linkedKeys: new Set<string>(), selection, onToggle: vi.fn(), renderRow }
   const { container, rerender } = render(<ReviewList {...props} isOpen={() => true} />)
   renderRow.mockClear()

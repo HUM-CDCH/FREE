@@ -149,7 +149,7 @@ async function upload(request: Request): Promise<{ pdf: Uint8Array; originalName
 }
 
 /** The bytes one admission stages: an upload's, or a retry's from its failed attempt's retained file. */
-export type AdmittedUpload = Readonly<{ pdf: Uint8Array; originalName: string; pageSource: 'pdf' | 'ingest' }>
+export type AdmittedUpload = Readonly<{ pdf: Uint8Array; originalName: string; pageSource: 'pdf' | 'ingest'; retryOf?: string }>
 
 /**
  * Admits validated bytes into an owned project: completed content replays at once (201 with its Source Document);
@@ -161,7 +161,7 @@ export async function admitUpload(
   store: Pick<IngestionStore, 'researcherAccountId' | 'findSourceDocumentByContent'>,
   dependencies: Dependencies,
   projectId: string,
-  { pdf, originalName, pageSource }: AdmittedUpload,
+  { pdf, originalName, pageSource, retryOf }: AdmittedUpload,
 ): Promise<Response> {
   const contentSha256 = createHash('sha256').update(pdf).digest('hex')
 
@@ -212,7 +212,12 @@ export async function admitUpload(
       deduplicationID: ingestDeduplicationId(projectId, contentSha256),
       duplicationPolicy: 'return-existing',
       authenticatedUser: owner,
-      attributes: { projectContextId: projectId },
+      // A retry can get an earlier DB timestamp if the wall clock steps back.
+      // Keep submission order on this Studio host separate from DBOS's retention clock.
+      attributes: {
+        projectContextId: projectId, studioStartedAt: performance.timeOrigin, submittedAfterMs: performance.now(),
+        ...(retryOf && { retryOf }),
+      },
     }, input)
     workflowId = handle.workflowID
   } catch (cause) {

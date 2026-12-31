@@ -7,6 +7,7 @@ import {
 } from '../shared/batchExtraction.contract'
 import { defaultHttpDurableApi, useDurableApi, type DurableApi } from './durableApi'
 import { readDurable } from './durableExtractionApi'
+import { reviewState } from './durableRailModel'
 import { decisionBody, finalizable, type GridAction, type GridValue } from './batchReviewGrid'
 
 export type MemberGridState =
@@ -115,7 +116,8 @@ export function useBatchReviewGrid(
   // elsewhere. The grid holds the batch's reviewable members only, each shown as loading until its first read.
   const eligible = batch.members.filter(gridMember)
   const memberKey = JSON.stringify(
-    eligible.map((member) => [member.extractionId, member.currentReview, member.executionStatus]),
+    eligible.map((member) => [member.extractionId, member.currentReview, member.executionStatus,
+      member.resultSchemaRevisionId, member.resultReviewed]),
   )
   useEffect(() => {
     const controller = new AbortController()
@@ -157,6 +159,7 @@ export function useBatchReviewGrid(
         ])
       }
       setSaving(byMember.keys())
+      let changedReview = false
       await pool([...byMember], CONCURRENCY, async ([id, own]) => {
         const state = members.get(id)
         if (state?.status !== 'ready') return
@@ -168,6 +171,7 @@ export function useBatchReviewGrid(
               value.id,
               decisionBody(value, state.page.snapshotVersion, action, edited),
             )
+            if (reviewState(state.page) === 'reviewed') changedReview = true
           } catch (error) {
             failure = failureText(error, 'Unable to save the decision.')
             break
@@ -180,8 +184,11 @@ export function useBatchReviewGrid(
           )
         }
       })
+      // One successful correction invalidates a review, even if a later
+      // value in this same action failed. A completed batch no longer polls.
+      if (changedReview) onFinalized?.()
     },
-    [durableApi, members, load, setSaving, update],
+    [durableApi, members, load, setSaving, update, onFinalized],
   )
 
   /** Finalizes one member's shown results and Decision Version: an explicit action on that named pair. */

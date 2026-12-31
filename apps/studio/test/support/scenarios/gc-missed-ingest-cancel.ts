@@ -6,14 +6,14 @@ import { createResearcherProjectStore } from 'db'
 import { keiConvertWorkflowId } from 'extraction/kei-handoff'
 import { createSourceDocumentIngestion } from '../../../api/source_documents.js'
 import type { GarbageSummary } from '../../../api/_garbage_workflow.js'
-import { launchStudioDbos, shutdownStudioDbos, studioDbos } from '../../../server/dbos.js'
+import { COLLECT_GARBAGE_SCHEDULE, databaseClockMs, launchStudioDbos, shutdownStudioDbos, studioDbos } from '../../../server/dbos.js'
 import { awaitWorkflowOutcome } from '../../../server/workflowOutcome.js'
 import { applyStudioSchedules, registerStudioWorkflows } from '../../../server/workflows.js'
 import { orphanPayloadRows } from '../garbage.js'
 import { uploadRequest } from '../ingestion.js'
 import { requiredScenarioValue, scenarioDbosOptions } from '../scenarioEnvironment.js'
 
-type Observations={ingestId:string;convertId:string;repaired?:GarbageSummary;currentIngestStatus?:string|null}
+type Observations={ingestId:string;convertId:string;repaired?:GarbageSummary;currentIngestStatus?:string|null;cancelledAt?:number}
 
 /** Crash after domain deletion, repair the missed cancellations, then prove the next boot can collect history. */
 export async function run({firstRun,env}:{firstRun:boolean;env:NodeJS.ProcessEnv}):Promise<void> {
@@ -22,12 +22,27 @@ export async function run({firstRun,env}:{firstRun:boolean;env:NodeJS.ProcessEnv
   const schema = required('FREE_TEST_DBOS_SCHEMA')
   const project = required('FREE_TEST_PROJECT')
   const observations = required('GC_OBSERVATIONS')
+  const before = firstRun ? undefined : JSON.parse(readFileSync(observations, 'utf8')) as Observations
+  if (before?.repaired) {
+    // Cancelled rows become collectible only after a strictly later database boot timestamp.
+    // The test host's wall clock can step back between the two child processes.
+    if (before.cancelledAt === undefined) throw new Error('Missing cancellation timestamp.')
+    const deadline = performance.now() + 10_000
+    while (await databaseClockMs(url) <= before.cancelledAt) {
+      if (performance.now() > deadline) throw new Error('Database clock did not advance past the cancellation.')
+      await delay(50)
+    }
+  }
   await launchStudioDbos({
     ...scenarioDbosOptions(required),
     register: registerStudioWorkflows,
-    schedule: applyStudioSchedules,
+    schedule: async () => {
+      await applyStudioSchedules()
+      // Only the explicit sweeps below should compete for this test's deleted history.
+      await DBOS.pauseSchedule(COLLECT_GARBAGE_SCHEDULE)
+    },
   })
-  if(firstRun) {
+  if(!before) {
     const store=createResearcherProjectStore(required('FREE_TEST_ACCOUNT'))
     const pdf=new Uint8Array(await readFile(required('FREE_TEST_PDF')))
     const response=await createSourceDocumentIngestion(store)(uploadRequest(project,pdf))
@@ -45,11 +60,14 @@ export async function run({firstRun,env}:{firstRun:boolean;env:NodeJS.ProcessEnv
     process.kill(process.pid,'SIGKILL')
     return
   }
-  const before=JSON.parse(readFileSync(observations,'utf8')) as Observations
-  const summary=await (await DBOS.triggerSchedule('collectGarbage')).getResult() as GarbageSummary
-  const currentIngestStatus=(await studioDbos().admission.getWorkflow(before.ingestId))?.status??null
+  if (before.cancelledAt !== undefined && studioDbos().bootTimestampMs <= before.cancelledAt) {
+    throw new Error('Database clock stepped back during startup. Cancelled history must be retained for this boot.')
+  }
+  const summary=await (await DBOS.triggerSchedule(COLLECT_GARBAGE_SCHEDULE)).getResult() as GarbageSummary
+  const current=await studioDbos().admission.getWorkflow(before.ingestId)
+  const currentIngestStatus=current?.status??null
   if(!before.repaired) {
-    writeFileSync(observations,JSON.stringify({...before,repaired:summary,currentIngestStatus}))
+    writeFileSync(observations,JSON.stringify({...before,repaired:summary,currentIngestStatus,cancelledAt:current?.updatedAt}))
     process.kill(process.pid,'SIGKILL')
     return
   }

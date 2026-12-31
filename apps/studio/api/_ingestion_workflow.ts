@@ -79,7 +79,7 @@ async function completed(store: IngestionStore, input: IngestionInput, ports: In
   try {
     pageCount = await packagePageCount(existing.descriptor, ports.packageStore)
   } catch {
-    // As the request's own precheck answers it: the attempt still ends, and removes its staged file.
+    // The retained package could not be verified. Preserve this upload for an explicit retry.
     return { ok: false, status: 502, code: 'source_artifact_unavailable', message: 'The retained canonical package is unavailable.' }
   }
   return { ok: true, sourceDocument: ingestedOutput(existing), pageCount }
@@ -118,7 +118,8 @@ export async function ingestSourceWorkflow(input: IngestionInput, ports: Ingesti
   // Active deduplication is not permanent replay: content published after the request's precheck replays here.
   const replay = await steps.step('replayCompletedContent', () => completed(store, input, ports))
   if (replay) {
-    await removeStaged(ports, input.source)
+    // Keep the original step even on a failed replay, for in-flight workflow histories.
+    await removeStaged(ports, input.source, { keepForRetry: !replay.ok })
     return replay
   }
   const child = keiConvertWorkflowId(ingestWorkflowId(input.projectContextId, input.attemptId))

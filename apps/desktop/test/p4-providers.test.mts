@@ -431,6 +431,66 @@ test('NuExtract uses native template generation for direct and chat edits', asyn
   assert.deepEqual(bodies.map(body => body.model), [target.model, interaction.model, target.model])
 })
 
+test('NuExtract jobs saved before native fields preserve the original probe, tokenizer and completion', async t => {
+  resetTransportCapabilityCaches()
+  const config: ModelConfig = {
+    providerId: 'vllm', id: 'nuMind/NuExtract3-FP8', baseUrl: 'https://example.invalid/v1',
+    contextTokens: 32_768, maxTokens: 8192, legacyNuExtract: true,
+  }
+  const sent: any[] = []
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const body = JSON.parse(String(init.body))
+    sent.push(body)
+    if (String(url).endsWith('/tokenize')) return Response.json({ count: 40, max_model_len: 32_768 })
+    const check = body.response_format?.json_schema.schema.properties.check?.enum?.[0]
+    return Response.json({
+      choices: [{ message: { content: JSON.stringify({ title: 'Atlante', check }) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 40, completion_tokens: 18 },
+    })
+  })
+  await probe(config)
+  await tokenize(config, { ...SIMPLE_REQ, probe: false }, new AbortController().signal)
+  await complete(config, SIMPLE_REQ)
+  assert.equal(sent.length, 3)
+  for (const body of sent) {
+    assert.equal(body.messages.length, 2)
+    assert.equal(body.chat_template_kwargs.template, undefined)
+  }
+  assert.deepEqual(sent[1].messages, sent[2].messages)
+  assert.equal(sent[2].response_format.type, 'json_schema')
+})
+
+test('NuExtract preflight runs a native field probe with a fresh challenge and rejects a replay', async t => {
+  const config: ModelConfig = {
+    providerId: 'vllm', id: 'nuMind/NuExtract3-FP8', baseUrl: 'https://example.invalid/v1',
+    contextTokens: 32_768, maxTokens: 8192,
+  }
+  const sent: any[] = []
+  let first: string | undefined
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const body = JSON.parse(String(init.body))
+    sent.push(body)
+    first ??= /Check: ([0-9a-f]{32})/.exec(body.messages[0].content)?.[1]
+    return Response.json({
+      choices: [{ message: { content: JSON.stringify({ title: 'Atlante', check: first }) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 48, completion_tokens: 40 },
+    })
+  })
+  await probe(config)
+  await assert.rejects(probe(config), /incompatible_schema/)
+  assert.equal(sent.length, 2)
+  assert.notEqual(sent[0].messages[0].content, sent[1].messages[0].content)
+  for (const body of sent) {
+    assert.equal(body.response_format, undefined)
+    assert.equal(body.messages.length, 1)
+    assert.equal(body.messages[0].role, 'user')
+    assert.match(body.messages[0].content, /^Title: Atlante\nCheck: [0-9a-f]{32}$/)
+    assert.deepEqual(JSON.parse(body.chat_template_kwargs.template), {
+      title: 'verbatim-string', check: 'verbatim-string',
+    })
+  }
+})
+
 test('NuExtract uses the same native fields template for counting and dispatch, with no generic retry', async t => {
   const config: ModelConfig = {
     providerId: 'vllm', id: 'nuMind/NuExtract3-FP8', baseUrl: 'https://example.invalid/v1',
@@ -649,6 +709,22 @@ writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
     CLAUDE_CODE_USE_VERTEX: process.env.CLAUDE_CODE_USE_VERTEX ?? null,
   },
 }))
+if (args.includes('stream-json') && args.includes('--verbose') && args.includes('--include-partial-messages')) {
+  const delta = value => ({ type: 'stream_event', event: { type: 'content_block_delta', delta: value } })
+  const events = [
+    { type: 'system', subtype: 'init', tools: [], mcp_servers: [] },
+    { type: 'rate_limit_event' },
+    delta({ type: 'text_delta', text: '' }),
+    delta({ type: 'thinking_delta', thinking: 'ragionamento' }),
+    delta({ type: 'text_delta', text: '{"title":"At' }),
+    delta({ type: 'input_json_delta', partial_json: 'lante"}' }),
+    { type: 'assistant', message: { content: [{ type: 'text', text: 'Not the final result' }] } },
+  ]
+  if (mode === 'tool') events.push({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read' }] } })
+  if (mode === 'duplicate') events.push({ type: 'result', subtype: 'success', result: 'another result' })
+  process.stdout.write(events.map(value => JSON.stringify(value)).join('\\r\\n') + '\\r\\n')
+  if (mode === 'unfinished') process.exit(0)
+}
 if (mode === 'permission_denial') {
   process.stdout.write(JSON.stringify({
     type: 'result',
@@ -724,7 +800,7 @@ process.stdout.write(JSON.stringify({
   let chunks = 0
   const reply = await complete(cfg, { ...SIMPLE_REQ, onProviderData: () => { chunks++ } },
     undefined, undefined, undefined, fakeClaude)
-  assert.ok(chunks > 0, 'a CLI response must extend the extraction inactivity clock')
+  assert.equal(chunks, 4, 'only the three non-empty model deltas and final result extend the extraction clock')
   assert.equal(reply.text, JSON.stringify({ title: 'Atlante' }))
   assert.equal(reply.inputTokens, 50)
   assert.equal(reply.outputTokens, 14)
@@ -737,7 +813,9 @@ process.stdout.write(JSON.stringify({
   for (const requiredFlag of [
     '-p',
     '--output-format',
-    'json',
+    'stream-json',
+    '--verbose',
+    '--include-partial-messages',
     '--tools',
     '--permission-mode',
     'dontAsk',
@@ -758,6 +836,18 @@ process.stdout.write(JSON.stringify({
     CLAUDE_CODE_USE_BEDROCK: null,
     CLAUDE_CODE_USE_VERTEX: null,
   })
+
+  // Extraction streams must end in exactly one result, without tools. Non-extraction calls keep JSON mode.
+  for (const mode of ['tool', 'duplicate', 'unfinished', 'permission_denial', 'multi_turn']) {
+    writeFileSync(modePath, mode, 'utf8')
+    await assert.rejects(() => complete(cfg, { ...SIMPLE_REQ, onProviderData() {} },
+      undefined, undefined, undefined, fakeClaude), mode === 'unfinished' ? /provider_unavailable/ : /incompatible_schema/)
+  }
+  writeFileSync(modePath, 'ok', 'utf8')
+  await complete(cfg, SIMPLE_REQ, undefined, undefined, undefined, fakeClaude)
+  const plain = JSON.parse(readFileSync(capturePath, 'utf8')).args
+  assert.equal(plain[plain.indexOf('--output-format') + 1], 'json')
+  assert.ok(!plain.includes('--include-partial-messages'))
 
   // 3) Hard failure on permission_denials.
   writeFileSync(modePath, 'permission_denial', 'utf8')
@@ -3682,7 +3772,7 @@ test('P4R2-10, P4R2-12, P4R2-13, P4R2-14, P4R2-15: selective reprocess carry-for
   assert.equal(batchV6Replay.disposition, 'replayed', 'P4R2-14: legacy v6 batch row with matching members MUST replay cleanly')
   assert.equal(batchV6Replay.batchExtraction.batchExtractionId, batch1.batchExtraction.batchExtractionId)
 
-  // P4R2-15 (a): Mutating member 1's effective startPage MUST prevent false replay!
+  // P4R2-15 (a): Changing member 1's start page keeps the original admission and the updated input history.
   const member1Id = batch1.batchExtraction.members[0]!.extractionId
   const m1Head = (await ws.call('durableRead', { id: member1Id })) as { controlVersion: number }
   const m1Staged = (await ws.call('durableSaveSelection', {
@@ -3697,7 +3787,7 @@ test('P4R2-10, P4R2-12, P4R2-13, P4R2-14, P4R2-15: selective reprocess carry-for
     selectionId: m1Staged.selectionId,
     reprocessValueIds: [],
   })
-  // Resume member1 to complete so src1 is no longer busy while retaining its adopted startPage: 2 selection!
+  // Complete a new cut with the adopted start page.
   await ws.call('resume', { id: member1Id, confirmedUnknown: false })
   await engine.idle()
   assert.equal(q.get(member1Id).state, 'complete')
@@ -3710,8 +3800,9 @@ test('P4R2-10, P4R2-12, P4R2-13, P4R2-14, P4R2-15: selective reprocess carry-for
     target: liveFieldsSingle,
   })) as { disposition: string; batchExtraction: { batchExtractionId: string } }
   await engine.idle()
-  assert.equal(batchAfterMemberDrift.disposition, 'created', 'P4R2-15: mutated member startPage MUST block false batch replay')
-  assert.notEqual(batchAfterMemberDrift.batchExtraction.batchExtractionId, batch1.batchExtraction.batchExtractionId)
+  assert.equal(batchAfterMemberDrift.disposition, 'replayed')
+  assert.equal(batchAfterMemberDrift.batchExtraction.batchExtractionId, batch1.batchExtraction.batchExtractionId)
+  assert.equal(q.get(member1Id).inputs.startPage, 2)
 
   // P4R2-15 (b): Changing target token limits changes batch selectionDigest AND blocks false replay!
   q.write(() => {
@@ -4212,7 +4303,7 @@ test('P4R3-7, P4R3-8, P4R3-9, P4R3-10, P4R3-11, P4R3-14: idempotent URL canonica
   assert.equal(store.size, storeCountBeforeBudgetReject, 'P4R3-14: rejected Catalog budget must NOT stage credentials')
 })
 
-test('P4R3-3, P4R3-4, P4R3-5, P4R3-13: refuse late Claude continuation token after failed pre-auth, enforce expectedReasoningTarget, resumeBatch session & per-connection HTTP pinning, and paged batch dedup beyond 20 drifted rows', async (t) => {
+test('P4R3-3, P4R3-4, P4R3-5, P4R3-13: refuse late Claude continuation token after failed pre-auth, enforce expectedReasoningTarget, resumeBatch session & per-connection HTTP pinning, and paged batch dedup beyond 50 different admissions', async (t) => {
   const { q, lib, root, file } = fixture(t)
   const dir = mkdtempSync(join(tmpdir(), 'free-p4r3-batch-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -4665,7 +4756,7 @@ if (args[0] === 'auth' && args[1] === 'status') {
   }
   await engine.idle()
 
-  // --- P4R3-13: Batch deduplication pages past >20 newer forced drifted batches to find an older valid completed match ---
+  // --- P4R3-13: Page past newer admissions with a different starting page ---
   await ws.call('providerConfigApply', {
     expectedConfigRevision: conns.getConfigRevision(),
     config: {
@@ -4700,36 +4791,21 @@ if (args[0] === 'auth' && args[1] === 'status') {
   await engine.idle()
   assert.equal(originalBatch.disposition, 'created')
 
-  // Create 22 newer forced batches with the same original digest, then drift each one's member startPage=2!
-  for (let i = 0; i < 22; i++) {
-    const forced = (await ws.call('openBatchExtraction', {
+  // More than a page of distinct admissions on the same document. The original
+  // request must still reach its own batch without paying for another extraction.
+  for (let i = 0; i < 51; i++) {
+    await ws.call('openBatchExtraction', {
       projectId: proj.id,
       schemaRevisionId: catRev.id,
       strategy: 'CATALOG',
       sourceDocumentIds: [src1.documentId],
+      startPage: 2,
       force: true,
       target: batchTarget,
-    })) as { batchExtraction: { members: Array<{ extractionId: string }> } }
-    await engine.idle()
-    const mid = forced.batchExtraction.members[0]!.extractionId
-    const mHead = q.get(mid)
-    const staged = (await ws.call('durableSaveSelection', {
-      id: mid,
-      expectedControlVersion: mHead.controlVersion,
-      schemaRevisionId: catRev.id,
-      startPage: 2,
-    })) as { selectionId: string; controlVersion: number }
-    await ws.call('durableAdoptSelection', {
-      id: mid,
-      expectedVersion: staged.controlVersion,
-      selectionId: staged.selectionId,
-      reprocessValueIds: [],
     })
-    await ws.call('resume', { id: mid, confirmedUnknown: false })
     await engine.idle()
   }
 
-  // Unforced openBatchExtraction MUST page past all 22 drifted batches and replay `originalBatch`!
   const replayedOld = (await ws.call('openBatchExtraction', {
     projectId: proj.id,
     schemaRevisionId: catRev.id,
@@ -4737,7 +4813,7 @@ if (args[0] === 'auth' && args[1] === 'status') {
     sourceDocumentIds: [src1.documentId],
     target: batchTarget,
   })) as { disposition: string; batchExtraction: { batchExtractionId: string } }
-  assert.equal(replayedOld.disposition, 'replayed', 'P4R3-13: dedup must page past >20 drifted batches to find older valid match')
+  assert.equal(replayedOld.disposition, 'replayed')
   assert.equal(replayedOld.batchExtraction.batchExtractionId, originalBatch.batchExtraction.batchExtractionId)
 })
 
@@ -7090,12 +7166,13 @@ test('P4R6-3, P4R6-6, P4R6-11, P4R6-12: restored job Change-inputs clean-restart
   assert.equal(replayV6.disposition, 'replayed', 'P4R6-6: legacy v6 %3b batch MUST replay cleanly when opened with canonical %3B')
   assert.equal(replayV6.batchExtraction.batchExtractionId, v6BatchId)
 
-  // Case (b): Legacy v7 full-target digest hashed with unnormalized `%3b` (distinct from canonical `%3B` digest!)
-  q.write(() => {
-    q.db.prepare('DELETE FROM batch_extraction_member WHERE batchId=?').run(v6BatchId)
-    q.db.prepare('DELETE FROM batch_extraction WHERE id=?').run(v6BatchId)
-  })
+  // Case (b): The newer v7 admission with an unnormalized URL wins over
+  // the older v6 admission, even though the v6 digest matches directly.
   const v7UnnormBatchId = randomUUID()
+  const v7Job = q.admit('p4r6-6-v7-job', {
+    ...q.get(v6Job.id).inputs, batchId: v7UnnormBatchId, selectionId: randomUUID(),
+  })
+  q.command(v7Job.id, 'STOP')
   const v7UnnormDigest = fingerprint({
     projectId: projA.id,
     schemaRevisionId: revA.id,
@@ -7121,7 +7198,7 @@ test('P4R6-3, P4R6-6, P4R6-11, P4R6-12: restored job Change-inputs clean-restart
       .run(v7UnnormBatchId, projA.id, revA.id, 'CATALOG', v7UnnormDigest, '2026-12-17T01:00:00Z')
     q.db
       .prepare('INSERT INTO batch_extraction_member(batchId,ordinal,extractionId,sourceDocumentId,sourceRevisionId) VALUES(?,0,?,?,?)')
-      .run(v7UnnormBatchId, v6Job.id, srcA.documentId, srcA.id)
+      .run(v7UnnormBatchId, v7Job.id, srcA.documentId, srcA.id)
   })
   const replayV7 = (await wsA.call('openBatchExtraction', {
     projectId: projA.id,
@@ -8261,7 +8338,7 @@ test('P4R7-3, P4R7-4, P4R7-9, P4R7-10, P4R7-11: pre-preference older backup & co
   assert.equal(bareGoogleHits, 2, 'P4R7-11: Google probe with bare "for gemini-2.0-flash." refusal MUST succeed via prompt-only fallback')
 })
 
-test('P4R8-1, P4R8-2, P4R8-7, P4R8-9, P4R8-10: pre-autosave credentialGenerations pin, intermediate-provider batch replay rejection, preflight rollback preserving unknown outcomes & selection, property validation fallback rejection, and Ollama custom:latest. refusal acceptance', async (t) => {
+test('P4R8-1, P4R8-2, P4R8-7, P4R8-9, P4R8-10: pre-autosave credentialGenerations pin, intermediate-provider provenance on replay, preflight rollback preserving unknown outcomes & selection, property validation fallback rejection, and Ollama custom:latest. refusal acceptance', async (t) => {
   resetTransportCapabilityCaches()
   const { q, lib, root, file } = fixture(t)
 
@@ -8409,7 +8486,7 @@ test('P4R8-1, P4R8-2, P4R8-7, P4R8-9, P4R8-10: pre-autosave credentialGeneration
   )
   assert.equal(transportCalls, 0, 'P4R8-1: replacement credential B must NEVER be dispatched by editSchema or schemaChat')
 
-  // --- P4R8-2: Batch replay MUST reject a batch whose retained values/checkpoints were produced by an intermediate provider B ---
+  // --- P4R8-2: Reopen the admission on A while retaining the provenance of values produced by B ---
   const targetA = await connections.add({
     provider: 'openai-compatible',
     model: 'prov-a-r8',
@@ -8615,22 +8692,34 @@ test('P4R8-1, P4R8-2, P4R8-7, P4R8-9, P4R8-10: pre-autosave credentialGeneration
   assert.equal(q.get(jobAId).state, 'complete')
   assert.equal(q.get(jobAId).version, 2)
 
-  // Step 5: Request identical unforced batch against A -> MUST NOT replay!
+  // Step 5: Reopening A is free. B's retained value is still attributed to B.
   phase = 'complete-fresh'
-  const openedA2 = (await ws2.call('openBatchExtraction', {
+  const requestedA = {
     projectId: proj2.id,
     schemaRevisionId: rev2.id,
     strategy: 'CATALOG',
     sourceDocumentIds: [src2.documentId],
     target: targetA,
-  })) as { disposition: string; batchExtraction: { batchExtractionId: string } }
+  }
+  const openedA2 = await ws2.call('openBatchExtraction', requestedA) as {
+    disposition: string
+    batchExtraction: { batchExtractionId: string; members: Array<{ extractionId: string; inputsRevised?: boolean }> }
+  }
   await eng2.idle()
-  assert.equal(
-    openedA2.disposition,
-    'created',
-    'P4R8-2: unforced batch on A MUST NOT replay a batch whose retained checkpoint/values were produced by intermediate provider B',
-  )
-  assert.notEqual(openedA2.batchExtraction.batchExtractionId, batchAId)
+  assert.equal(openedA2.disposition, 'replayed')
+  assert.equal(openedA2.batchExtraction.batchExtractionId, batchAId)
+  assert.equal(openedA2.batchExtraction.members[0]!.extractionId, jobAId)
+  assert.equal(openedA2.batchExtraction.members[0]!.inputsRevised, true)
+  assert.equal(q.get(jobAId).version, 2)
+  assert.equal(q.latest(jobAId, 2)?.snapshot.values[0]?.selectionId, selectionBId)
+  assert.equal(q.selection(jobAId, selectionBId)?.inputs.model, targetB.model)
+
+  const freshA = await ws2.call('openBatchExtraction', { ...requestedA, force: true }) as typeof openedA2
+  await eng2.idle()
+  assert.equal(freshA.disposition, 'created')
+  assert.notEqual(freshA.batchExtraction.batchExtractionId, batchAId)
+  assert.ok(!freshA.batchExtraction.members[0]!.inputsRevised)
+  assert.equal(q.latest(freshA.batchExtraction.members[0]!.extractionId, 1)?.snapshot.values[0]?.modelValue, 'Fresh A')
 
   // --- P4R8-7: External Fields OS keychain replacement while Reasoning verifies during Batch Resume MUST preserve unknown outcomes & prior selection on preflight rejection ---
   const r7Fields = await connections.add({

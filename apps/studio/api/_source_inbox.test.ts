@@ -3,6 +3,7 @@ import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'n
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { studioDataRoot } from 'db'
+import { studioFixtureDirectory } from 'db/test-data-home'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   listStagedSources,
@@ -13,6 +14,15 @@ import {
   stageSource,
   uploadSourcePath,
 } from './_source_inbox'
+
+it('keeps the default package store and inbox under the disposable data home', () => {
+  const prefix = join(tmpdir(), 'free-studio-test-')
+  const homeKey = process.platform === 'win32' ? 'LOCALAPPDATA' : process.platform === 'darwin' ? 'HOME' : 'XDG_DATA_HOME'
+  const root = process.env[homeKey]!
+  expect(root.startsWith(prefix)).toBe(true)
+  expect(studioDataRoot()).toBe(studioFixtureDirectory(root))
+  expect(sourceInboxRoot()).toBe(join(studioDataRoot(), 'source-inbox'))
+})
 
 const PROJECT = '11111111-1111-4111-8111-111111111111'
 const OTHER_PROJECT = '22222222-2222-4222-8222-222222222222'

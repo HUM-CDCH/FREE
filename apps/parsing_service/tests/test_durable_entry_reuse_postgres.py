@@ -393,7 +393,10 @@ def faulted(pool,routine,*args):
 CoordinationPool.call=faulted
 durable_extract.configure(url)
 DBOS(config=config.dbos_config(url,'entry-reuse',log_level='WARNING'))
-boot.set_timestamp(boot.database_clock_ms(url))
+if hasattr(boot,'read_boundary'):
+    boot.set_boundary(boot.read_boundary(url))
+else:  # BASELINE_SRC can name a worker built before the stop snapshot.
+    boot.set_timestamp(boot.database_clock_ms(url))
 DBOS.launch();config.register_queues(polling_interval_sec=.1)
 Path(os.environ['SERVING']).touch()
 while True:time.sleep(.1)

@@ -456,17 +456,18 @@ class SuryaConvert(unittest.TestCase):
         orig_check = pdf.check_render_size
 
         def spy_check(w, h, n, dpi):
-            dpis.append(dpi)
+            dpis.append((n, dpi))
             return orig_check(w, h, n, dpi)
 
         with patch.object(pdf, "_layout", side_effect=fake_layout), \
              patch.object(pdf, "decide_device", return_value="cpu"), \
              patch.object(pdf, "check_render_size", side_effect=spy_check), \
+             patch.object(pdf.cut_module, "check_render_size", side_effect=spy_check), \
              patch.object(_AutoProcessor, "from_pretrained", FakeProcessor.from_pretrained), \
              patch.object(_AutoModelForImageTextToText, "from_pretrained", FakeModel.from_pretrained):
             summary = pdf.convert(mixed, run, ocr=True, local=self.local, ocr_model="surya")
 
-        self.assertTrue(dpis and all(d == 250 for d in dpis))
+        self.assertEqual(dpis, [(1, 144), (2, 144), (2, 250)])
         self.assertEqual(summary["ocr"]["model"], "datalab-to/surya-ocr-2")
         self.assertEqual(summary["incompletePages"], [])
         data = load_result(run / "result", source_sha256=sha256_file(mixed))

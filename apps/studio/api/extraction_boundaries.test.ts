@@ -15,7 +15,7 @@ function specifiers(source: string): string[] {
 const research = (specifier: string) => /experiments\/extraction|docs\/validation/.test(specifier)
 /** The pure parts of the extraction package a browser may load; the runtime (its root, workflows, batch, kei) is not. */
 const BROWSER_EXTRACTION = new Set(['extraction/allowed-values', 'extraction/extraction-method', 'extraction/parsed-document', 'extraction/schema', 'extraction/durable-types',
-  'extraction/table-cell-review', 'extraction/value-disagreement'])
+  'extraction/table-cell-review', 'extraction/value-disagreement', 'extraction/gliformer-compatibility', 'extraction/stable-json'])
 const extractionRuntime = (specifier: string) =>
   (specifier === 'extraction' || specifier.startsWith('extraction/')) && !BROWSER_EXTRACTION.has(specifier)
 
@@ -36,6 +36,10 @@ describe('extraction method boundaries (design §8)', () => {
         'articleSettingsIssues', 'identityFieldIssues', 'keiMethodOptions'])
         expect(source.includes(forbidden), `${handler} uses ${forbidden}`).toBe(false)
     }
+  })
+
+  it('the grid serializer stays independent of the extraction runtime', () => {
+    expect(specifiers(read('../../packages/extraction/src/stable-json.ts'))).toEqual([])
   })
 
   it('browser code never imports the extraction runtime, experiments or validation reports', () => {

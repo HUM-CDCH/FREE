@@ -1,7 +1,8 @@
 import type { WorkflowStatus } from '@dbos-inc/dbos-sdk'
 import { INTERRUPTED_FAILURE } from 'db'
 import { describe, expect, it } from 'vitest'
-import { attemptOf, classifyOutcome, isQuiescent } from './_source_ingestion_outcome.js'
+import { workflowBoot, isQuiescent } from '../server/workflowQuiescence.js'
+import { attemptOf, classifyOutcome } from './_source_ingestion_outcome.js'
 
 const PROJECT = '52000000-0000-4000-8000-000000000001'
 const DOC = '52000000-0000-4000-8002-000000000001'
@@ -49,13 +50,16 @@ describe('attemptOf', () => {
 
 describe('isQuiescent (M6: history may go)', () => {
   it('lets SUCCESS and ERROR go, and stopped rows only when updated before this boot', () => {
-    expect(isQuiescent(status({ status: 'SUCCESS' }), BOOT)).toBe(true)
-    expect(isQuiescent(status({ status: 'ERROR' }), BOOT)).toBe(true)
+    const boot = workflowBoot(BOOT, [])
+    expect(isQuiescent(status({ status: 'SUCCESS' }), boot)).toBe(true)
+    expect(isQuiescent(status({ status: 'ERROR' }), boot)).toBe(true)
     for (const stopped of ['CANCELLED', 'MAX_RECOVERY_ATTEMPTS_EXCEEDED']) {
-      expect(isQuiescent(status({ status: stopped, updatedAt: BOOT - 1 }), BOOT)).toBe(true)
-      expect(isQuiescent(status({ status: stopped, updatedAt: BOOT }), BOOT)).toBe(false)
-      expect(isQuiescent(status({ status: stopped, updatedAt: undefined }), BOOT)).toBe(false)
+      const prior = status({ status: stopped, updatedAt: BOOT - 1 })
+      expect(isQuiescent(prior, boot)).toBe(false)
+      expect(isQuiescent(prior, workflowBoot(BOOT, [prior]))).toBe(true)
+      expect(isQuiescent(status({ status: stopped, updatedAt: BOOT }), boot)).toBe(false)
+      expect(isQuiescent(status({ status: stopped, updatedAt: undefined }), boot)).toBe(false)
     }
-    expect(isQuiescent(status({ status: 'PENDING' }), BOOT)).toBe(false)
+    expect(isQuiescent(status({ status: 'PENDING' }), boot)).toBe(false)
   })
 })

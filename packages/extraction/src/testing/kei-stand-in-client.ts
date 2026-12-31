@@ -23,7 +23,7 @@ export type KeiStandInProcess = Readonly<{
   deleteRunsRequests(): Promise<readonly KeiDeleteRunsRequest[]>
   /** Kills the stand-in without letting it stop (a kei crash) and waits for it to exit. */
   kill(signal?: NodeJS.Signals): Promise<void>
-  /** Stops the stand-in (SIGTERM closes its server and DBOS) and waits for it to exit. */
+  /** Requests a clean server and DBOS shutdown and waits for exit code zero. */
   stop(): Promise<void>
 }>
 
@@ -46,10 +46,11 @@ export async function spawnKeiStandIn(options: {
       ...process.env,
       KEI_STAND_IN_DATABASE_URL: options.databaseUrl,
       KEI_STAND_IN_SCHEMA: options.schema,
+      KEI_STAND_IN_STOP_ON_EOF: process.platform === 'win32' ? '1' : '0',
       KEI_STAND_IN_PORT: String(options.port ?? 0),
       ...(options.fixture === undefined ? {} : { KEI_STAND_IN_FIXTURE: options.fixture }),
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['pipe', 'pipe', 'pipe'],
   })
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
     child.once('exit', (code, signal) => resolve({ code, signal })))
@@ -108,7 +109,9 @@ export async function spawnKeiStandIn(options: {
     },
     async stop() {
       if (!running()) return
-      child.kill('SIGTERM')
+      // Windows cannot deliver SIGTERM to Node handlers. Close our private input pipe instead.
+      if (process.platform === 'win32') child.stdin.end()
+      else child.kill('SIGTERM')
       const timer = setTimeout(() => child.kill('SIGKILL'), STOP_MS)
       const { code, signal } = await exited
       clearTimeout(timer)

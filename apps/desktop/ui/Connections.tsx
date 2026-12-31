@@ -93,7 +93,7 @@ export function codexCatalogMessage(state: CodexCatalogState): { tone: 'status' 
   }
   const { status, models } = state.result
   if (status === 'not_installed') {
-    return { tone: 'alert', text: 'Codex CLI is not installed. Download Codex CLI above or switch Provider to OpenAI or OpenAI compatible.' }
+    return { tone: 'alert', text: 'Codex CLI is not installed. Download Codex CLI above or use an OpenAI or OpenAI-compatible API connection.' }
   }
   if (status === 'unauthenticated') {
     return { tone: 'alert', text: 'Not signed in to Codex. Click Sign in with Codex below, then click Refresh models.' }
@@ -681,7 +681,7 @@ export function CodexRuntimeCard({
 
       {runtime.supported && runtime.state === 'not_installed' && (
         <p className="text-ink-muted">
-          Codex CLI is optional and not bundled with FREE. Download it only if you want to sign in with a ChatGPT/OpenAI Codex account, or switch Provider to OpenAI or OpenAI compatible.
+          Codex CLI is optional and not bundled with FREE. Download it to sign in with a ChatGPT or OpenAI Codex account. OpenAI and OpenAI-compatible API connections work without it.
         </p>
       )}
 
@@ -1005,7 +1005,7 @@ export function CodexAuthSection({
 
       {auth.state === 'not_installed' && (
         <p className="text-ink-muted">
-          Codex CLI is not installed. Download Codex CLI above or switch Provider to OpenAI or OpenAI compatible.
+          Codex CLI is not installed. Download Codex CLI above or use an OpenAI or OpenAI-compatible API connection.
         </p>
       )}
 
@@ -2166,7 +2166,7 @@ export function CodexProviderRuntimePanel({
 export default function Connections({
   onClose,
   initialFocusRef,
-  initialProvider = 'codex-cli',
+  initialProvider,
   onBusyChange,
 }: {
   onClose?: () => void
@@ -2175,10 +2175,11 @@ export default function Connections({
   onBusyChange?: (busy: boolean) => void
 } = {}) {
   const providerConfigApi = useContext(ProviderConfigApiContext)
-  const [provider, setProvider] = useState<Spec['provider']>(initialProvider)
+  const [provider, setProvider] = useState<Spec['provider']>(initialProvider ?? 'codex-cli')
   if (providerConfigApi) {
     return (
       <ProviderConfigPage
+        initialProvider={initialProvider}
         onClose={onClose ?? (() => {})}
         initialFocusRef={initialFocusRef}
         onBusyChange={onBusyChange}

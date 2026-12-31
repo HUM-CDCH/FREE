@@ -332,6 +332,20 @@ describe('document reopen ExtractionModule projection', () => {
     expect(body.newestAttempt?.extractionId).toBe(other.extractionId)
   })
 
+  it('uses the producer of a linked historical snapshot and rejects unbound snapshot numbers', async () => {
+    const readDocumentExtractions = vi.fn(async () => ({
+      sourceRepresentationRevisionId: representationId,
+      latestAttempt: extraction, newestAttempt: extraction, latestReviewed: null,
+    }))
+    const reopen = createGetDocumentReopen({ getDocumentReopenSnapshot: async () => snapshot() }, extractionModule({ readDocumentExtractions }))
+    for (const q of ['?snapshotVersion=1', `?extractionId=${extractionId}&snapshotVersion=-1`])
+      expect((await reopen(url(q))).status).toBe(422)
+    expect(readDocumentExtractions).not.toHaveBeenCalled()
+    expect((await reopen(url(`?extractionId=${extractionId}&snapshotVersion=2`))).status).toBe(200)
+    expect(readDocumentExtractions).toHaveBeenNthCalledWith(1, expect.objectContaining({ extractionId, snapshotVersion: 2 }))
+    expect(readDocumentExtractions).toHaveBeenNthCalledWith(2, expect.not.objectContaining({ snapshotVersion: 2 }))
+  })
+
   it('names the Extraction the document opens on beside a routed older one', async () => {
     const newest = { ...extraction, extractionId: '88888888-8888-4888-8888-888888888888' }
     const module = extractionModule({

@@ -2,6 +2,8 @@ import {
   canonicalArticle, REFERENCE_ARTICLE, UNIFIED_CATALOG_DEFAULTS, UNIFIED_PREFERENCE_KEYS, type ActiveSettings, type UnifiedCatalogSettings,
 } from 'extraction/extraction-method'
 import type { ExtractionModelChoice } from '../shared/extraction.contract'
+import { DEPLOYMENT_CONNECTION_IDS, type DeploymentModels } from '../shared/modelConfig.contract'
+import { VLLM_RECOVERY_NOTICE } from '../shared/providerCatalog'
 import {
   ARTICLE_SECTIONS, CONTROL_LABELS, describeArticleValue, effectiveSummary,
 } from './providerConfig/advancedSettings'
@@ -49,6 +51,9 @@ export function settingsHeadline(settings: ActiveSettings): string {
   return `${defaults ? 'Service defaults · ' : ''}${effectiveSummary(settings.article)}`
 }
 
-export function modelsLine(models: ExtractionModelChoice | null): string {
-  return `Field values: ${models?.fields ?? 'deployment default'} · Reasoning: ${models?.reasoning ?? 'deployment default'}`
+export function modelsLine(models: ExtractionModelChoice | null, deployment?: DeploymentModels): string {
+  const destinations = `Field values: ${models?.fields ?? 'deployment default'} · Reasoning: ${models?.reasoning ?? 'deployment default'}`
+  const instruct = (!models?.fields || models.fields === 'instruct') &&
+    deployment?.connections.some(c => c.id === DEPLOYMENT_CONNECTION_IDS.instruct && c.provider === 'vllm')
+  return instruct ? `${destinations} · ${VLLM_RECOVERY_NOTICE}` : destinations
 }

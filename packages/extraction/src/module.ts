@@ -33,9 +33,9 @@ export function createExtractionModule(persistence: ExtractionPersistence): Extr
         )
       return result
     },
-    async listBatches({ projectContextId, limit = DEFAULT_LIMIT }) {
+    async listBatches({ projectContextId, limit = DEFAULT_LIMIT, beforeBatchExtractionId }) {
       if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new ExtractionError('invalid_request', 'The Batch Extraction limit must be between 1 and 100.')
-      const batches = await persistence.listBatches(projectContextId, limit)
+      const batches = await persistence.listBatches(projectContextId, limit, beforeBatchExtractionId)
       if (!batches) throw new ExtractionError('not_found', 'That Project Context was not found.')
       return batches
     },

@@ -31,23 +31,38 @@ import { createDurableReader, useKeyedController, type ControlReceipt } from './
 import { ADMISSION_UNCERTAIN, METHOD_CHANGED, isActive, useExtraction } from './useExtraction'
 import { useToast } from './useToast'
 import { chatRecipients } from '../shared/modelConfig.contract'
-import { savedMethodFor, useSavedMethod } from './savedMethod'
+import { modelsLine } from './methodSummary'
+import { savedMethodFor, useSavedMethod, type SavedMethodSource } from './savedMethod'
 import type { ExtractionStrategy } from '../shared/extraction.contract'
 import { Toast } from './ui'
 import type { DocumentSnapshot, ProjectContextActivitySummary } from './projectContexts/transport'
 import { BatchRequestError, openBatchExtraction } from './projectContexts/batchExtractions'
 import ApproveSchemaDialog from './projectContexts/ApproveSchemaDialog'
 import { createPinnedApprovalTarget, type PinnedApprovalTarget } from './railWorkflow'
-import type { ProjectDocument } from './chatGuide'
+import type { ControlTarget, ProjectDocument } from './chatGuide'
 import { useProjectBatches } from './useProjectBatches'
 import { batchStoppable, stopBatchExtraction } from './stopBatchExtraction'
 import { renameExtractionSchema } from './schemaRevisions'
 import { defaultSchemaName } from './schemaNames'
-import { strategyOf } from 'extraction/schema'
+import { executableSchemaIssue, hasCalculation, strategyOf, type RecordScope, type SchemaDefinition } from 'extraction/schema'
+import { supportsDeclaredCalculations } from 'extraction/extraction-method'
+import { gliformerIssues } from 'extraction/gliformer-compatibility'
 import type { NavigableRoute } from './projectNavigation'
 import { browserStudioPath } from './studioUrl.js'
 import { extractionSchemaInitialName } from '../shared/schemaRevision.contract'
 import { CHOOSE_RECORD_SCOPE } from '../shared/recordScopeWords'
+
+/** Validate the same template and method as admission before an irreversible Stop. */
+function executionBlocker(draft: SchemaDefinition, scope: RecordScope, saved: SavedMethodSource): string | null {
+  const { schemaNodes } = draft
+  const issue = executableSchemaIssue(schemaNodes, scope)
+  if (issue) return issue.message
+  const method = savedMethodFor(saved, strategyOf(scope))
+  if (schemaNodes.some(hasCalculation) && !('article' in method.settings && supportsDeclaredCalculations(method.settings.article)))
+    return 'Calculations require one record per document with full context, plain rendering and semantic verification.'
+  const issues = gliformerIssues(method, schemaNodes)
+  return issues.length ? `GLiFormer cannot run this extraction. ${issues[0]}.` : null
+}
 
 // The parsing service's Markdown index of the current document, built on upload.
 type DocIndex =
@@ -486,7 +501,11 @@ export function DocumentWorkspace({
       return done.template
     },
       // Stop cancels the workflow; leaving the page only detaches (the controller's dispose).
-      { cancel: () => deleteModelOperation(`suggestion:${operationId}`) },
+      {
+        cancel: () => deleteModelOperation(`suggestion:${operationId}`),
+        workflowId: `suggestion:${operationId}`,
+        discardRewrites: base => deleteModelOperation(`suggestion:${operationId}`, base),
+      },
     )
     // The first successful generation initializes the Extraction Schema; it is named after its Source Document (§5).
     if (!hadSchema) {
@@ -530,8 +549,21 @@ export function DocumentWorkspace({
   // changed it since.
   const saved = useSavedMethod()
   const recipients = saved.state.status === 'ready'
-    ? chatRecipients(saved.state.config, saved.state.deployment)
+    ? { ...chatRecipients(saved.state.config, saved.state.deployment), extraction: modelsLine(saved.state.config.extractionModels, saved.state.deployment) }
     : null
+  // Keep the choices shown when the user asked to run. A refresh can discover a
+  // different destination even before admission has a chance to check the method.
+  const displayedModels = saved.state.status === 'ready' ? saved.state.config.extractionModels : null
+  async function refreshRunSettings() {
+    // An Apply can interrupt a read in flight.
+    const current = (await saved.refresh()) ?? (await saved.refresh())
+    if (!current) throw new Error('Saved advanced settings could not be read. Nothing was started.')
+    const { fields, reasoning } = current.config.extractionModels
+    if (!displayedModels || fields !== displayedModels.fields || reasoning !== displayedModels.reasoning) {
+      throw new Error('Check the updated extraction models and start again. Nothing was started.')
+    }
+    return current
+  }
   // The last refusal useExtraction reported for the run in flight; runExtraction reads it after a null acknowledgement.
   const refusalRef = useRef<RunRefusal | null>(null)
   const reviewTarget = sourceRepresentationId
@@ -675,6 +707,13 @@ export function DocumentWorkspace({
   }, [railOpen, railView, inspectedAttempt?.extractionId, latestAttempt?.extractionId])
   // A routed cut (a finalized review) applies to the routed Extraction only. Ordinary inspection opens the live cut.
   const inspectionCut: SavedReviewCut | null = inspectedAttempt?.extractionId === persistedExtraction?.extractionId ? persistedReviewCut : null
+  // A restart is a destructive command on the inspected run. Leaving that
+  // inspection while it checks the settings must cancel the pending Stop.
+  const restartScope = useRef(0)
+  const invalidateRestart = useCallback(() => { restartScope.current += 1 }, [])
+  useLayoutEffect(() => invalidateRestart, [invalidateRestart,
+    sourceRepresentationId, sourceRepresentationCurrent, extractionSchema?.extractionSchemaId, inspectedAttempt?.extractionId, routeExtractionId,
+    inspectionCut?.snapshotVersion, inspectionCut?.feedbackVersion, blockingAttempt?.extractionId])
   // The document's latest is another Extraction: the latest here, or the newest on a later Source Representation.
   // Admission looks across templates. Navigation from an older result stays
   // on its template, even if a different one now owns the admission guard.
@@ -755,12 +794,10 @@ export function DocumentWorkspace({
     [documentMarkdown, documentView, inspectionSource?.markdown, selectPdfEvidence, setDocumentView],
   )
 
-  useEffect(() => {
-    if (railView !== 'compare') {
-      compareSourceRequestRef.current?.controller.abort()
-      compareSourceRequestRef.current = null
-      pendingCompareHighlightRef.current = null
-    }
+  useEffect(() => () => {
+    compareSourceRequestRef.current?.controller.abort()
+    compareSourceRequestRef.current = null
+    pendingCompareHighlightRef.current = null
   }, [railView, sourceRepresentationId])
 
   useEffect(() => {
@@ -786,12 +823,13 @@ export function DocumentWorkspace({
     ) => {
       const reqSeq = ++compareSourceSeqRef.current
       compareSourceRequestRef.current?.controller.abort()
-      const needsHistoricalSource =
-        Boolean(context?.extractionId) &&
-        (context?.currentSource === false ||
-          (parsedDocument !== null && !parsedDocument.evidence_index.anchors.some((entry) => entry.anchor_id === anchorId)))
+      pendingCompareHighlightRef.current = null
+      // An anchor ID can recur at a different location after reprocessing. The opened
+      // document may be an earlier reading even when the clicked side is current.
+      const needsPinnedSource = !sourceRepresentationCurrent || context?.currentSource !== true ||
+        !parsedDocument?.evidence_index.anchors.some((entry) => entry.anchor_id === anchorId)
 
-      if (!needsHistoricalSource || !context?.extractionId) {
+      if (!needsPinnedSource || !context?.extractionId) {
         compareSourceRequestRef.current = null
         if (comparePinnedSource !== null) {
           const existsInCurrent = Boolean(
@@ -844,7 +882,7 @@ export function DocumentWorkspace({
         },
       )
     },
-    [comparePinnedSource, locateCompareAnchor, parsedDocument, showToast],
+    [comparePinnedSource, locateCompareAnchor, parsedDocument, showToast, sourceRepresentationCurrent],
   )
 
   const handleCompareRouteChange = useCallback(
@@ -900,16 +938,16 @@ export function DocumentWorkspace({
   /** Saves pending schema edits as the Current Schema Revision, reads the account's saved method again, then admits the
    *  run over the whole document: what admission pins is what was saved at the click (ADR 0015). A `method_changed` refusal
    *  re-reads once and retries; a second refusal starts nothing. A failed admission leaves the revision saved. */
-  async function runExtraction() {
-    if (savingForRun || !extraction.canRun || !sourceRepresentationCurrent || switchingTemplate) return
+  async function runExtraction(restart?: { extractionId: string; expectedVersion: number; revisionId: string; scope: number }) {
+    if (savingForRun || (!restart && !extraction.canRun) || !sourceRepresentationCurrent || switchingTemplate) return
     const priorExtractionId = inspectedAttempt?.extractionId ?? null
     admissionOrigin.current=routeExtractionId
     setSavingForRun(true)
     setRailOpen(true)
-    setRailView('results')
+    if (!restart) setRailView('results')
     const targetSourceRepresentationId = sourceRepresentationId
     const scope = admissionScope.current
-    const stillHere = () => admissionScope.current === scope
+    const stillHere = () => admissionScope.current === scope && (!restart || restart.scope === restartScope.current)
     try {
       const revision = await schema.prepareUse()
       if (!stillHere()) return
@@ -918,15 +956,17 @@ export function DocumentWorkspace({
       const strategy = strategyOf(revision.recordScope)
       const target = { sourceRepresentationId: targetSourceRepresentationId, schemaRevisionId: revision.schemaRevisionId }
       for (let round = 0; round < 2; round += 1) {
-        // An Apply elsewhere aborts a read in flight, which then resolves null although the settings are ready: read
-        // once more before saying they could not be read.
-        let savedState = await saved.refresh()
+        const savedState = await refreshRunSettings()
         if (!stillHere()) return
-        if (!savedState) {
-          savedState = await saved.refresh()
-          if (!stillHere()) return
+        if (restart) {
+          const current = schema.snapshot()
+          if (!current.draft || revision.schemaRevisionId !== restart.revisionId || current.extractableSchemaRevisionId !== restart.revisionId
+              || current.draftVersion !== schemaSnap.draftVersion)
+            throw new Error('The template changed. Review it before restarting.')
+          const blocked = templateRunBlocker(current)?.message ?? executionBlocker(current.draft, revision.recordScope, savedState)
+          if (blocked) throw new Error(blocked)
+          setRailView('results')
         }
-        if (!savedState) throw new Error('Saved advanced settings could not be read. Nothing was started.')
         // The unified Catalog has no recipe: one Catalog method for every new Catalog Extraction.
         refusalRef.current = null
         admittingRef.current = true
@@ -937,6 +977,7 @@ export function DocumentWorkspace({
             target,
             strategy,
             loadState.status === 'ready' ? currentPage : null,
+            restart ? { extractionId: restart.extractionId, expectedVersion: restart.expectedVersion } : undefined,
           )
         } finally {
           admittingRef.current = false
@@ -969,17 +1010,37 @@ export function DocumentWorkspace({
   }
 
   /** Resolve the reader and the command from the same inspection, including an older concurrent run. */
-  async function controlExtraction(action: 'pause' | 'resume' | 'retry' | 'stop') {
+  async function controlExtraction(action: 'pause' | 'resume' | 'retry' | 'stop' | 'restart', offered?: ControlTarget) {
     const id = inspectedAttempt?.extractionId
     const reader = inspectedId ? inspectedReader : latestReader
-    if (!id || controlling) return
+    if (!id || controlling) return false
+    const scope = restartScope.current
+    const replacementId = schemaSnap.extractableSchemaRevisionId
     setControlling(true)
     try {
-      const { controlVersion } = await durableRequest<{ controlVersion: number }>(durableRoot(id))
-      reader?.acceptReceipt(await durableRequest<ControlReceipt>(`${durableRoot(id)}/control`,
-        { id: crypto.randomUUID(), expectedVersion: controlVersion, action }))
+      const { controlVersion, status, selection: active, pendingSelection, pendingResume } = await durableRequest<{
+        controlVersion: number; status: string; selection: { id: string; schemaRevisionId: string }
+        pendingSelection: unknown; pendingResume: boolean
+      }>(durableRoot(id))
+      if (action === 'restart') {
+        if (!displayedModels || !replacementId || scope !== restartScope.current) return false
+        if (!offered || controlVersion !== offered.controlVersion || (status !== 'PAUSED' && status !== 'FAILED'))
+          throw new Error('The extraction changed. Review it before restarting.')
+        if (pendingSelection || pendingResume) throw new Error('Apply or discard staged input changes before restarting.')
+        if (!active?.id || active.schemaRevisionId === replacementId || active.id !== offered.selectionId)
+          throw new Error('The active inputs changed. Check whether you can continue this extraction.')
+        if (schema.snapshot().extractableSchemaRevisionId !== replacementId)
+          throw new Error('The template changed. Review it before restarting.')
+        await runExtraction({ extractionId: id, expectedVersion: offered.controlVersion, revisionId: replacementId, scope })
+        return
+      }
+      const receipt = await durableRequest<ControlReceipt>(`${durableRoot(id)}/control`, {
+        id: crypto.randomUUID(), expectedVersion: controlVersion, action,
+      })
+      reader?.acceptReceipt(receipt)
     } catch (error) {
       showToast(error instanceof Error ? error.message : 'The Extraction could not be changed.', { durationMs: 6000 })
+      return false
     } finally {
       setControlling(false)
       void reader?.refresh()
@@ -1026,8 +1087,7 @@ export function DocumentWorkspace({
       const strategy = strategyOf(revision.recordScope)
       let opened: Awaited<ReturnType<typeof openBatchExtraction>> | null = null
       for (let round = 0; round < 2 && !opened; round += 1) {
-        const savedState = (await saved.refresh()) ?? (await saved.refresh())
-        if (!savedState) throw new Error('Saved advanced settings could not be read. Nothing was started.')
+        const savedState = await refreshRunSettings()
         try {
           if (!stillHere()) return
           opened = await openBatchExtraction({ projectContextId, schemaRevisionId: revision.schemaRevisionId, strategy,
@@ -1044,20 +1104,15 @@ export function DocumentWorkspace({
             }
             project.refresh()
             if (!stillHere()) return
-            if (outcome === 'adopted') {
-              const message = 'Template updated to the latest revision. Review it and start again.'
+            if (outcome !== 'noop') {
+              // Sync can replace the guide itself. Announce the outcome once, outside that card.
+              const message = {
+                adopted: 'Template updated to the latest revision. Review it and start again.',
+                conflict: 'The template changed elsewhere. Reload the latest template first.',
+                reset: 'The template was deleted in another tab or window.',
+              }[outcome]
               showToast(message, { durationMs: 6000 })
-              throw new Error(message, { cause: error })
-            }
-            if (outcome === 'conflict') {
-              const message = 'The template changed elsewhere. Reload the latest template first.'
-              showToast(message, { durationMs: 6000 })
-              throw new Error(message, { cause: error })
-            }
-            if (outcome === 'reset') {
-              const message = 'The template was deleted in another tab or window.'
-              showToast(message, { durationMs: 6000 })
-              throw new Error(message, { cause: error })
+              return
             }
             throw error
           }
@@ -1101,8 +1156,13 @@ export function DocumentWorkspace({
   }
 
   const schemaBlocker = templateRunBlocker(schemaSnap)
+  const executionError = useMemo(() =>
+    schemaSnap.draft && schemaSnap.recordScope && saved.state.status === 'ready'
+      ? executionBlocker(schemaSnap.draft, schemaSnap.recordScope, saved.state)
+      : null, [schemaSnap.draft, schemaSnap.recordScope, saved.state])
   const runExtractionUnavailable =
     schemaBlocker !== null ||
+    executionError !== null ||
     savingForRun ||
     !extraction.canRun ||
     !sourceRepresentationId ||
@@ -1117,7 +1177,7 @@ export function DocumentWorkspace({
     ? 'Another extraction is open for this PDF.'
     : running || !runExtractionUnavailable
     ? null
-    : schemaSnap.useBlockedReason ? schemaSnap.useBlockedReason : !sourceRepresentationCurrent
+    : schemaSnap.useBlockedReason ? schemaSnap.useBlockedReason : executionError ? executionError : !sourceRepresentationCurrent
       ? 'This view shows an Extraction on an earlier Source Representation. Go back to the current one to run a new Extraction.'
       : schemaBlocker?.kind === 'save-error'
         ? 'The template is not saved. Retry the save first.'
@@ -1229,7 +1289,13 @@ export function DocumentWorkspace({
       schemaName={schemaName}
       recordScope={{ value: schemaSnap.recordScope, onChange: (scope) => schema.setRecordScope(scope), disabled: isActive(latestAttempt) || savingForRun || schemaSnap.editingBlockedReason !== null }}
       // Run starts a new extraction. The other controls act on the inspection.
-      run={fromSchemaBuilder || switchingTemplate ? null : { start: () => void runExtraction(), available: !runExtractionUnavailable, restartUnavailableReason }}
+      onHistoryResultOpened={invalidateRestart}
+      run={fromSchemaBuilder || switchingTemplate ? null : {
+        start: () => void runExtraction(), available: !runExtractionUnavailable,
+        restartUnavailableReason: displayedModels ? restartUnavailableReason ?? executionError : 'Check the saved models before restarting.',
+        restart: target => void controlExtraction('restart', target),
+        modelBinding: displayedModels ? JSON.stringify([displayedModels.fields, displayedModels.reasoning]) : undefined,
+      }}
       control={fromSchemaBuilder ? null : { command: (action) => void controlExtraction(action), busy: controlling }}
       project={project && sourceDocumentId && !switchingTemplate ? {
         guide: { summary: project.summary, documents: project.documents, currentDocumentId: sourceDocumentId, batches: projectBatches, latest: projectLatestRead,

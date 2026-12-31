@@ -262,6 +262,9 @@ test('PostgreSQL preserves Project Context ownership, concurrency, and cascades'
       reopened.push((await store.getDocumentReopenSnapshot(project.projectContextId, document.id))?.extractionSchema?.sourceCoverage)
     }
     assert.deepEqual(reopened, [excerpted, excerpted, { complete: true }, null, null])
+    const older = await store.listSchemaRevisions(project.projectContextId, schema.id, 2, 5)
+    assert.deepEqual(older?.map(revision => revision.revisionNumber), [4, 3])
+    assert.equal(await survivorStore.listSchemaRevisions(project.projectContextId, schema.id, 2, 5), null)
 
     const declared = await store.createProjectContext('Declared')
     const initialized = await store.initializeSchemaRevision(declared.projectContextId, policySchema, excerpted)

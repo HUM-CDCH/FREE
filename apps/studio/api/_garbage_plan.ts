@@ -1,6 +1,7 @@
 import { LIVE_WORKFLOW_STATUSES, type CanonicalPackageDescriptor, type ScopeIds, type ScopeSnapshot } from 'db'
 import { GC_PREFIX, keiConvertOkSchema, keiRunOf, type KeiDeleteRunsInput } from 'extraction/kei-handoff'
 import { CANONICAL_UUID } from 'studio-configuration'
+import { isQuiescent, type WorkflowBoot } from '../server/workflowQuiescence.js'
 import type { StagedSource } from './_source_inbox.js'
 
 // Every rule of the spec's *Deletion and garbage collection* as a pure function over the rows collectGarbage reads:
@@ -40,16 +41,11 @@ const INTERACTIVE_PREFIXES = ['suggestion:', 'edit:', 'chat:']
 const KEI_CONVERT = 'kei-convert:'
 const LIVE = LIVE_WORKFLOW_STATUSES
 const TERMINAL = new Set<string>(TERMINAL_STATUSES)
-const ENDED = new Set(['SUCCESS', 'ERROR'])
-const STOPPED = new Set(['CANCELLED', 'MAX_RECOVERY_ATTEMPTS_EXCEEDED'])
 const SUGGEST = /^suggest:([^:]+):(\d+)$/
 
-/** Whether a Studio workflow can run no more steps: gone, ended, or stopped (both stamped from the database clock)
- *  before this process booted. A step of a workflow cancelled in this process may still be running and checkpoint
- *  (spec, *Cancelled Studio history*); no elapsed age proves otherwise. */
-export function quiescent(row: WorkflowRow | undefined, bootTimestampMs: number): boolean {
-  if (!row || ENDED.has(row.status)) return true
-  return STOPPED.has(row.status) && row.updatedAt !== undefined && row.updatedAt < bootTimestampMs
+/** An already collected parent cannot produce any more checkpoints. */
+export function quiescent(row: WorkflowRow | undefined, boot: WorkflowBoot): boolean {
+  return !row || isQuiescent(row, boot)
 }
 
 /** The Studio parent of a kei conversion. Durable Extraction workflows have no Studio parent: their graph's tombstone
@@ -157,12 +153,12 @@ export function planStudioHistory(input: {
   rows: readonly WorkflowRow[]
   scopes: ScopeSnapshot
   nowMs: number
-  bootTimestampMs: number
+  boot: WorkflowBoot
   policy: GarbagePolicy
 }): string[] {
   const { policy } = input
   const due = input.rows.filter((row) => {
-    if (!owned(row.workflowID) || !TERMINAL.has(row.status) || !quiescent(row, input.bootTimestampMs)) return false
+    if (!owned(row.workflowID) || !TERMINAL.has(row.status) || !quiescent(row, input.boot)) return false
     const age = input.nowMs - endedAt(row)
     if (STUDIO_MAINTENANCE_PREFIXES.some((prefix) => row.workflowID.startsWith(prefix))) return age >= policy.sweepRetentionMs
     if (scopeGone(row, input.scopes) || rowGone(row, input.scopes)) return true // deleted scopes bypass age, not quiescence
@@ -188,7 +184,7 @@ export function planKeiCleanup(input: {
   /** Surviving revisions' preprocess IDs and every durable head's pinned source, tombstoned heads included. */
   referencedPreprocessIds: ReadonlySet<string>
   nowMs: number
-  bootTimestampMs: number
+  boot: WorkflowBoot
   policy: GarbagePolicy
 }): KeiDeleteRunsInput | null {
   const referenced = new Set<string>()
@@ -206,7 +202,7 @@ export function planKeiCleanup(input: {
       continue
     }
     const parentId = keiParentOf(row.workflowID)
-    if (parentId === null || !quiescent(input.parents.get(parentId), input.bootTimestampMs)) continue
+    if (parentId === null || !quiescent(input.parents.get(parentId), input.boot)) continue
     const run = convertedRunOf(row.output) // null: failed or stopped, a run no revision or durable head can reference
     if (run !== null && referenced.has(run)) continue
     conversions.push(row.workflowID)

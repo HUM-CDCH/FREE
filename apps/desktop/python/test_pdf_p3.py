@@ -469,6 +469,29 @@ def test_tableformer_not_loaded_for_scans(env, monkeypatch):
     assert "table_revision" not in loaded.manifest.recipe
 
 
+def test_tableformer_can_open_verified_snapshot_under_native_archive_path(tmp_path, monkeypatch):
+    folder = tmp_path / "Archivio à con spazi" / "tables"
+    folder.mkdir(parents=True)
+    (folder / "tm_config.json").write_text("{}", encoding="utf-8")
+    # Rust canonicalize() supplies an extended path on Windows. The model loader appends a slash.
+    root = Path("\\\\?\\" + str(folder)) if os.name == "nt" else folder
+
+    class Pipeline:
+        def __init__(self, options):
+            self.pipeline_options = options
+
+    def load_model(*, artifacts_path, **_kwargs):
+        assert artifacts_path.samefile(folder)
+        with open(str(artifacts_path) + "/tm_config.json", encoding="utf-8") as handle:
+            return handle.read()
+
+    monkeypatch.setattr(pdf, "PageBoundPipeline", Pipeline)
+    monkeypatch.setattr(pdf.weights, "TableStructureModel", load_model)
+    options = SimpleNamespace(model_copy=lambda **_: SimpleNamespace(), table_structure_options=None,
+                              accelerator_options=None)
+    assert pdf._table_pipeline(root)(options).table_model == "{}"
+
+
 def test_tableformer_gated_on_local_weights(tmp_path, monkeypatch):
     _, folders_no_tables = _make_local_weights(tmp_path / "no_tables", include_tables=False)
     monkeypatch.setattr(pdf.settings, "artifacts_path", folders_no_tables["layout"].parent)
@@ -1341,3 +1364,47 @@ def test_unread_inked_page_in_fully_scanned_pdf_is_not_silently_complete(env, mo
     assert pages[1].complete and pages[1].markdown == "First page"
     assert not pages[2].complete
     assert any("returned no text" in warning for warning in pages[2].warnings)
+
+
+@pytest.mark.parametrize("model", ["surya", pdf.OCR])
+def test_large_readable_native_page_skips_ocr_budget(env, monkeypatch, model):
+    root, local, _ = env
+    path = root / "large-native.pdf"
+    text_pdf(path, [["Page 1 native."]], size=(4096, 4096))
+    _native_result(monkeypatch, [1])
+    monkeypatch.setattr(AutoProcessor, "from_pretrained", lambda *_a, **_kw: pytest.fail("unexpected OCR load"))
+    result = pdf.convert(path, root / "run", ocr=True, local=local, ocr_model=model)
+    assert result["ocr"] is None and result["incompletePages"] == []
+    loaded = load_result(root / "run" / "result", source_sha256=sha256_file(path))
+    assert loaded.pages[1].markdown == "Page 1 native."
+
+
+@pytest.mark.parametrize("model", ["surya", pdf.OCR])
+def test_hybrid_preflights_every_crop_before_ocr_load(env, monkeypatch, model):
+    root, local, _ = env
+    path = root / "fallback.pdf"
+    text_pdf(path, [["First"], ["Second"]])
+    _native_result(monkeypatch, [1])
+    # Each page fits at 144 dpi, but only the small artwork fits at 250 dpi.
+    monkeypatch.setattr("kei_exp.pages.MAX_RENDER_PIXELS", 2_500_000)
+    monkeypatch.setattr(pdf, "native_regions", lambda *_a, **_kw: (pdf.OcrRegion(1, (72., 120., 350., 211.)),))
+    monkeypatch.setattr(AutoProcessor, "from_pretrained", lambda *_a, **_kw: pytest.fail("premature OCR load"))
+    with pytest.raises(ConversionError, match="page 2 .*250 dpi"):
+        pdf.convert(path, root / "run", ocr=True, local=local, ocr_model=model)
+    assert not (root / "run" / "result" / "result.json").exists()
+
+
+@pytest.mark.parametrize("model", ["surya", pdf.OCR])
+def test_small_hybrid_crop_fits_without_a_whole_page_ocr_render(env, monkeypatch, model):
+    root, local, _ = env
+    path = root / "hybrid.pdf"
+    text_pdf(path, [["Native page"]])
+    _native_result(monkeypatch, [1])
+    monkeypatch.setattr("kei_exp.pages.MAX_RENDER_PIXELS", 2_500_000)
+    monkeypatch.setattr(pdf, "native_regions", lambda *_a, **_kw: (pdf.OcrRegion(1, (72., 120., 350., 211.)),))
+    calls = _responses(monkeypatch, model, ["Artwork"])
+    result = pdf.convert(path, root / "run", ocr=True, local=local, ocr_model=model)
+    assert len(calls) == 1 and result["incompletePages"] == []
+    loaded = load_result(root / "run" / "result", source_sha256=sha256_file(path))
+    assert loaded.manifest.recipe["crop_dpi"] == 250
+    assert "Artwork" in loaded.pages[1].markdown

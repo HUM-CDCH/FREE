@@ -18,10 +18,11 @@ export function methodRefusal(error: unknown): ApiError | null {
       return new ApiError(409, 'record_scope_required', error.message, { cause: error })
     case 'record_scope_mismatch':
       return new ApiError(409, 'record_scope_mismatch', error.message, { cause: error })
+    // These are actionable validation errors. The revision can still be current.
     case 'invalid_schema_revision':
-      return new ApiError(422, 'invalid_schema_revision', 'The selected Schema Revision is invalid.', { cause: error })
+    case 'invalid_extraction_method':
     case 'incompatible_extraction_model':
-      return new ApiError(422, 'incompatible_extraction_model', error.message, { cause: error })
+      return new ApiError(422, error.code, error.message, { cause: error })
     case 'invalid_model_config':
       return new ApiError(500, 'invalid_model_config', 'The saved model configuration is invalid.', { cause: error })
     default:

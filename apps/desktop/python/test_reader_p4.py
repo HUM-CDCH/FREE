@@ -391,8 +391,15 @@ def test_nuextract_uses_literal_fields_and_requires_instruction_reasoning(tmp_pa
     }
     reasoning = {**fields, "model": "instruction-model"}
     inputs = _make_article_inputs(tmp_path, ["Title: Atlante"], target=fields, reasoning_target=reasoning)
-    state = reader.step(inputs, tmp_path, {})
+    old, = reader.step(inputs, tmp_path, {})["pending"]
+    # Fixed identities from a pre-native v3 selection. Its paid Fields answer survives upgrade.
+    assert old["key"] == "de0d46d514d80de5d6c4bfa71530a05768130c7b38a836d7f35adcbfa3c2a6e0"
+    answers = {old["key"]: _reply_article_with_grounding(old)}
+    assert [p["role"] for p in reader.step(inputs, tmp_path, answers)["pending"]] == ["reasoning"]
+    inputs["nuExtractVersion"] = 1
+    state = reader.step(inputs, tmp_path, answers)
     request, = state["pending"]
+    assert request["key"] != old["key"]
     assert request["role"] == "fields"
     assert reader.llm.nuextract_template(request["schema"]) == {"title": "string"}
     # A native reader cannot supply the labelled ranges requested by the instruction reader.

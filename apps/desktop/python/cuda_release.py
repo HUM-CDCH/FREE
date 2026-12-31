@@ -16,7 +16,9 @@ def project(platform):
     source = Path("python/pyproject.toml").read_text(encoding="utf-8")
     base, section, _ = source.partition("[tool.uv]")
     allowed = {"package", "environments", "required-environments", "sources", "index"}
-    if not section or set(tomllib.loads(source)["tool"]["uv"]) - allowed:
+    # The CPU reader never masks tokens on a GPU. The CUDA overlay needs torch's full dependency set.
+    uv = tomllib.loads(source).get("tool", {}).get("uv", {})
+    if not section or uv.pop("exclude-dependencies", None) != ["triton"] or set(uv) - allowed:
         raise ValueError("unexpected base project")
     marker = f"sys_platform == '{platform}' and platform_machine == '{MACHINES[platform]}'"
     result = base + f'''[tool.uv]

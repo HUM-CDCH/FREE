@@ -47,7 +47,7 @@ describe('Schema Revision routes', () => {
         projectContextId: PROJECT,
         ...template,
         schemaNodes: [{ ...template.schemaNodes[0], name: 'place' + 'x'.repeat(space) + extra }],
-        ...(append && { recordScope: undefined, extractionSchemaId: SCHEMA, expectedRevisionNumber: 1 }),
+        ...(append && { recordScope: undefined, extractionSchemaId: SCHEMA, expectedRevisionNumber: revisions[0].revisionNumber }),
       }),
     }))
     expect((await post('')).status).toBe(201)
@@ -55,6 +55,44 @@ describe('Schema Revision routes', () => {
     expect((await post('é', true)).status).toBe(413)
     expect(fixture.initializeSchemaRevision).toHaveBeenCalledTimes(1)
     expect(fixture.appendSchemaRevision).not.toHaveBeenCalled()
+  })
+
+  function borderlineEdit(recordScope: SchemaRevisionRecord['recordScope'], expectedRevisionNumber: number, extra = '') {
+    const template = definition('place')
+    const room = 4 * 1024 * 1024 - Buffer.byteLength(JSON.stringify({ ...template, recordScope }))
+    return new Request('http://test/api/schema-revisions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        projectContextId: PROJECT, extractionSchemaId: SCHEMA, expectedRevisionNumber,
+        ...template,
+        schemaNodes: [{ ...template.schemaNodes[0], name: 'placeé' + 'x'.repeat(room - 2) + extra }],
+      }),
+    })
+  }
+
+  it.each([null, 'records', 'document'] as const)('uses the exact inherited %s scope at the byte limit', async (recordScope) => {
+    const head = { ...revisions[0], recordScope }
+    const fixture = store({ listSchemaRevisions: vi.fn(async () => [head]) })
+    const { POST } = createSchemaRevisionHandlers(fixture)
+    expect((await POST(borderlineEdit(recordScope, head.revisionNumber, 'x'))).status).toBe(413)
+    expect(fixture.appendSchemaRevision).not.toHaveBeenCalled()
+    expect((await POST(borderlineEdit(recordScope, head.revisionNumber))).status).toBe(201)
+    expect(fixture.appendSchemaRevision).toHaveBeenCalledOnce()
+  })
+
+  it('checks a borderline edit against its named revision and surfaces a concurrent scope change', async () => {
+    const current = { ...revisions[0], recordScope: 'document' as const }
+    const fixture = store({
+      listSchemaRevisions: vi.fn().mockResolvedValueOnce([current]).mockResolvedValueOnce([revisions[1]]),
+      appendSchemaRevision: vi.fn(async () => ({ status: 'conflict' as const, currentRevision: current })),
+    })
+    const { POST } = createSchemaRevisionHandlers(fixture)
+    expect((await POST(borderlineEdit(null, 1))).status).toBe(409)
+    expect(fixture.appendSchemaRevision).not.toHaveBeenCalled()
+    const raced = await POST(borderlineEdit(null, 1))
+    expect(raced.status).toBe(409)
+    expect((await raced.json()).error.details.currentRevision.recordScope).toBe('document')
+    expect(fixture.appendSchemaRevision).toHaveBeenCalledOnce()
   })
 
   it('transports evidence policy through a revision write and exact revision read', async () => {
@@ -209,6 +247,11 @@ describe('Schema Revision routes', () => {
     ])
     expect(JSON.stringify(body)).not.toContain('schemaNodes')
     expect(fixture.listSchemaRevisions).toHaveBeenCalledWith(PROJECT, SCHEMA, 2)
+    const page = (before: string) => GET(new Request(`http://test/api/schema-revisions?projectContextId=${PROJECT}&extractionSchemaId=${SCHEMA}&limit=1&beforeRevisionNumber=${before}`))
+    expect((await page('3')).status).toBe(200)
+    expect(fixture.listSchemaRevisions).toHaveBeenLastCalledWith(PROJECT, SCHEMA, 2, 3)
+    for (const invalid of ['', '0', '-1', '1.5', '2147483648']) expect((await page(invalid)).status).toBe(422)
+    expect(fixture.listSchemaRevisions).toHaveBeenCalledTimes(2)
   })
 
   it('gets one exact owner-scoped tree and rejects ownership mismatches', async () => {

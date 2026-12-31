@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { Worker } from 'node:worker_threads'
 import { strToU8, zipSync } from 'fflate'
+import { studioTestHome } from './test-data-home.js'
 import {
   createCanonicalPackageStore,
   createWorkerLane,
@@ -63,6 +64,14 @@ async function backdate(path: string, ageMs: number) {
 }
 
 describe('canonical package store', () => {
+  it('isolates the native data home used by env-paths on each OS', () => {
+    const home = join(tmpdir(), 'test-home')
+    assert.deepEqual(studioTestHome(home, 'win32'), { LOCALAPPDATA: home })
+    assert.deepEqual(studioTestHome(home, 'darwin'), { HOME: home })
+    assert.deepEqual(studioTestHome(home, 'linux'), { XDG_DATA_HOME: home })
+    assert.throws(() => studioTestHome('relative'), /absolute path/)
+  })
+
   it('reopens owned artifacts without the Parsing Service task cache', async () => {
     const root = await mkdtemp(join(tmpdir(), 'free-owned-artifacts-'))
     try {

@@ -19,7 +19,7 @@ SCHEMA = {"type": "object", "properties": {"identifier": {"type": "string"}},
 @pytest.fixture
 def server(tmp_path, monkeypatch):
     def configure(*, activity=None, usage=True, input_tokens=100, output_tokens=20, window=272000,
-                  status="completed", hang=False, stall=False, catalog=None):
+                  status="completed", hang=False, stall=False, catalog=None, stream=None):
         script = tmp_path / "fake-codex"
         recorded = tmp_path / "requests.jsonl"
         script.write_text(f"#!{sys.executable}\n" + """
@@ -45,6 +45,14 @@ for line in sys.stdin:
     if method == 'thread/start':
         emit({'id': request['id'], 'result': {'thread': {'id': 'test-thread'}}})
     if method == 'turn/start':
+        emit({'id': request['id'], 'result': {'turn': {'id': 'test-turn'}}})
+        if settings['stream']:
+            for _ in range(10):
+                emit({'method': 'item/agentMessage/delta',
+                      'params': {'threadId': 'test-thread',
+                                 'turnId': 'other-turn' if settings['stream'] == 'unrelated' else 'test-turn',
+                                 'delta': '' if settings['stream'] == 'empty' else 'x'}})
+                time.sleep(0.1)
         if settings['hang']:
             time.sleep(60)
         if settings['activity']:
@@ -56,7 +64,7 @@ for line in sys.stdin:
                 'modelContextWindow': settings['window']}}})
         emit({'method': 'turn/completed', 'params': {'turn': {'status': settings['status']}}})
 """.replace("SETTINGS", repr(dict(activity=activity, usage=usage, input_tokens=input_tokens,
-              output_tokens=output_tokens, window=window, status=status, hang=hang, stall=stall, catalog=catalog))).replace("RECORDED", repr(str(recorded))))
+              output_tokens=output_tokens, window=window, status=status, hang=hang, stall=stall, catalog=catalog, stream=stream))).replace("RECORDED", repr(str(recorded))))
         script.chmod(0o700)
         monkeypatch.setenv("KEI_CODEX_BINARY", str(script))
         return recorded
@@ -98,6 +106,19 @@ def test_unverified_or_exceeded_budgets_and_failed_turns_are_refused(server, set
     server(**settings)
     with pytest.raises(ModelOutputError):
         extract()
+
+
+def test_active_turn_can_outlive_the_timeout_without_a_preview(server):
+    server(stream="active")
+    reply = extract(CodexChat(model="test-model", timeout=0.6))
+    assert json.loads(reply.text)["identifier"] == "FREE-LOCAL-001"
+
+
+@pytest.mark.parametrize("stream", ["empty", "unrelated"])
+def test_empty_or_foreign_deltas_do_not_extend_a_turn(server, stream):
+    server(stream=stream)
+    with pytest.raises(TimeoutError):
+        extract(CodexChat(model="test-model", timeout=0.6))
 
 
 def test_a_hung_child_is_terminated_within_the_call_deadline(server):

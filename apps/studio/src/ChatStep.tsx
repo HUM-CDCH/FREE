@@ -29,7 +29,7 @@ export function SetAsideStepView({ title, label = `${title}, set aside`, busy = 
 }) {
   const descriptionId = useId()
   return (
-    <section aria-label={label} className={`mx-4 my-2 flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 bg-accent-ghost px-2.5 py-1.5 ${STEP_CARD}`}>
+    <section aria-label={label} className={`mx-4 my-2 flex max-h-[25dvh] shrink-0 flex-wrap items-center overflow-y-auto gap-x-2 gap-y-1 bg-accent-ghost px-2.5 py-1.5 ${STEP_CARD}`}>
       <button type="button" aria-label={expandLabel} title={expandLabel} onClick={onExpand}
         className="group/open flex max-w-full min-w-0 cursor-pointer items-center gap-2 rounded-[3px] text-left outline-none">
         <NextStepBadge busy={busy} />
@@ -58,12 +58,12 @@ export function ChatStep({ title, busy, detail, error, notice, question, onKeyDo
     children: ReactNode
   }) {
   return (
-    <section aria-label={title} className={`mx-3.5 ${onFold ? 'max-h-[50dvh]' : 'max-h-[60%]'} shrink-0 overflow-y-auto ${STEP_CARD} ${onDismiss ? 'mt-2 mb-3' : 'my-2'}`}
+    <section aria-label={title} className={`mx-3.5 ${onFold ? 'max-h-[25dvh]' : 'max-h-[60%]'} shrink-0 overflow-y-auto ${STEP_CARD} ${onDismiss ? 'mt-2 mb-3' : 'my-2'}`}
       onKeyDown={onKeyDown}>
       <div className={`flex items-center gap-2 px-4 ${review ? "pt-3.5" : "pt-3"}`}>
         <NextStepBadge busy={busy} />
         <span className={review ? "sr-only" : "min-w-0 flex-1 truncate text-secondary font-bold text-ink"} title={title}>{title}</span>
-        {onFold && (
+        {onFold && !error && (
           <button type="button" aria-label="Fold the step" title="Fold" onClick={onFold}
             className="shrink-0 cursor-pointer rounded-md px-1 leading-none text-ink-faint outline-none transition-colors hover:bg-surface-muted hover:text-ink">
             <span aria-hidden="true">⌄</span>

@@ -106,6 +106,18 @@ function Results({reader:given,selection:givenSelection,drafts:givenDrafts,...pr
   return <DurableResults {...props} reader={reader} selection={selection} drafts={drafts}/>
 }
 
+it.each(['FAILED','PAUSED','STOPPED','COMPLETED'] as const)('reports an empty result without mistaking %s for a completed search',async status=>{
+  const page={snapshotVersion:0,feedbackVersion:0,reviewCounts:{required:0,toCheck:0,approved:0,edited:0,rejected:0},values:[],total:0,next:null,coverage:{}}
+  const state={extractionId:'extraction',projectId:'project',status,controlVersion:0,snapshotVersion:0,feedbackVersion:0,
+    selection:{id:'original',ordinal:1,schemaTree:{schemaNodes:[{id:'title',name:'title',type:'string'}]},resolved:{startPage:null}},pendingSelection:null,
+    counts:{saved:0,inFlight:0},records:null,reading:[]}
+  vi.mocked(readDurable).mockResolvedValue({state,page} as never)
+  render(<Results attempt={{extractionId:'extraction',strategy:'CATALOG'} as ExtractionAttempt} document={null} currentSchema={null} onEvidence={()=>{}}/>)
+  const empty=await screen.findByText(/No records were found in the source|No values have been saved/)
+  expect(empty).toHaveTextContent(status==='COMPLETED'?'No records were found in the source.':'No values have been saved for this extraction.')
+  expect(durableRequest).not.toHaveBeenCalled()
+})
+
 it('follows the latest saved results while the run reads its records, and keeps an open edit',async()=>{
   const value={id:'value',recordId:'first',fieldId:'title',path:['records',0,'title'],selectionId:'original',schemaRevisionId:'schema',
     node:{id:'title',name:'title',type:'string'},modelValue:'Completed title',evidence:[],links:[],grounding:'ungrounded',processing:'saved',lineage:[],correction:null,historicalCorrection:null}
@@ -399,7 +411,13 @@ it('shows stored methods with their input selections, and names unresolved effec
     ],
     plans:[{id:'first-plan',generation:1,stage:'unified-execution:0123456789abcdef',
       manifest:{selectionId:'first',execution:{method:null,prompt_version:11}}}],
-    snapshots:[],finalizations:[],captures:[{id:'metadata',selectionId:'first',output:{inputTokens:2}}],
+    snapshots:[],finalizations:[],captures:[
+      {id:'metadata',selectionId:'first',output:{inputTokens:2}},
+      {id:'desktop-loop',selectionId:'first',output:{whitespaceLoop:'stream',inputTokens:null}},
+      {id:'desktop-bound',selectionId:'first',output:{whitespaceRecovery:true,inputTokens:12,outputTokens:20}},
+      {id:'web-loop',selectionId:'second',output:{calls:[{ok:false,error:'the reply ran into a whitespace loop (finish_reason length)'}]}},
+      {id:'web-bound',selectionId:'second',request:{body:{max_whitespace:16}},output:{calls:[{ok:true}]}},
+    ],
   }
   vi.mocked(readDurableHistorySummary).mockResolvedValue(history as never)
   vi.mocked(readDurableHistory).mockResolvedValue(history as never)
@@ -413,7 +431,11 @@ it('shows stored methods with their input selections, and names unresolved effec
   expect(readDurableHistory).not.toHaveBeenCalled()
   openDetails(screen.getByText('Technical details (for audit)'))
   await screen.findByText('Input selection 1 · template schema-f')
-  expect(screen.getByText('Recorded request and output details')).toBeInTheDocument()
+  expect(screen.getAllByText('Recorded request and output details')).toHaveLength(5)
+  expect(screen.getAllByText(/ · whitespace recovery$/)).toHaveLength(2)
+  expect(screen.getAllByText(/ · whitespace loop$/)).toHaveLength(2)
+  expect(screen.getAllByText(/provider may charge for both calls/)).toHaveLength(2)
+  expect(screen.getByText(/Token usage was not reported/)).toBeInTheDocument()
   expect(screen.queryByText('Exact producing request and output')).not.toBeInTheDocument()
   for (const ordinal of [1,2,3]) {
     const selection=screen.getByText(new RegExp(`^Input selection ${ordinal} · template `)).closest('details')!

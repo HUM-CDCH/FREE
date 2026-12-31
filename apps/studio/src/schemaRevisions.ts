@@ -371,6 +371,7 @@ export async function listSchemaRevisions(
   extractionSchemaId: string,
   limit = 20,
   signal?: AbortSignal,
+  beforeRevisionNumber?: number,
 ): Promise<SchemaRevisionSummary[]> {
   await awaitPendingSchemaWrites(projectContextId, signal)
   const query = new URLSearchParams({
@@ -378,6 +379,7 @@ export async function listSchemaRevisions(
     extractionSchemaId,
     limit: String(limit),
   })
+  if (beforeRevisionNumber !== undefined) query.set('beforeRevisionNumber', String(beforeRevisionNumber))
   const response = await authenticatedFetch(`/api/schema-revisions?${query}`, { signal })
   const value = await body(response)
   if (!response.ok) throw failure(value, response.status)

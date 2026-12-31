@@ -63,7 +63,7 @@ def diagnosed_plan(*args):
         raise
 durable_extract.plan_next=diagnosed_plan
 DBOS(config=config.dbos_config(url,'durable-proof',log_level='WARNING'))
-boot.set_timestamp(boot.database_clock_ms(url))
+boot.set_boundary(boot.read_boundary(url))
 DBOS.launch();config.register_queues(polling_interval_sec=.1)
 Path(os.environ['SERVING']).touch()
 while True:time.sleep(.1)

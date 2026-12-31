@@ -66,6 +66,8 @@ export type ProjectDocument = { id: string; name: string }
 
 /** The next step the chat offers: a question with numbered options, or a notice while work runs or waits. */
 export type StepCard = {
+  /** Kept locally for delayed confirmations. The visual key stays stable while the reader connects. */
+  target?: ControlTarget
   /** Identifies the step for "Not yet": a dismissed key stays away until the step's key changes. */
   key: string
   title: string
@@ -114,6 +116,9 @@ export type ProjectGuideInput = {
   uploading?: boolean
 }
 
+/** A confirmation is valid only for the inputs and command version on screen. */
+export type ControlTarget = { selectionId: string; controlVersion: number; historyVisit?: number }
+
 export type GuideInput = {
   view: SchemaEditorSnapshot['view']
   /** A generation runs: the first (`view` is generating) or a regeneration while the saved template stays shown. */
@@ -144,6 +149,7 @@ export type GuideInput = {
   control: { busy: boolean; continueBlocked: string | null; continueDescription: string; pauseDescription: string } | null
   latest: {
     extractionId: string
+    target?: ControlTarget
     /** Present on re-runs started from an existing extraction so Results ready can offer Compare. */
     previousExtractionId?: string | null
     schemaRevisionId: string
@@ -229,7 +235,7 @@ function controlStep(input: GuideInput): StepCard | null {
   const earlierTemplate = halted && !!input.run && input.revision.id !== null
     && latest.schemaRevisionId !== input.revision.id && latest.sameTemplate !== true
   // Only block restart on an explicit restartUnavailableReason or template blocker; generic run.available === false
-  // is often caused by the halted extraction itself, which restart stops first.
+  // is often caused by the halted extraction itself, which restart replaces atomically.
   const restartBlockedReason = input.run?.restartUnavailableReason ?? input.blocker?.message ?? null
   const restart: StepOption = {
     action: 'restart',
@@ -237,7 +243,7 @@ function controlStep(input: GuideInput): StepCard | null {
     tone: 'positive',
     disabled: control.busy || restartBlockedReason !== null,
     description: restartBlockedReason
-      ?? `Stops this extraction (its saved values and decisions stay), then runs ${input.revision.number !== null ? `template revision ${input.revision.number}` : 'the current template'}`,
+      ?? `Runs ${input.revision.number !== null ? `template revision ${input.revision.number}` : 'the current template'}. This extraction stops only if the new one starts. Saved values and decisions stay.`,
   }
   const lead = (option: StepOption): StepOption[] => earlierTemplate ? [restart, { ...option, tone: 'secondary' }] : [option]
   const options: StepOption[] = latest.status === 'PAUSED' ? [...lead(continuing('resume', 'Resume extraction')), stop]
@@ -248,9 +254,12 @@ function controlStep(input: GuideInput): StepCard | null {
         : latest.status === 'PAUSING' ? [stop] : []
   return {
     key: `extraction:${latest.extractionId}`,
+    target: latest.target,
     title: 'Extraction',
     notice: latest.status === 'PAUSING' ? 'Pausing…' : latest.status === 'STOPPING' ? 'Stopping…' : latest.progress ?? 'Working…',
-    question: earlierTemplate ? `It ran with an earlier template. ${latest.status === 'FAILED' ? 'Retry' : 'Resume'} keeps that one; run the current template instead?` : undefined,
+    question: earlierTemplate
+      ? `It ran with an earlier template. ${latest.status === 'FAILED' ? 'Retry' : 'Resume'} keeps that one. Run the current template instead? Sending new requests may incur additional charges.`
+      : latest.status === 'FAILED' ? 'Retrying may incur another charge from the provider.' : undefined,
     error: latest.status === 'PAUSED' || latest.status === 'FAILED' ? control.continueBlocked ?? undefined : undefined,
     busy: ACTIVE.has(latest.status),
     options,
@@ -268,8 +277,11 @@ export function nextStep(input: GuideInput): StepCard | null {
   return step && !input.dismissed.has(step.key) ? step : null
 }
 
+/** Local only. The model sees the step's text, never these extraction settings. */
+export type OfferedExtraction = { modelBinding?: string; revisionId: string | null; draftVersion: number }
+
 /** The step shown beside a message the researcher sends, and the documents ticked in it then (ADR 0034). */
-export type ChatOffer = { card: StepCard; picked: readonly string[] }
+export type ChatOffer = { card: StepCard; picked: readonly string[]; extraction?: OfferedExtraction }
 
 /** What the chat offers as the model reads it beside a message: the step's title and its question (or notice). */
 export const offerText = (card: StepCard) => {
@@ -290,6 +302,8 @@ export function confirmedOption(input: GuideInput, card: StepCard): { card: Step
   const extract = /^extract:(\d+)$/.exec(card.key)
   const now = extract ? extractStep(input, Number(extract[1])) : currentStep(input)
   const step = now?.key === card.key ? now : SET_ASIDE_STOPS.some((prefix) => card.key.startsWith(prefix)) ? card : null
+  if (step?.target?.controlVersion !== card.target?.controlVersion || step?.target?.selectionId !== card.target?.selectionId
+    || step?.target?.historyVisit !== card.target?.historyVisit) return null
   const option = step?.options.find(({ tone, disabled }) => tone === 'positive' && !disabled)
   return step && option ? { card: step, option } : null
 }

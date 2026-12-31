@@ -2,7 +2,16 @@ import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { PreviewRound } from '../src/field-preview.ts'
+import { parseExtractionJson } from '../src/field-stream.ts'
 import { complete, resetTransportCapabilityCaches } from '../src/transport.ts'
+
+test('the fallback JSON reader keeps copied controls inside strings and rejects unquoted junk after long whitespace', () => {
+  const title = 'one\t"two"\nthree\r'
+  const copy = '{ "title": "one\t\\"two\\"\nthree\r" }'
+  assert.deepEqual(parseExtractionJson(' \t<think>...</think>\r\n```json\n' + copy + '\n```\r\n '), { title })
+  assert.throws(() => parseExtractionJson(' '.repeat(400_000) + 'x'), SyntaxError)
+  assert.throws(() => parseExtractionJson('\u00a0' + copy), SyntaxError)
+})
 
 const key = 'synthetic-echo-test'
 const config = {
@@ -40,6 +49,69 @@ function mock(t: TestContext, send: () => Response) {
   return seen
 }
 
+test('vLLM stops only a streamed structured record/entry loop, before showing it as a preview', async t => {
+  const vllm = { ...config, providerId: 'vllm' as const }
+  const pad = ' \n\r\t'.repeat(64)
+  const quoted = JSON.stringify({ title: 'quoted\\\"' + ' '.repeat(270) })
+  let output = [quoted.slice(0, quoted.indexOf(' ')), quoted.slice(quoted.indexOf(' '))]
+  const seen = mock(t, () => response([...output.map(chunk), stop, done]))
+  const base = { ...request, onProviderData() {} }
+  assert.equal((await complete(vllm, base)).text, quoted)
+  output = [pad.slice(1), expected.text]
+  assert.equal((await complete(vllm, base)).text, output.join(''))
+  output = [pad.slice(0, 100), pad.slice(100), expected.text]
+  for (const stage of ['entry', 'record']) {
+    const preview: string[] = []
+    await assert.rejects(complete(vllm, { ...base, stage, onFieldText: v => preview.push(v) }), /whitespace_loop/)
+    assert.deepEqual(preview, [output[0]])
+  }
+  assert.equal(seen.length, 4)
+  for (const [model, stage] of [[config, 'entry'], [vllm, 'document'], [vllm, 'discovery']] as const) {
+    assert.equal((await complete(model, { ...base, stage, onFieldText() {} })).text, output.join(''))
+  }
+})
+
+test('vLLM length checks count whitespace outside quoted strings, including before later tokens', async t => {
+  let content = ''
+  const seen = mock(t, () => Response.json({ choices: [{ message: { content }, finish_reason: 'length' }], usage }))
+  const cut = { text: '', inputTokens: 100, outputTokens: 12, finish: 'length' }
+  const vllm = { ...config, providerId: 'vllm' as const }
+  const base = { ...request, onProviderData() {} }
+  for (content of ['', '{"title":"  \\"' + ' '.repeat(300), '{"s": 0   ']) {
+    assert.deepEqual(await complete(vllm, base), cut)
+  }
+  content = '{    "a":    "😀"}'
+  assert.deepEqual(await complete(vllm, base), cut)
+  content = '{     "a":    "😀"}'
+  assert.deepEqual(await complete(vllm, base), { ...cut, whitespaceLoop: 'length' })
+  const terminal = { ...cut, terminalWhitespace: true }
+  assert.deepEqual(await complete(vllm, { ...base, whitespaceGrammar: 'root ::= "{}"' }), terminal)
+  assert.deepEqual(await complete(vllm, { ...base, responseFormat: 'json_object' }), terminal)
+  assert.deepEqual(await complete(native, { ...base, stage: 'record' }), terminal)
+  assert.deepEqual(await complete(config, base), cut)
+  assert.deepEqual(await complete(vllm, { ...base, stage: 'document' }), cut)
+  assert.equal(seen[0].stream, true)
+})
+
+test('a whitespace recovery preserves messages, switches to a bounded grammar and cannot fall back', async t => {
+  let refuse = false
+  const seen = mock(t, () => refuse
+    ? Response.json({ error: { code: 'unsupported_parameter', param: 'response_format' } }, { status: 400 })
+    : response([...pieces.map(chunk), stop, done]))
+  const vllm = { ...config, providerId: 'vllm' as const }
+  const base = { ...request, onProviderData() {} }
+  const retry = { ...base, whitespaceGrammar: 'root ::= "{}"' }
+  assert.deepEqual(await complete(vllm, base), expected)
+  assert.deepEqual(await complete(vllm, retry), expected)
+  assert.deepEqual(seen[1], { ...Object.fromEntries(Object.entries(seen[0]).filter(([k]) => k !== 'response_format')),
+    structured_outputs: { grammar: retry.whitespaceGrammar } })
+  refuse = true
+  await assert.rejects(complete(vllm, retry), /incompatible_schema/)
+  await assert.rejects(complete(config, retry), /incompatible_schema/)
+  await assert.rejects(complete(vllm, { ...retry, stage: 'document' }), /incompatible_schema/)
+  assert.equal(seen.length, 3)
+})
+
 test('streamed OpenAI messages preserve exact text and usage and skip reasoning', async t => {
   const seen = mock(t, () => response([
     { choices: [{ delta: { reasoning_content: 'hidden' } }] }, ...pieces.map(chunk), stop, done,
@@ -52,6 +124,95 @@ test('streamed OpenAI messages preserve exact text and usage and skip reasoning'
   assert.equal(seen[0].stream, true)
   assert.deepEqual(seen[0].stream_options, { include_usage: true })
   assert.equal(seen[0].response_format.type, 'json_schema')
+})
+
+const native = { ...config, providerId: 'vllm' as const, id: 'nuMind/NuExtract3-FP8' }
+
+test('Catalog discovery and NuExtract entries receive model progress without a field preview', async t => {
+  const seen = mock(t, () => response([...pieces.map(chunk), stop, done]))
+  for (const [model, stage] of [[config, 'discovery'], [native, 'entry']] as const) {
+    let chunks = 0
+    const reply = await complete(model, { ...request, stage, onProviderData() { chunks++ } })
+    assert.deepEqual(reply, expected)
+    assert.ok(chunks > pieces.length)
+    assert.equal(seen.at(-1).stream, true)
+    assert.deepEqual(seen.at(-1).stream_options, { include_usage: true })
+  }
+  assert.equal(seen[0].response_format.type, 'json_schema')
+  assert.equal(seen[1].response_format, undefined)
+  assert.deepEqual(seen[1].messages, [{ role: 'user', content: request.user }])
+  assert.equal(seen[1].chat_template_kwargs.instructions, request.system)
+})
+
+test('NuExtract streams native field previews without downgrading the protocol on refusal', async t => {
+  let n = 0
+  const seen = mock(t, () => {
+    n++
+    if (n === 1) return response([...pieces.map(chunk), stop, done])
+    if (n === 2) return Response.json({ error: { code: 'unsupported_parameter', param: 'stream_options' } }, { status: 400 })
+    if (n === 3) return Response.json({ choices: [{ message: { content: expected.text }, finish_reason: 'stop' }], usage })
+    return Response.json({ error: { code: 'unsupported_parameter', param: 'chat_template_kwargs' } }, { status: 400 })
+  })
+  const text: string[] = []
+  const req = { ...request, stage: 'record', onFieldText: (s: string) => text.push(s) }
+  assert.deepEqual(await complete(native, req), expected)
+  assert.deepEqual(text, pieces)
+  let checks = 0
+  assert.deepEqual(await complete(native, req, undefined, undefined, () => { checks++ }), expected)
+  assert.equal(checks, 2)
+  assert.deepEqual(seen.map(r => r.stream), [true, true, undefined])
+  assert.deepEqual(seen[1].chat_template_kwargs, seen[2].chat_template_kwargs)
+  assert.equal(seen[2].response_format, undefined)
+  await assert.rejects(complete(native, req), /incompatible_schema/)
+  assert.equal(seen.length, 4)
+})
+
+test('buffered historical fields cannot start a second call on a long but valid whitespace run', async t => {
+  const content = ' '.repeat(256) + expected.text
+  const seen = mock(t, () => Response.json({ choices: [{ message: { content }, finish_reason: 'stop' }], usage }))
+  const model = { ...config, providerId: 'vllm' as const }
+  assert.equal((await complete(model, { ...request, bufferedFields: true, onProviderData() {} })).text, content)
+  assert.equal(seen[0].stream, undefined)
+})
+
+test('literal controls copied from PDF tables are allowed inside extraction strings only', async t => {
+  const content = '{"title":"one\ttwo\nthree\u0001"}'
+  let value = content
+  mock(t, () => response([chunk(value), stop, done]))
+  const base = { ...request, onProviderData() {}, onFieldText() {} }
+  assert.equal((await complete(native, base)).text, content)
+  assert.equal((await complete(config, base)).text, content)
+  await assert.rejects(complete(config, { ...base, stage: 'schema' }), /incompatible_schema/)
+  value = '{"title":\u0001"broken"}'
+  await assert.rejects(complete(native, base), /incompatible_schema/)
+})
+
+test('NuExtract rejects an unsupported run of identical Catalog items in both SSE and plain replies', async t => {
+  const title = { type: 'string' }
+  const schema = { type: 'object', additionalProperties: false, required: ['items'],
+    properties: { items: { type: 'array', items: { type: 'object', additionalProperties: false,
+      properties: { _item_text: title, title }, required: ['title', '_item_text'] } } } }
+  const item = { _item_text: 'Été  1', title: 'The bracket ] and the quote " are part of the title.' }
+  const reversed = { title: item.title, _item_text: item._item_text }
+  let copies = 33, plain = false, literalTab = false
+  const body = () => JSON.stringify({ items: Array.from({ length: copies }, (_, i) => i % 2 ? reversed : item) })
+    .replaceAll('Été  1', literalTab ? 'Été\t1' : 'Été  1')
+  const seen = mock(t, () => plain
+    ? Response.json({ choices: [{ message: { content: body() }, finish_reason: 'stop' }], usage })
+    : response([chunk(body().slice(0, 42)), chunk(body().slice(42)), stop, done]))
+  const req = { ...request, schema, user: 'E\u0301té 1', onProviderData() {} }
+  await assert.rejects(complete(native, req), /invalid_answer/)
+  plain = true
+  await assert.rejects(complete(native, req), /invalid_answer/)
+  assert.equal(seen.length, 2)
+  literalTab = true
+  await assert.rejects(complete(native, req), /invalid_answer/)
+  copies = 32
+  assert.equal((await complete(native, req)).text, body())
+  copies = 33
+  assert.equal((await complete(native, { ...req, user: 'Été 1 '.repeat(13) })).text, body())
+  assert.equal((await complete(native, { ...req, user: 'Different text' })).text, body())
+  assert.equal((await complete(native, { ...req, stage: 'document' })).text, body())
 })
 
 test('Ollama NDJSON and anonymous KV hits retain counts', async t => {

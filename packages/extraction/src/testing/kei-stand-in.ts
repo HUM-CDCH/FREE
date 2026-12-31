@@ -3,10 +3,9 @@
  *
  *  It registers kei's portable `convert` and `deleteRuns` workflows under kei's names, with kei's recovery limit, and
  *  kei's four lanes with kei's limits. Each workflow runs one step (`convert_run`, `delete_runs`, as kei names its own)
- *  that asks `script` how to finish. Durable Extraction workflows are not played here: the stand-in covers ingestion,
- *  cleanup and the read routes. A decision the script holds blocks inside the
- *  step, as kei's native step does, so a cancel leaves the step running and its lane occupied until the step returns
- *  (M0R 4).
+ *  that asks `script` how to finish. A decision the script holds blocks inside the step, as kei's native step does,
+ *  so a cancel leaves the step running and its lane occupied until the step returns (M0R 4).
+ *  The stand-in does not run Durable Extractions. It declines requests to delete their history.
  *
  *  Its default `deleteRuns` diverges from kei's gc.py on purpose: it ignores kei's 24-hour run age and the boot boundary.
  *  A named conversion or history ID whose workflow ended (SUCCESS or ERROR) or is already gone is deleted, a deleted
@@ -135,6 +134,11 @@ export async function launchKeiStandIn(options: {
       { name: 'delete_runs' },
     )
   }, { name: DELETE_RUNS, serialization: 'portable', maxRecoveryAttempts: MAX_RECOVERY_ATTEMPTS })
+  // The reconciler shares kei-gc with deleteRuns. An unregistered workflow can hold its only slot indefinitely.
+  // Leave native history intact, as kei does when it cannot establish that the graph is quiescent.
+  DBOS.registerWorkflow(async () => ({ removed: false }), {
+    name: 'deleteDurableHistoryV1', serialization: 'portable', maxRecoveryAttempts: MAX_RECOVERY_ATTEMPTS,
+  })
   DBOS.setConfig({
     name: KEI_APPLICATION, systemDatabaseUrl: options.databaseUrl, systemDatabaseSchemaName: options.schema,
     applicationVersion: 'kei@1', executorID: options.executorId ?? 'kei-stand-in', enableOTLP: false, logLevel: 'error',

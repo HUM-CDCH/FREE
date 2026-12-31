@@ -12,7 +12,9 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
+import { studioFixtureDirectory, studioTestHome } from 'db/test-data-home'
 import { fileURLToPath } from 'node:url'
 
 const composeFile = resolve(import.meta.dirname, 'playwright.compose.yaml')
@@ -48,6 +50,8 @@ type PlaywrightStackConfiguration = {
   composeProject: string
   databaseName: string
   databaseUrl: string
+  dataDirectory: string
+  sourceInbox: string
   lifecycleId: string
   oidcIssuer: string
   oidcPort: number
@@ -130,6 +134,16 @@ function parseLifecycleId(fallback?: string): string {
   )
 }
 
+function testStorage(lifecycleId: string) {
+  const dataDirectory = resolve(tmpdir(), 'free-playwright-' + validateLifecycleId(lifecycleId))
+  return { dataDirectory, sourceInbox: resolve(dataDirectory, 'source-inbox') }
+}
+
+export function playwrightPackageRoot(): string {
+  const { dataDirectory } = testStorage(parseLifecycleId())
+  return resolve(studioFixtureDirectory(dataDirectory), 'source-representations')
+}
+
 export function configurePlaywrightStack(
   defaults: PlaywrightStackDefaults,
 ): PlaywrightStackConfiguration {
@@ -163,6 +177,12 @@ export function configurePlaywrightStack(
   const databaseUrl = `postgresql://free_e2e:free_e2e@127.0.0.1:${postgresPort}/${databaseName}`
   const oidcIssuer = `http://127.0.0.1:${oidcPort}/dev`
 
+  const storage = testStorage(lifecycleId)
+  // Never reuse an inbox or an append target from the invoking shell.
+  // Recovery sets its own log after this common setup.
+  process.env.FREE_PLAYWRIGHT_SOURCE_INBOX = storage.sourceInbox
+  process.env.FREE_SOURCE_INBOX = storage.sourceInbox
+  delete process.env.FREE_PLAYWRIGHT_STUDIO_LOG
   process.env.FREE_PLAYWRIGHT_PORT = String(applicationPort)
   process.env[environmentNames.composeProject] = composeProject
   process.env[environmentNames.databaseName] = databaseName
@@ -179,6 +199,7 @@ export function configurePlaywrightStack(
     composeProject,
     databaseName,
     databaseUrl,
+    ...storage,
     lifecycleId,
     oidcIssuer,
     oidcPort,
@@ -199,6 +220,7 @@ function readConfiguredStack(): PlaywrightStackConfiguration {
     composeProject,
     databaseName,
     databaseUrl: `postgresql://free_e2e:free_e2e@127.0.0.1:${postgresPort}/${databaseName}`,
+    ...testStorage(lifecycleId),
     lifecycleId,
     oidcIssuer: `http://127.0.0.1:${oidcPort}/dev`,
     oidcPort,
@@ -572,10 +594,12 @@ async function waitForTeardownRequest(
   paths: LifecyclePaths,
   lifecycleId: string,
   signal: AbortSignal,
+  checkCrashRequest?: () => Promise<void>,
 ): Promise<void> {
   while (!signal.aborted) {
     const request = await readTeardownRequest(paths)
     if (request?.lifecycleId === lifecycleId) return
+    await checkCrashRequest?.()
     await delay(50)
   }
   throw signal.reason
@@ -788,12 +812,12 @@ export type ViteExitForTest = ViteExit
 export async function spawnSupervisedProcessForTest(
   command: string,
   args: readonly string[],
-  options: { cwd: string; log?: string | undefined },
+  options: { cwd: string; log?: string | undefined; env?: NodeJS.ProcessEnv },
 ): Promise<RunningVite> {
   const child = spawn(command, [...args], {
     cwd: options.cwd,
     detached: process.platform !== 'win32',
-    env: process.env,
+    env: options.env ?? process.env,
     stdio: options.log ? ['ignore', 'pipe', 'pipe'] : 'inherit',
   })
   if (options.log) {
@@ -821,7 +845,15 @@ function spawnVite(configuration: PlaywrightStackConfiguration): Promise<Running
   return spawnSupervisedProcessForTest(
     process.execPath,
     playwrightViteArgumentsForTest(configuration.applicationPort),
-    { cwd: studioDirectory, log: process.env.FREE_PLAYWRIGHT_STUDIO_LOG },
+    {
+      cwd: studioDirectory,
+      log: process.env.FREE_PLAYWRIGHT_STUDIO_LOG,
+      env: {
+        ...process.env,
+        ...studioTestHome(configuration.dataDirectory),
+        FREE_SOURCE_INBOX: configuration.sourceInbox,
+      },
+    },
   )
 }
 
@@ -870,7 +902,33 @@ export async function readPlaywrightLifecycleStateForTest(): Promise<{ vitePid?:
   const snapshot = await readLifecycleState(lifecyclePaths({ composeProject: parseComposeProject('') }))
   if (!snapshot.exists || 'error' in snapshot)
     throw new Error('The Playwright stack has no readable lifecycle state.', { cause: 'error' in snapshot ? snapshot.error : undefined })
+  if (snapshot.state.lifecycleId !== parseLifecycleId()) throw new Error('The active Playwright stack belongs to another run.')
   return { vitePid: snapshot.state.vitePid, wrapperPid: snapshot.state.wrapperPid }
+}
+
+// Windows has no POSIX process groups. The worker requests a crash through
+// the private stack directory. Only the wrapper owning the child can kill it.
+function crashRequest(directory: string, wrapperPid: number, vitePid: number): string {
+  return resolve(directory, `crash-${wrapperPid}-${vitePid}`)
+}
+
+export async function requestViteCrashForTest(wrapperPid: number, vitePid: number): Promise<void> {
+  if (process.platform !== 'win32') {
+    process.kill(-vitePid, 'SIGKILL')
+    return
+  }
+  await mkdir(crashRequest(testStorage(parseLifecycleId()).dataDirectory, wrapperPid, vitePid))
+}
+
+export async function consumeViteCrashForTest(directory: string, vite: RunningVite): Promise<void> {
+  try {
+    await rmdir(crashRequest(directory, process.pid, vite.pid))
+  } catch (error) {
+    if (hasErrorCode(error, 'ENOENT')) return
+    throw error
+  }
+  if (!childExited(vite.child) && !vite.child.kill('SIGKILL'))
+    throw new Error('The owned Playwright Vite process could not be interrupted.')
 }
 
 function describeViteExit(exit: ViteExit): Error {
@@ -936,10 +994,14 @@ async function cleanupOwnedStack(
   paths: LifecyclePaths,
   vite?: RunningVite,
 ): Promise<unknown[]> {
-  const actions: (() => Promise<void>)[] = []
-  if (vite) actions.push(() => stopOwnedVite(vite))
-  actions.push(() => composeDown(configuration))
-  const errors = await collectCleanupErrors(actions)
+  const errors: unknown[] = []
+  if (vite) await collectActionError(errors, () => stopOwnedVite(vite))
+  const stopped = errors.length === 0
+  await collectActionError(errors, () => composeDown(configuration))
+  // Retain lifecycle metadata if Compose failed. Its containers do not use
+  // the private store, which can be removed as soon as Vite has stopped.
+  if (stopped)
+    await collectActionError(errors, () => rm(configuration.dataDirectory, { force: true, recursive: true }))
   if (!errors.length)
     await collectActionError(errors, () =>
       rm(paths.directory, { force: true, recursive: true }),
@@ -979,6 +1041,9 @@ async function setupPlaywrightStack(): Promise<{
     await composeUp(configuration)
     await waitForHealthyOidc(configuration.oidcIssuer)
     await migrateDatabase(configuration.databaseUrl)
+    // Only the wrapper creates and removes this directory, once per stack.
+    // Refuse existing paths, including symlinks. No inherited inbox is removed.
+    await mkdir(configuration.dataDirectory, { mode: 0o700 })
   } catch (setupError) {
     const cleanupErrors = await collectCleanupErrors([
       () => composeDown(configuration),
@@ -1022,27 +1087,34 @@ async function runPlaywrightWebServer(
 
   const requestAbort = new AbortController()
   const first = vite
+  let current = first
+  const restartable = process.env.FREE_PLAYWRIGHT_RESTARTABLE === '1'
   let handedOut = false
   let event: ViteSupervisorOutcome
   try {
     event = await superviseViteForTest({
       // The first Vite is already running and recorded; every later spawn is a real respawn.
       spawn: async () => {
-        if (handedOut) return spawnVite(configuration)
+        if (handedOut) current = await spawnVite(configuration)
         handedOut = true
-        return first
+        return current
       },
-      restartable: process.env.FREE_PLAYWRIGHT_RESTARTABLE === '1',
+      restartable,
       recordVite: async (pid) => {
         if (pid !== first.pid) await writeLifecycleState(paths, configuration.lifecycleId, pid)
       },
-      teardown: waitForTeardownRequest(paths, configuration.lifecycleId, requestAbort.signal),
+      teardown: waitForTeardownRequest(
+        paths, configuration.lifecycleId, requestAbort.signal,
+        restartable && process.platform === 'win32'
+          ? () => consumeViteCrashForTest(configuration.dataDirectory, current)
+          : undefined,
+      ),
       stop: stopOwnedVite,
     })
   } catch (respawnError) {
     // A respawn that fails ends the web server like any other exit.
     requestAbort.abort()
-    const cleanupErrors = await cleanupOwnedStack(configuration, paths)
+    const cleanupErrors = await cleanupOwnedStack(configuration, paths, current)
     if (cleanupErrors.length)
       throw new AggregateError(
         [respawnError, ...cleanupErrors],

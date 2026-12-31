@@ -73,8 +73,8 @@ afterEach(() => {
 
 describe('Batch Template Suggestion requests', () => {
   it('creating and retrying a batch suggestion send the keys first', async () => {
-    await createBatchSchemaSuggestion(projectContextId, [sourceDocumentId])
-    await retryBatchSchemaSuggestion(projectContextId, batchSchemaSuggestionId, 1)
+    await createBatchSchemaSuggestion(projectContextId, [sourceDocumentId], 'first routes')
+    await retryBatchSchemaSuggestion(projectContextId, batchSchemaSuggestionId, 1, 'refreshed routes')
 
     expect(requests).toEqual([
       'PUT /api/model-keys',
@@ -83,7 +83,8 @@ describe('Batch Template Suggestion requests', () => {
       `POST /api/batch-schema-suggestions/${batchSchemaSuggestionId}/retry`,
     ])
     // The retry names the attempt it follows, so a repeated POST replays the successor instead of starting another.
-    expect(bodies.at(-1)).toEqual({ expectedAttempt: 1 })
+    expect(bodies[1]).toEqual({ projectContextId, sourceDocumentIds: [sourceDocumentId], expectedModels: 'first routes' })
+    expect(bodies.at(-1)).toEqual({ expectedAttempt: 1, expectedModels: 'refreshed routes' })
   })
 
   it('applying a suggestion starts no model work and sends no keys: it only saves the settled result', async () => {

@@ -24,14 +24,10 @@ export function phaseOf(
   return pendingCount ? 'batch' : 'review'
 }
 
-export function isCurrentExtraction(job: TemplateJob | undefined, source: string, schemaId: string | null) {
-  return Boolean(job && (job.completed ?? job.state === 'complete') && job.source === source && job.schemaId === schemaId)
-}
-
-/** The most recent job for this document and template is authoritative. A stale
- * unreviewed single-document trial must not suppress the new revision's pilot. */
+/** Any completion or current review of this exact PDF and template revision
+ * covers it. The newest result still determines its review and stale badges. */
 export function templateMetrics(
-  documents: Iterable<{ current: string; latest?: TemplateJob }>,
+  documents: Iterable<{ current: string; covered: boolean; latest?: TemplateJob }>,
   schemaId: string | null,
 ) {
   let pending = 0
@@ -40,7 +36,7 @@ export function templateMetrics(
   let stale = 0
   for (const doc of documents) {
     const job = doc.latest
-    if (!isCurrentExtraction(job, doc.current, schemaId)) pending++
+    if (!doc.covered) pending++
     if (!job) continue
     if (job.source !== doc.current) stale++
     if (job.version <= 0 || !((job.completed ?? job.state === 'complete') || job.reviewed)) continue

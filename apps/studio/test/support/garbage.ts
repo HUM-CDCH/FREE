@@ -7,14 +7,16 @@ function disposableSchema(schema: string): void {
     throw new Error('Garbage test support requires a disposable DBOS schema.')
 }
 
-/** Move only the completion time in a disposable system schema; updated_at still marks the boot boundary. */
-export async function backdateWorkflow(url: string, schema: string, workflowId: string, byMs: number): Promise<void> {
+/** Age a completion in the disposable schema. An explicit update time simulates a database clock step. */
+export async function backdateWorkflow(
+  url: string, schema: string, workflowId: string, byMs: number, updatedAt?: number,
+): Promise<void> {
   disposableSchema(schema)
   const client = new pg.Client({ connectionString: url })
   await client.connect()
   try {
-    await client.query(`UPDATE "${schema}".workflow_status SET completed_at = completed_at - $1 WHERE workflow_uuid = $2`,
-      [byMs, workflowId])
+    await client.query(`UPDATE "${schema}".workflow_status SET completed_at = completed_at - $1,
+      updated_at = coalesce($3::bigint, updated_at) WHERE workflow_uuid = $2`, [byMs, workflowId, updatedAt])
   } finally {
     await client.end()
   }

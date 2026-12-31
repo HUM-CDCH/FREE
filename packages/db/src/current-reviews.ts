@@ -13,6 +13,7 @@ export async function resultRevisions(
 ) {
   const revisions = new Map<string, string>()
   const producers = new Map<string, string>()
+  const lastPublished = new Map<string, { id: string; version: number }>()
   if (heads.size) {
     const selections = await orm.extraction_runtime.Selection.where(s => s.extractionId.in([...heads.keys()]))
       .select('extractionId', 'id', 'schemaRevisionId').all()
@@ -24,19 +25,24 @@ export async function resultRevisions(
     }
     if (changed.size) {
       const snapshots = await orm.extraction_runtime.Snapshot.where(s => s.extractionId.in([...changed]))
-        .select('extractionId', 'version', 'selectionId').all()
+        .select('id', 'extractionId', 'version', 'selectionId').all()
       for (const snap of snapshots) {
+        if (snap.version > (heads.get(snap.extractionId)?.snapshotVersion ?? 0)) continue
+        if (snap.version > (lastPublished.get(snap.selectionId)?.version ?? 0))
+          lastPublished.set(snap.selectionId, { id: snap.id, version: snap.version })
         const revision = revisions.get(snap.selectionId)
         if (revision) producers.set(`${snap.extractionId}:${snap.version}`, revision)
       }
     }
   }
-  return (row: ExtractionPin, version?: number) => {
+  const revisionFor = (row: ExtractionPin, version?: number | { selectionId: string }) => {
+    if (typeof version === 'object') return revisions.get(version.selectionId) ?? row.schemaRevisionId
     const head = heads.get(row.id)
     const snapshotVersion = version ?? head?.snapshotVersion
     if (snapshotVersion) return producers.get(`${row.id}:${snapshotVersion}`) ?? row.schemaRevisionId
     return (head && revisions.get(head.selectionId)) ?? row.schemaRevisionId
   }
+  return Object.assign(revisionFor, { lastPublished })
 }
 
 /**
@@ -50,34 +56,53 @@ export async function currentReviews<T extends Cut>(
   heads: ReadonlyMap<string, { snapshotVersion: number }>,
   reviews: readonly T[],
 ) {
+  const live = reviews.filter(review => heads.get(review.extractionId)?.snapshotVersion === review.snapshotVersion)
+  const cuts = await currentReviewsBySnapshot(orm, live)
   const current = new Map<string, T>()
+  for (const [id, snapshots] of cuts) for (const review of snapshots.values()) current.set(id, review)
+  return current
+}
+
+/** History can show several completed snapshots of the same Extraction.
+ * Check their decisions together, independently of the current result. */
+export async function currentReviewsBySnapshot<T extends Cut>(orm: DatabaseOrm, reviews: readonly T[]) {
+  const current = new Map<string, Map<number, T>>()
   for (const review of reviews) {
     const id = review.extractionId
-    if (heads.get(id)?.snapshotVersion !== review.snapshotVersion) continue
-    const known = current.get(id)
-    if (!known || known.feedbackVersion < review.feedbackVersion) current.set(id, review)
+    const snapshots = current.get(id) ?? new Map<number, T>()
+    const known = snapshots.get(review.snapshotVersion)
+    if (!known || known.feedbackVersion < review.feedbackVersion) snapshots.set(review.snapshotVersion, review)
+    current.set(id, snapshots)
   }
   if (!current.size) return current
 
   // Polling a batch needs no value bodies. Only read decisions for changes on
   // a different snapshot, where a cell-only change must be distinguished.
   let oldest = Infinity
-  for (const review of current.values()) oldest = Math.min(oldest, review.feedbackVersion)
+  for (const snapshots of current.values())
+    for (const review of snapshots.values()) oldest = Math.min(oldest, review.feedbackVersion)
   const changes = await orm.extraction_runtime.Correction.where(row => row.extractionId.in([...current.keys()]))
     .where(row => row.feedbackVersion.gt(oldest))
     .select('id', 'extractionId', 'feedbackVersion', 'snapshotVersion').all()
   const checkCells: string[] = []
   for (const correction of changes) {
-    const review = current.get(correction.extractionId)
-    if (!review || correction.feedbackVersion <= review.feedbackVersion) continue
-    if (correction.snapshotVersion === review.snapshotVersion) current.delete(correction.extractionId)
-    else checkCells.push(correction.id)
+    const snapshots = current.get(correction.extractionId)
+    if (!snapshots?.size) continue
+    const same = snapshots.get(correction.snapshotVersion)
+    if (same && correction.feedbackVersion > same.feedbackVersion) snapshots.delete(correction.snapshotVersion)
+    for (const review of snapshots.values()) {
+      if (correction.feedbackVersion <= review.feedbackVersion) continue
+      checkCells.push(correction.id)
+      break
+    }
   }
   if (checkCells.length) {
     const other = await orm.extraction_runtime.Correction.where(row => row.id.in(checkCells))
-      .select('extractionId', 'decision').all()
-    for (const { extractionId, decision } of other) {
-      if (!decision || typeof decision !== 'object' || !Object.hasOwn(decision, 'approvedCells')) current.delete(extractionId)
+      .select('extractionId', 'feedbackVersion', 'decision').all()
+    for (const { extractionId, feedbackVersion, decision } of other) {
+      if (decision && typeof decision === 'object' && Object.hasOwn(decision, 'approvedCells')) continue
+      const snapshots = current.get(extractionId)!
+      for (const [version, review] of snapshots) if (feedbackVersion > review.feedbackVersion) snapshots.delete(version)
     }
   }
   return current

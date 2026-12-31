@@ -225,6 +225,16 @@ export async function requireModelKey(
   const key = await cache.wait(accountId, connection, bounded, waitMs)
   if (key === null) throw new ModelKeyRequiredError()
   bounded?.throwIfAborted()
+  const workflowId = DBOS.stepStatus && DBOS.workflowID
+  if (workflowId) {
+    // A resend can wake this attempt after cancellation has committed but before the SDK's next
+    // cancellation poll. In a step this reads the current state without recording another step.
+    const [workflow] = await DBOS.listWorkflows({ workflowIDs: [workflowId], loadInput: false, loadOutput: false })
+    bounded?.throwIfAborted()
+    if (workflow?.status !== 'PENDING') throw new DOMException('The operation was stopped.', 'AbortError')
+    // A page may have removed or replaced the key while that read was in flight.
+    if (cache.read(accountId, connection) !== key) throw new ModelKeyRequiredError()
+  }
   return key
 }
 

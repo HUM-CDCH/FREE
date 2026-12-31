@@ -69,6 +69,12 @@ def test_the_worker_module_does_not_import_the_model_stack():
     assert loaded.strip() == "[]"
 
 
+def test_cleanup_requires_a_boot_boundary(monkeypatch):
+    monkeypatch.setattr(boot, "_boundary", None)
+    with pytest.raises(RuntimeError, match="boot boundary"):
+        boot.boundary()
+
+
 def test_the_worker_locks_then_reads_the_clock_then_launches_then_registers(monkeypatch):
     from kei_exp.workflows import durable_extract
 
@@ -96,15 +102,15 @@ def test_the_worker_locks_then_reads_the_clock_then_launches_then_registers(monk
     monkeypatch.setattr(slot, "hold_slot", hold)
     monkeypatch.setattr(durable_extract, "configure", lambda url: order.append("coordination"))
     monkeypatch.setattr(durable_extract, "close_coordination", lambda: order.append("close coordination"))
-    monkeypatch.setattr(boot, "database_clock_ms", lambda url: order.append("clock") or 1234)
+    monkeypatch.setattr(boot, "read_boundary", lambda url: order.append("clock") or boot.Boundary(1234))
     monkeypatch.setattr(cli, "DBOS", FakeDBOS)
     monkeypatch.setattr(config, "register_queues", lambda **_: order.append("queues"))
-    monkeypatch.setattr(boot, "_timestamp_ms", None)  # restored after the test: serve sets it
+    monkeypatch.setattr(boot, "_boundary", None)  # restored after the test: serve sets it
     cli.serve("slot-7", "postgresql://x", until=lambda: order.append("serving"),
               exit_process=lambda code: order.append(f"exit {code}"))
     # The process exits while it still holds the slot: no step thread outlives the lock (test_worker_recovery).
     assert order == ["flock", "coordination", "clock", "configure", "launch", "queues", "serving", "destroy", "close coordination", "exit 0", "release"]
-    assert boot.timestamp_ms() == 1234
+    assert boot.boundary() == boot.Boundary(1234)
 
 
 def _serve_until(monkeypatch, failing: str, error: BaseException, *,
@@ -145,8 +151,8 @@ def _serve_until(monkeypatch, failing: str, error: BaseException, *,
     monkeypatch.setattr(slot, "hold_slot", hold)
     monkeypatch.setattr(durable_extract, "configure", lambda url: step("coordination"))
     monkeypatch.setattr(durable_extract, "close_coordination", lambda: step("close coordination"))
-    monkeypatch.setattr(boot, "database_clock_ms", lambda url: step("clock") or 1234)
-    monkeypatch.setattr(boot, "_timestamp_ms", None)
+    monkeypatch.setattr(boot, "read_boundary", lambda url: step("clock") or boot.Boundary(1234))
+    monkeypatch.setattr(boot, "_boundary", None)
     monkeypatch.setattr(cli, "DBOS", FakeDBOS)
     monkeypatch.setattr(config, "register_queues", lambda **_: step("queues"))
     try:
@@ -257,8 +263,8 @@ def test_a_startup_error_never_prints_the_database_password(lock_root, monkeypat
             monkeypatch.setattr(durable_extract, "configure", echoing)
         else:
             monkeypatch.setattr(durable_extract, "configure", lambda _: None)
-            monkeypatch.setattr(boot, "database_clock_ms", echoing)
-    monkeypatch.setattr(boot, "_timestamp_ms", None)
+            monkeypatch.setattr(boot, "read_boundary", echoing)
+    monkeypatch.setattr(boot, "_boundary", None)
     with pytest.raises(SystemExit) as stopped:
         cli.main(["worker", "--slot", "slot-9", "--database-url", url])
     output = capsys.readouterr()
@@ -280,8 +286,22 @@ def test_kei_launches_in_kei_dbos_with_its_four_lanes(kei):
     assert "kei_dbos" in schemas and "dbos" not in schemas  # kei never creates Studio's schema
 
 
-def test_the_boot_timestamp_is_the_database_clock_before_launch(kei):
-    assert 0 < boot.timestamp_ms() <= kei.db_now_ms()
+def test_the_boot_timestamp_is_the_database_clock_before_launch(database, tmp_path, monkeypatch):
+    # Compare against the actual pre-launch read. A second query after launch
+    # can return an earlier timestamp if the database clock was corrected.
+    read = boot.read_boundary
+    observations = []
+
+    def observe(url):
+        result = read(url)
+        observations.append(result)
+        return result
+
+    monkeypatch.setattr(boot, "read_boundary", observe)
+    with kei_helper.launched(database, tmp_path, monkeypatch):
+        assert observations == [boot.boundary()]
+        assert boot.boundary().timestamp_ms > 0
+        assert boot.boundary().stopped == frozenset()  # first launch, before DBOS created workflow_status
 
 
 def test_kei_launches_as_its_restricted_role_and_is_denied_on_public(database, tmp_path, monkeypatch):

@@ -1,6 +1,6 @@
 import { decodeExtractionRouteKey } from '../../studio/shared/modelTargetKey.ts'
 import * as React from 'react'
-import { extractionSettingsIssues, type ExtractionSettings } from 'extraction/extraction-method'
+import type { ExtractionSettings } from 'extraction/extraction-method'
 import { isCliProvider, supportsReasoning } from '../../studio/shared/providerCatalog.ts'
 import type { ExtractionModelListing } from '../../studio/shared/extraction.contract'
 import {
@@ -155,7 +155,9 @@ export function desktopBaseUrlIssue(provider: ProviderKind, baseUrl: string): st
 export function desktopArticleIssue(settings: ExtractionSettings): string | null {
   if (!settings.article) return null
   if (!supportsDesktopArticlePins(settings.article)) return 'Unsupported source-spans reader version.'
-  return extractionSettingsIssues(settings)[0]?.message ?? null
+  // The shared editor checks cross-field rules after applying the choice. In
+  // particular, switching verification off clears the current large checks.
+  return null
 }
 
 /**
@@ -452,6 +454,7 @@ export function createDesktopProviderConfigApi(
       articleIssue: desktopArticleIssue,
       shouldAutoProbe: (connection, context) =>
         shouldAutoProbeDesktopConnection(connection, savedBaseUrls, context),
+      localIngestion: true,
       ingestionSourceCopy:
         'Choose the local OCR engine and layout detector on this device. Applies to new imports and reprocessing.',
       extractionModelCopy: {

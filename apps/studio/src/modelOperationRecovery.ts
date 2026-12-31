@@ -22,7 +22,7 @@ export function recoveryView(snapshot: SchemaEditorSnapshot, busy: boolean): Rec
   return {
     cleanCurrentRevisionId: clean ? save.acknowledged.schemaRevisionId : null,
     noSchemaYet: snapshot.extractionSchemaId === null && snapshot.draft === null,
-    busy: busy || snapshot.generating || snapshot.historicalPreview !== null,
+    busy: busy || snapshot.generating || snapshot.historicalPreview !== null || Boolean(snapshot.useBlockedReason),
   }
 }
 

@@ -336,7 +336,9 @@ export function enumerateFieldPaths(nodes: readonly SchemaNode[]): EnumeratedFie
   const visit = (level: readonly SchemaNode[], parentPath: readonly string[]) => {
     for (const node of level) {
       const path = [...parentPath, node.name]
-      fields.push({ id: node.id, key: fieldPathKey(path), path, node })
+      // Joining every ancestor name for every descendant can expand a valid
+      // spreadsheet into gigabytes of keys. Most callers use only the id or path.
+      fields.push({ id: node.id, get key() { return fieldPathKey(path) }, path, node })
       if (node.children) visit(node.children, path)
     }
   }
@@ -344,14 +346,67 @@ export function enumerateFieldPaths(nodes: readonly SchemaNode[]): EnumeratedFie
   return fields
 }
 
-export function duplicateFieldKeys(fields: readonly EnumeratedField[]): string[] {
-  const seen = new Set<string>()
-  const duplicates = new Set<string>()
+/** Keep each name once per sibling group, even when many fields share a long prefix.
+ *  An ambiguous path has no unique field. Its descendants are indexed independently. */
+export function indexFieldPaths(fields: readonly EnumeratedField[]) {
+  type Branch = { children?: Map<string, Branch>; field?: EnumeratedField | null }
+  const root: Branch = {}
+  const duplicates: EnumeratedField[] = []
   for (const field of fields) {
-    if (seen.has(field.key)) duplicates.add(field.key)
-    seen.add(field.key)
+    let branch = root
+    for (const name of field.path) {
+      const children: Map<string, Branch> = branch.children ??= new Map()
+      let next = children.get(name)
+      if (!next) {
+        next = {}
+        children.set(name, next)
+      }
+      branch = next
+    }
+    if (branch.field === undefined) branch.field = field
+    else if (branch.field !== null) {
+      duplicates.push(field)
+      branch.field = null
+    }
   }
-  return [...duplicates]
+  function unique(path: readonly string[]) {
+    let branch = root
+    for (const name of path) {
+      const next: Branch | undefined = branch.children?.get(name)
+      if (!next) return undefined
+      branch = next
+    }
+    return branch.field ?? undefined
+  }
+  return { unique, duplicates }
+}
+
+export function duplicateFieldKeys(fields: readonly EnumeratedField[]): string[] {
+  return indexFieldPaths(fields).duplicates.map(field => field.key)
+}
+
+const RESERVED_TEMPLATE_KEYS = new Set(['__proto__', 'constructor', 'prototype', '_description'])
+
+/** A saved draft can contain incomplete groups. All hosts must validate the
+ * same field tree before admission, without limiting what can be edited. */
+export function executableSchemaIssue(nodes: readonly SchemaNode[], scope: RecordScope) {
+  const fields = enumerateFieldPaths(nodes)
+  if (!fields.some(({ node }) => node.children === undefined))
+    return { kind: 'empty', message: 'Add at least one field to the template.' }
+  if (fields.some(({ node }) => node.children?.length === 0))
+    return { kind: 'group', message: 'Add at least one field to each group.' }
+  if (new Set(fields.map(field => field.id)).size !== fields.length || fields.some(({ node }) => !node.id.trim()))
+    return { kind: 'id', message: 'Give each field a unique, non-empty identifier.' }
+  // Unified Catalog writes the occurrence text inside each list item.
+  if (scope === 'records' && fields.some(({ node }) =>
+    node.type === 'array' && node.children?.some(child => child.name === '_item_text')))
+    return { kind: 'reserved', message: 'Rename reserved field "_item_text" inside Catalog list items.' }
+  const reserved = fields.find(({ node }) => RESERVED_TEMPLATE_KEYS.has(node.name))
+  if (reserved)
+    return { kind: 'reserved', message: `Rename reserved field "${reserved.node.name}".` }
+  if (duplicateFieldKeys(fields).length)
+    return { kind: 'duplicate', message: 'Give each field a different name within its group.' }
+  return null
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {

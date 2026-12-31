@@ -69,6 +69,8 @@ const {
   pruneDeletedDocument,
   pruneDeletedProject,
   pushRoute,
+  rememberComparison,
+  retainDocumentOrigin,
   routeProjectResource,
 } = await import('../ui/navigation.ts')
 const {
@@ -864,7 +866,7 @@ test('BatchPreparation pins its live extract target before opening a batch', asy
   setDefaultBatchApiForbidden(true)
   setDefaultProjectApiForbidden(true)
 
-  const ws = makeWorkspace()
+  let ws = makeWorkspace({ credentialGenerations: { [TARGET_A.id]: 1, [TARGET_B.id]: 7 } })
   const savedConfig = buildDesktopSavedMethodConfig(ws)
   assert.equal(savedConfig.extractionModels.fields, TARGET_A.id)
   assert.equal(savedConfig.extractionModels.reasoning, TARGET_A.id)
@@ -925,6 +927,8 @@ test('BatchPreparation pins its live extract target before opening a batch', asy
       )
     const runBtn = findRunBtn()
     assert.ok(runBtn, 'BatchPreparation should render an enabled launch button')
+    assert.match(dom.container.textContent ?? '', /gpt-5-mini \(openai\) · Reasoning: same as field values/)
+    assert.doesNotMatch(dom.container.textContent ?? '', /Reasoning: deployment default/)
 
     // A rejected preflight cancels the open.
     allowOpen = false
@@ -935,8 +939,20 @@ test('BatchPreparation pins its live extract target before opening a batch', asy
     assert.equal(consentCalls, 1)
     assert.equal(openCalls.length, 0)
 
-    // A valid preflight dispatches directly.
+    // Saving the template yields before the adapter starts confirmation. A change to
+    // the reasoning route in that interval invalidates the displayed assignment.
     allowOpen = true
+    await act(async () => {
+      findRunBtn()!.click()
+      ws = { ...ws, connections: [TARGET_A, TARGET_B], roles: { ...ws.roles, reasoning: TARGET_B } }
+    })
+    await flushTicks()
+    assert.equal(consentCalls, 1)
+    assert.equal(openCalls.length, 0)
+    assert.match(dom.container.textContent ?? '', /The extraction models changed/)
+    assert.match(dom.container.textContent ?? '', /Reasoning: .*llama-3\.3-70b/)
+
+    // A fresh decision dispatches directly to the displayed pair.
     const runBtn2 = findRunBtn()
     assert.ok(runBtn2)
     await act(async () => {
@@ -948,6 +964,8 @@ test('BatchPreparation pins its live extract target before opening a batch', asy
     assert.equal(openCalls[0]!.projectId, PROJECT_ID)
     assert.equal(openCalls[0]!.schemaRevisionId, REV_1)
     assert.deepEqual(openCalls[0]!.target, TARGET_A)
+    assert.deepEqual(openCalls[0]!.reasoningTarget, TARGET_B)
+    assert.deepEqual(openCalls[0]!.expectedCredentialGenerations, { [TARGET_A.id]: 1, [TARGET_B.id]: 7 })
     assert.equal(opened.length, 1)
     assert.equal(opened[0]!.batchExtraction.batchExtractionId, BATCH_1)
     assert.equal(fetchCalls, 0)
@@ -999,16 +1017,27 @@ test('direct common fields and retry reject stale credentials, routes and revisi
     }
     return ws
   } })
-  const create = () => api.createSchemaSuggestion(PROJECT_ID, [DOC_1, DOC_2])
-  const retry = () => api.retrySchemaSuggestion(PROJECT_ID, BATCH_1, 1)
-  await assert.rejects(() => api.createSchemaSuggestion(PROJECT_ID, [DOC_1, DOC_1]), { code: 'invalid_batch_selection' })
-  await assert.rejects(() => api.createSchemaSuggestion(PROJECT_2_ID, [DOC_1]), { code: 'invalid_batch_selection' })
-  await assert.rejects(() => api.retrySchemaSuggestion(PROJECT_ID, BATCH_1, 2), { code: 'control_conflict' })
+  const displayed = api.getChatRecipients!().binding
+  const create = () => api.createSchemaSuggestion(PROJECT_ID, [DOC_1, DOC_2], displayed)
+  const retry = () => api.retrySchemaSuggestion(PROJECT_ID, BATCH_1, 1, displayed)
+  await assert.rejects(() => api.createSchemaSuggestion(PROJECT_ID, [DOC_1, DOC_1], displayed), { code: 'invalid_batch_selection' })
+  await assert.rejects(() => api.createSchemaSuggestion(PROJECT_2_ID, [DOC_1], displayed), { code: 'invalid_batch_selection' })
+  await assert.rejects(() => api.retrySchemaSuggestion(PROJECT_ID, BATCH_1, 2, displayed), { code: 'control_conflict' })
   const controller = new AbortController()
   controller.abort()
-  await assert.rejects(() => api.createSchemaSuggestion(PROJECT_ID, [DOC_1], controller.signal), { name: 'AbortError' })
+  await assert.rejects(() => api.createSchemaSuggestion(PROJECT_ID, [DOC_1], displayed, controller.signal), { name: 'AbortError' })
   ws.sources.pop()
   await assert.rejects(retry, { code: 'invalid_batch_selection' })
+  const editor = api.schemaChatTransport!(displayed)
+  ws = suggestionWorkspace()
+  ws.roles.schema = TARGET_A
+  await assert.rejects(create, { code: 'connection_changed' })
+  await assert.rejects(retry, { code: 'connection_changed' })
+  assert.equal(editor.captureTargets!(), null)
+  await assert.rejects(() => editor.edit(
+    { projectContextId: PROJECT_ID, extractionSchemaId: SCHEMA_ID, schemaRevisionId: REV_1 },
+    'Add a field', new AbortController().signal, crypto.randomUUID(), [], null, false, null, undefined, editor.captureTargets!(),
+  ), { code: 'connection_changed' })
   for (const run of [create, retry]) {
     ws = suggestionWorkspace()
     beforeDispatch = () => { ws.roles.schema = TARGET_A }
@@ -1042,7 +1071,8 @@ test('Common fields accept 1–50 PDFs independently of the five-document extrac
     counts.push((params as { sourceRevisionIds: string[] }).sourceRevisionIds.length)
     return makeSuggestion() as T
   }, { getWorkspace: () => ws })
-  const suggest = (n: number) => api.createSchemaSuggestion(PROJECT_ID, ws.sources.slice(0, n).map(source => source.documentId))
+  const displayed = api.getChatRecipients!().binding
+  const suggest = (n: number) => api.createSchemaSuggestion(PROJECT_ID, ws.sources.slice(0, n).map(source => source.documentId), displayed)
   await suggest(1)
   await suggest(50)
   await assert.rejects(() => suggest(0), { code: 'invalid_batch_selection' })
@@ -1113,12 +1143,14 @@ test('Common fields open without a template, skip a reprocessed PDF’s old prop
     })
     await flushTicks()
     assert.deepEqual(actions, [])
+    assert.match(dom.container.textContent!, /Template · .*llama-3\.3-70b \(openai-compatible\)/)
     await click('Suggest common fields')
     assert.equal(dom.win.document.querySelector('dialog'), null)
     assert.deepEqual(actions, ['createSchemaSuggestion', 'applySchemaSuggestion'])
     const template = Array.from(dom.container.querySelectorAll('select')).find(s => s.value === SCHEMA_ID)
     assert.ok(template?.selectedOptions[0]?.textContent?.includes('Ledger Template'))
     assert.match(dom.container.textContent!, /Suggest again from these Source Documents/)
+    assert.match(dom.container.textContent!, /Assistant · .*gpt-5-mini \(openai\)/)
     assert.equal(fetchCalls, 0)
   } finally {
     await act(async () => { root.unmount() })
@@ -1211,6 +1243,31 @@ test('one batch Resume retries only assigned jobs and skips removed destinations
   )
   assert.equal(openSummary.target, undefined)
   assert.deepEqual(openSummary.names, ['folio-01.pdf'])
+})
+
+test('a panel visit keeps the batch, inspected review and comparison through Back and Forward', () => {
+  const inspected = {
+    kind: 'document' as const, projectContextId: PROJECT_ID, sourceDocumentId: DOC_1, extractionId: JOB_1,
+    reviewCut: { snapshotVersion: 4, feedbackVersion: 2 },
+  }
+  const route = { ...inspected, fromBatchExtractionId: BATCH_1,
+    fromBatchCompare: { baselineBatchId: BATCH_1, targetBatchId: BATCH_2 } }
+  assert.deepEqual(retainDocumentOrigin(route, inspected), route)
+  const elsewhere = { ...inspected, sourceDocumentId: DOC_2 }
+  assert.equal(retainDocumentOrigin(route, elsewhere), elsewhere)
+  const opened = createRouteHistory({ route })
+  assert.equal(pushRoute(opened, { route, panel: 'results' }), opened)
+  const current = pushRoute(opened, { route, panel: 'compare' })
+  const compare = { mode: 'runs' as const, baselineExtractionId: JOB_1, targetExtractionId: JOB_2,
+    baselineCut: inspected.reviewCut, targetCut: { snapshotVersion: 2, feedbackVersion: 1 }, basis: 'reviewed' as const }
+  const pinned = rememberComparison(current, currentRouteEntry(current), compare)
+  assert.equal(pinned.entries.length, 2)
+  const other = pushRoute(pinned, { route: elsewhere })
+  assert.equal(rememberComparison(other, currentRouteEntry(pinned), compare), other)
+  const previous = goBack(other)
+  assert.deepEqual(currentRouteEntry(previous), { route: { ...route, compare }, panel: 'compare' })
+  assert.deepEqual(currentRouteEntry(goForward(previous)).route, elsewhere)
+  assert.deepEqual(currentRouteEntry(goBack(previous)).route, route)
 })
 
 test('in-memory NavigableRoute history stack and Shell Back/Forward buttons + Alt+Arrow shortcuts', async () => {
@@ -2159,6 +2216,24 @@ test('Codex P3 R1 #16: cancelling native Project Export save dialog dismisses cl
     setDefaultDurableApiForbidden(false)
     setDefaultBatchApiForbidden(false)
     dom.cleanup()
+  }
+})
+
+test('changing only the reasoning credential invalidates a batch confirmation', async () => {
+  const ws = makeWorkspace({ connections: [TARGET_A, TARGET_B], roles: { fields: TARGET_A, reasoning: TARGET_B },
+    credentialGenerations: { [TARGET_A.id]: 1, [TARGET_B.id]: 7 } })
+  const api = createDesktopBatchApi(async () => { throw Error('unexpected_ipc') }, {
+    getWorkspace: () => ws,
+    confirmBatchAction: async () => {
+      ws.credentialGenerations![TARGET_B.id]++
+      return true
+    },
+  })
+  const input = { projectContextId: PROJECT_ID, schemaRevisionId: REV_1, strategy: 'CATALOG' as const, sourceDocumentIds: [DOC_1] }
+  for (const kind of ['open', 'rerun'] as const) {
+    await api.capabilities!.confirmBatchAction!({ ...input, kind })
+    await assert.rejects(api.openBatchExtraction({ ...input, force: kind === 'rerun', method: { models: null, settings: { unified: {} } } }),
+      (error: unknown) => (error as { code?: string }).code === 'connection_changed')
   }
 })
 

@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { DBOSClient } from '@dbos-inc/dbos-sdk'
+import { DBOS, DBOSClient } from '@dbos-inc/dbos-sdk'
 import pg from 'pg'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { ensureKeiRole } from 'db/kei-role'
@@ -102,7 +102,7 @@ beforeAll(async () => {
   // Studio itself: the domain pool binds DATABASE_URL at import, so the runtime URL is set first.
   process.env.DATABASE_URL = runtimeUrl
   const { db, pool } = await import('db')
-  const { launchStudioDbos, shutdownStudioDbos } = await import('./dbos.js')
+  const { COLLECT_GARBAGE_SCHEDULE, launchStudioDbos, shutdownStudioDbos } = await import('./dbos.js')
   const { applyStudioSchedules, registerStudioWorkflows } = await import('./workflows.js')
   const { garbagePorts } = await import('../api/_garbage_workflow.js')
   const { createCanonicalPackageStore } = await import('../../../packages/db/src/artifact-store.js')
@@ -116,7 +116,11 @@ beforeAll(async () => {
       packages: createCanonicalPackageStore(join(scratch, 'packages')),
       inbox: { root: join(scratch, 'inbox'), list: listStagedSources, remove: removeStagedSource },
     }) }),
-    schedule: applyStudioSchedules,
+    schedule: async () => {
+      await applyStudioSchedules()
+      // Only the operator's explicit trigger should collect the expired conversion.
+      await DBOS.pauseSchedule(COLLECT_GARBAGE_SCHEDULE)
+    },
   })
 })
 
@@ -190,8 +194,6 @@ describe('Studio on its restricted runtime role', () => {
       owner: 'runtime-role@example.test', attributes: { projectContextId: randomUUID() } })
     await eventually(async () => (await studioDbos().kei.getWorkflow(expiredConversion))?.status === 'SUCCESS' || undefined,
       'kei completes the conversion')
-    const old = Date.now() - 48 * 3_600_000
-    await admin.query(`UPDATE ${keiSchema}.workflow_status SET completed_at = $2 WHERE workflow_uuid = $1`, [expiredConversion, old])
   })
 
   it('writes the domain, admits and reviews an Extraction, deletes its Project and sweeps garbage as that role', async () => {
@@ -228,13 +230,13 @@ describe('Studio on its restricted runtime role', () => {
     const reviewed = randomUUID()
     const tree = { recordDescription: 'One page record.', schemaNodes: [{ id: 'title', name: 'title', type: 'string' }] }
     const preprocessId = `kei-exp:${seeded.runId}:${seeded.generation}`
+    // Publish the completed fixture atomically so a concurrent reconciler cannot dispatch it as new.
+    await admin.query('BEGIN')
     await admin.query(`INSERT INTO public.extraction (id,"sourceDocumentId","sourceRepresentationRevisionId","schemaRevisionId",strategy,"requestedSettings")
       VALUES ($1,$2,$3,$4,'ARTICLE',$5)`, [reviewed, seeded.sourceDocumentId, seeded.sourceRepresentationRevisionId, seeded.schemaRevisionId, { article: REFERENCE_ARTICLE }])
-    await admin.query('BEGIN')
     await initializeDurableExtraction(admin as never, reviewed, { projectContextId: seeded.projectContextId,
       sourceRepresentationRevisionId: seeded.sourceRepresentationRevisionId, schemaRevisionId: seeded.schemaRevisionId,
       schemaTree: tree, strategy: 'ARTICLE', preprocessId, requestedModels: null, requestedSettings: { article: REFERENCE_ARTICLE } })
-    await admin.query('COMMIT')
     const head = (await admin.query('SELECT "selectionId" FROM extraction_runtime.head WHERE id=$1', [reviewed])).rows[0]
     const value = { id: 'title', recordId: 'record', fieldId: 'title', path: ['records', 0, 'title'], selectionId: head.selectionId,
       schemaRevisionId: seeded.schemaRevisionId, node: tree.schemaNodes[0], modelValue: 'A title', evidence: [],
@@ -243,6 +245,7 @@ describe('Studio on its restricted runtime role', () => {
       VALUES ($1,$2,1,$3,$4,$5,$6)`, [randomUUID(), reviewed, head.selectionId, 'a'.repeat(64), JSON.stringify([value]),
       { diagnostics: { evidence: [], ungrounded: [] }, processingComplete: true }])
     await admin.query(`UPDATE extraction_runtime.head SET "snapshotVersion"=1,acknowledgement='COMPLETED' WHERE id=$1`, [reviewed])
+    await admin.query('COMMIT')
     const repository = createDurableRepository(seeded.researcherAccountId)
     await repository.saveCorrection(reviewed, 'title', { snapshotVersion: 1, expectedRevision: 0, action: 'APPROVED',
       value: 'A title', included: true, evidence: [] }, async () => {})
@@ -259,6 +262,19 @@ describe('Studio on its restricted runtime role', () => {
     warn.mockRestore()
     expect((await admin.query('SELECT count(*)::int AS n FROM public.extraction WHERE id = ANY($1)', [[extractionId, reviewed]])).rows[0].n).toBe(0)
 
+    // Exercise the scheduled reconciliation at the moment it can contend with the operator's sweep.
+    // The stand-in cannot delete native history, but must release the shared, single-slot kei-gc lane.
+    const { DURABLE_RECONCILE } = await import('extraction/durable')
+    const reconcile = await studioDbos().admission.triggerSchedule(DURABLE_RECONCILE)
+    await reconcile.getResult()
+    const history = (await studioDbos().kei.listWorkflows({
+      workflowName: 'deleteDurableHistoryV1', loadInput: false, loadOutput: false,
+    })).find((row) => row.workflowID.startsWith(`kei-gc:durable:${reviewed}:`))
+    expect(history).toBeDefined()
+
+    const old = Date.now() - 48 * 3_600_000
+    await admin.query(`UPDATE ${keiSchema}.workflow_status SET completed_at = $2 WHERE workflow_uuid = $1`, [expiredConversion, old])
+
     // gc:now through its own DBOS client, as an operator runs it inside the Studio container.
     const create = ((options: Parameters<typeof DBOSClient.create>[0]) =>
       DBOSClient.create({ ...options, systemDatabaseSchemaName: upgraded.schema })) as typeof DBOSClient.create
@@ -269,5 +285,8 @@ describe('Studio on its restricted runtime role', () => {
       'kei receives the cleanup request')
     await eventually(async () => !(await studioDbos().kei.getWorkflow(expiredConversion)) || undefined,
       'kei deletes the expired conversion')
+    expect(await studioDbos().kei.getWorkflow(history!.workflowID)).toMatchObject({
+      status: 'SUCCESS', output: { removed: false },
+    })
   })
 })

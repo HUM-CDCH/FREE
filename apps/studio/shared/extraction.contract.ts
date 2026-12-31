@@ -56,6 +56,7 @@ export const extractionRequestSchema = z
     /** The page the researcher was reading when Run was clicked (one-based): the order kei reads records in, never
      *  which records. Absent when the view names none. */
     startPage: z.number().int().positive().optional(),
+    restart: z.object({ extractionId: requestUuid, expectedVersion: z.number().int().nonnegative() }).strict().optional(),
   })
   .strict()
   .refine((request) => settingsFit(request.strategy, request.method.settings), {

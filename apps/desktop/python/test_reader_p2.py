@@ -37,6 +37,64 @@ def _load_reader():
     return mod
 
 
+@pytest.mark.parametrize("reference", [False, True])
+def test_article_does_not_split_on_repeated_whitespace_loops(reference):
+    from kei_exp.kie.extract import article, calls
+    from kei_exp.kie.extract.method import ArticleOptions, REFERENCE
+    from kei_exp.kie.extract.schema import Schema
+    from kei_exp.kie.passages import Passage
+
+    reader = _load_reader()
+    method = REFERENCE if reference else ArticleOptions(context="bounded", document_overflow="batches", object_batches="split")
+    tree = {"recordScope": "document", "recordDescription": "An article",
+            "schemaNodes": [{"id": "title", "name": "title", "type": "string"}]}
+    inputs = dict(schema=tree, sourceRevisionId="s", schemaRevisionId="r", generation="g",
+                  selectionId="x", replayKeyVersion=3, strategy="ARTICLE", incompletePages=[],
+                  options={"strategy": "article", "article": method.model_dump()},
+                  target=dict(model="test", provider="vllm", contextTokens=32768, maxTokens=8192))
+    passages = [Passage(id=f"p1_s{i}", page=1, index=i, text=text, label="Text",
+                        bbox_pt=(0, i * 10, 100, i * 10 + 9), extent="block")
+                for i, text in enumerate(["first", "second"])]
+    chat = reader.Offline(url="", model="test", max_tokens=8192)
+
+    def plan(answers):
+        runtime = reader.Replay(inputs, "d", answers)
+        try:
+            result = article.document_root(
+                passages, Schema.model_validate(tree), reader.Router(chat, chat, runtime=runtime),
+                counters=runtime.budgets, method=method, chunks=2,
+            )
+        except reader.NeedsCall:
+            result = None
+        return runtime.pending, result
+
+    initial, _ = plan({})
+    (key, base), = initial.items()
+    budget = base["budget"]
+    cut = dict(text="", finish="length", inputTokens=budget["counted"], outputTokens=22,
+               promptDigest=base["promptDigest"], stage="record",
+               request=dict(examples=[], omissions=[], budget=budget))
+    assert len(plan({key: cut})[0]) == 2  # Ordinary truncation still permits subdivision.
+    terminal = {**cut, "terminalWhitespace": True}
+    pending, result = plan({key: terminal})
+    assert not pending
+    assert [c.error for c in result.calls] == [calls.WHITESPACE_LOOP]
+    for mode in ("stream", "length"):
+        loop = {**cut, "whitespaceLoop": mode}
+        if mode == "stream":
+            loop.update(inputTokens=None, outputTokens=None)
+        pending, result = plan({key: cut, "whitespace:" + key: loop})
+        if reference:
+            assert len(pending) == 2  # Reference can subdivide an ordinary truncation even after recovery.
+        else:
+            assert not pending
+            assert [c.error for c in result.calls] == [calls.WHITESPACE_LOOP, calls.TRUNCATED_REPLY]
+        pending, result = plan({key: terminal, "whitespace:" + key: loop})
+        assert not pending
+        assert [c.error for c in result.calls] == [calls.WHITESPACE_LOOP, calls.WHITESPACE_LOOP]
+        assert not any(c.recovered or c.ok for c in result.calls)
+
+
 def _make_catalog_fixture(run_dir: Path, pages_texts: dict[int, list[str]], *,
                           replay_key_version: int | None = 2,
                           start_page: int | None = None,

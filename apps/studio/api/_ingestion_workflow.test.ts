@@ -246,7 +246,7 @@ describe('ingestSource', () => {
     expect(await staged()).toEqual([`${ATTEMPT}.pdf`])
   })
 
-  it("a replay whose package cannot be read answers 502 and still removes the staged file", async () => {
+  it("a replay whose package cannot be read answers 502 and keeps the PDF at the same durable step", async () => {
     const h = harness({ existing: persisted(OTHER_PACKAGE) })
     h.packageStore.read.mockRejectedValueOnce(new Error('package missing'))
 
@@ -255,7 +255,7 @@ describe('ingestSource', () => {
     })
     expect(h.names).toEqual(['replayCompletedContent', 'removeStagedSource'])
     expect(h.kei.submitConversion).not.toHaveBeenCalled()
-    expect(await staged()).toEqual([])
+    expect(await staged()).toEqual([`${ATTEMPT}.pdf`])
   })
 
   it('publishes the converted package once; a publication that finds the content already published returns that document and discards this package', async () => {

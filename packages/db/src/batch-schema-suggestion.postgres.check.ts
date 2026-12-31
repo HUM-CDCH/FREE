@@ -49,7 +49,8 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
       await admission?.destroy()
       await DBOS.shutdown()
       await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
-      await db.orm.public.ProjectContext.where({ researcherAccountId: accountId }).delete()
+      // The concurrent upload case uses its own project under this test account.
+      await db.orm.public.ProjectContext.where({ researcherAccountId: accountId }).deleteCount()
       await db.orm.public.ResearcherAccount.where({ id: accountId }).delete()
     } finally {
       await db.close()
@@ -153,10 +154,13 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
     return (await db.orm.public.ExtractionSchema.select('name').first({ id: revision!.extractionSchemaId }))?.name
   }
 
+  const displayed = 'a'.repeat(64)
+  const refreshed = 'b'.repeat(64)
   await t.test('creation commits the suggestion, its sorted pins and attempt 1\'s workflow together', async () => {
     const created = await researcher.createBatchSchemaSuggestion(
       projectContextId,
       [sources[1]!.sourceDocumentId, sources[0]!.sourceDocumentId],
+      displayed,
     )
     assert.equal(created?.status, 'created')
     assert.ok(created && 'suggestion' in created)
@@ -178,7 +182,7 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
     assert.equal(workflow.authenticatedUser, accountId)
     assert.deepEqual(workflow.attributes, { projectContextId, batchSchemaSuggestionId: suggestionId })
     const [listed] = await client.listWorkflows({ workflowIDs: [`suggest:${suggestionId}:1`], loadInput: true })
-    assert.deepEqual(listed?.input, [{ batchSchemaSuggestionId: suggestionId, attempt: 1, projectContextId, members }])
+    assert.deepEqual(listed?.input, [{ batchSchemaSuggestionId: suggestionId, attempt: 1, projectContextId, members, expectedModels: displayed }])
 
     // An enqueue that fails after writing its workflow rolls the whole admission back.
     let attempted = ''
@@ -191,7 +195,7 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
       },
     })
     await assert.rejects(
-      failing.createBatchSchemaSuggestion(projectContextId, [sources[2]!.sourceDocumentId]),
+      failing.createBatchSchemaSuggestion(projectContextId, [sources[2]!.sourceDocumentId], displayed),
       /the enqueue failed after writing/,
     )
     const [, rolledBack] = /^suggest:([0-9a-f-]+):1$/.exec(attempted) ?? []
@@ -205,6 +209,7 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
     const replayed = await researcher.createBatchSchemaSuggestion(
       projectContextId,
       [sources[0]!.sourceDocumentId, sources[1]!.sourceDocumentId],
+      displayed,
     )
     assert.equal(replayed?.status, 'replayed')
     assert.ok(replayed && 'suggestion' in replayed)
@@ -219,7 +224,7 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
     assert.equal(settled?.executionStatus, 'FAILED')
     assert.deepEqual(settled?.failure, failure)
 
-    const retried = await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 1)
+    const retried = await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 1, refreshed)
     assert.equal(retried?.status, 'retried')
     assert.ok(retried && 'suggestion' in retried)
     assert.equal(retried.suggestion.attempt, 2)
@@ -228,17 +233,17 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
     assert.deepEqual(await attempts(suggestionId), [`suggest:${suggestionId}:1`, `suggest:${suggestionId}:2`])
     const members = retried.suggestion.sources.map(({ sourceDocumentId, sourceRepresentationRevisionId }) => ({ sourceDocumentId, sourceRepresentationRevisionId }))
     const [second] = await client.listWorkflows({ workflowIDs: [`suggest:${suggestionId}:2`], loadInput: true })
-    assert.deepEqual(second?.input, [{ batchSchemaSuggestionId: suggestionId, attempt: 2, projectContextId, members }])
+    assert.deepEqual(second?.input, [{ batchSchemaSuggestionId: suggestionId, attempt: 2, projectContextId, members, expectedModels: refreshed }])
     assert.equal(second?.queueName, SUGGEST_QUEUE_NAME)
 
-    const repeated = await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 1)
+    const repeated = await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 1, refreshed)
     assert.equal(repeated?.status, 'replayed')
     assert.ok(repeated && 'suggestion' in repeated)
     assert.equal(repeated.suggestion.attempt, 2)
     assert.deepEqual(await attempts(suggestionId), [`suggest:${suggestionId}:1`, `suggest:${suggestionId}:2`])
 
     assert.equal(await worker.publishBatchSchemaSuggestion(suggestionId, 2, ready('place')), 'published')
-    const afterFinish = await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 1)
+    const afterFinish = await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 1, refreshed)
     assert.equal(afterFinish?.status, 'replayed')
     assert.ok(afterFinish && 'suggestion' in afterFinish)
     assert.equal(afterFinish.suggestion.attempt, 2)
@@ -246,8 +251,8 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
     assert.equal((await row(suggestionId))?.outcome, 'SUCCEEDED')
     assert.deepEqual(await attempts(suggestionId), [`suggest:${suggestionId}:1`, `suggest:${suggestionId}:2`])
 
-    assert.deepEqual(await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 0), { status: 'attempt-conflict' })
-    assert.equal(await researcher.retryBatchSchemaSuggestion(randomUUID(), suggestionId, 2), null)
+    assert.deepEqual(await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 0, refreshed), { status: 'attempt-conflict' })
+    assert.equal(await researcher.retryBatchSchemaSuggestion(randomUUID(), suggestionId, 2, refreshed), null)
   })
 
   await t.test('publication and failure write only the current attempt while it has no outcome', async () => {
@@ -259,7 +264,7 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
     assert.equal(await worker.failBatchSchemaSuggestionAttempt(suggestionId, 2, failure), 'stopped')
     assert.deepEqual(await row(suggestionId), before)
 
-    assert.equal((await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 2))?.status, 'retried')
+    assert.equal((await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 2, refreshed))?.status, 'retried')
     assert.equal(await worker.suggestionAttemptState(suggestionId, 3), 'current')
     assert.equal(await worker.suggestionAttemptState(suggestionId, 2), 'stopped')
     assert.equal(await worker.publishBatchSchemaSuggestion(suggestionId, 1, ready('year')), 'stopped')
@@ -275,7 +280,7 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
     assert.equal(await worker.publishBatchSchemaSuggestion(suggestionId, 3, ready('other')), 'stopped')
     assert.deepEqual((await row(suggestionId))?.draft, definition('year'))
 
-    assert.equal((await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 3))?.status, 'retried')
+    assert.equal((await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 3, refreshed))?.status, 'retried')
     assert.equal(await worker.failBatchSchemaSuggestionAttempt(suggestionId, 4, failure), 'published')
     assert.equal(await worker.failBatchSchemaSuggestionAttempt(suggestionId, 4, { code: 'other', message: 'Other.' }), 'stopped')
     const failed = await row(suggestionId)
@@ -287,7 +292,7 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
     assert.deepEqual(failed?.draft, definition('year'))
 
     // A heterogeneous result clears the proposal and draft.
-    assert.equal((await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 4))?.status, 'retried')
+    assert.equal((await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 4, refreshed))?.status, 'retried')
     assert.equal(await worker.publishBatchSchemaSuggestion(suggestionId, 5, { phase: 'HETEROGENEOUS' }), 'published')
     const heterogeneous = await row(suggestionId)
     assert.equal(heterogeneous?.phase, 'HETEROGENEOUS')
@@ -295,7 +300,7 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
   })
 
   await t.test('apply saves the settled result once as an Extraction Schema; a later result is another schema', async () => {
-    assert.equal((await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 5))?.status, 'retried')
+    assert.equal((await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 5, refreshed))?.status, 'retried')
     assert.equal(await worker.publishBatchSchemaSuggestion(suggestionId, 6, ready('place')), 'published')
     // Only the current, settled attempt's result applies.
     assert.deepEqual(await researcher.applyBatchSchemaSuggestion(projectContextId, suggestionId, 5, definition('place')), { status: 'not-ready' })
@@ -329,7 +334,7 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
     assert.equal(await schemaName(revisionId), 'Suggested from # Alpha +1')
 
     // An applied result stays the researcher's schema: the next attempt clears the pointer and its result is another one.
-    assert.equal((await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 6))?.status, 'retried')
+    assert.equal((await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 6, refreshed))?.status, 'retried')
     assert.equal((await row(suggestionId))?.confirmedSchemaRevisionId, null)
     assert.deepEqual(await researcher.applyBatchSchemaSuggestion(projectContextId, suggestionId, 7, definition('place')), { status: 'not-ready' })
     assert.equal(await worker.publishBatchSchemaSuggestion(suggestionId, 7, ready('year')), 'published')
@@ -340,6 +345,27 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
     // Suggested again from the same sources: the same name, told apart by a number.
     assert.equal(await schemaName(next.suggestion.savedSchema!.schemaRevisionId), 'Suggested from # Alpha +1 (2)')
     assert.ok(await db.orm.public.SchemaRevision.select('id').first({ id: revisionId }))
+  })
+
+  await t.test('concurrent spreadsheet uploads get distinct revisions and a stale preview publishes nothing', async () => {
+    const { projectContextId: id } = await researcher.createProjectContext('Concurrent spreadsheets')
+    const upload = (name: string) => researcher.appendProjectSpreadsheetVersion(
+      id, name, [{ columnName: 'place' }], [{ place: 'Test' }],
+    )
+    const preview = await upload('first.xlsx')
+    assert.ok(preview)
+    const uploads = await withBlockedUpdates(databaseUrl, 'ProjectContext', id, 2,
+      () => Promise.all([upload('second.xlsx'), upload('third.xlsx')]),
+    )
+    assert.deepEqual(uploads.map(version => version?.revisionNumber).sort(), [2, 3])
+    const current = await researcher.getCurrentProjectSpreadsheet(id)
+    assert.equal(current?.revisionNumber, 3)
+    const stale = await researcher.createSpreadsheetSchemaSuggestion(
+      id, definition('place'), { place: 'place' }, preview.projectSpreadsheetVersionId,
+    )
+    assert.deepEqual(stale, { status: 'spreadsheet-changed' })
+    assert.deepEqual(await db.orm.public.BatchSchemaSuggestion.where({ projectContextId: id }).select('id').all(), [])
+    assert.deepEqual(await db.orm.public.ExtractionSchema.where({ projectContextId: id }).select('id').all(), [])
   })
 
   await t.test('a spreadsheet template is saved as an Extraction Schema with its suggestion row', async () => {
@@ -363,8 +389,8 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
   })
 
   await t.test('retry is refused while an attempt is active and with no surviving member', async () => {
-    assert.equal((await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 7))?.status, 'retried')
-    assert.deepEqual(await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 8), { status: 'not-ready' })
+    assert.equal((await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 7, refreshed))?.status, 'retried')
+    assert.deepEqual(await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 8, refreshed), { status: 'not-ready' })
     assert.deepEqual(await attempts(suggestionId), [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `suggest:${suggestionId}:${n}`))
 
     // An attempt without an outcome whose workflow was cancelled is interrupted: terminal, and retried like one.
@@ -373,12 +399,12 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
     assert.equal(interrupted?.executionStatus, 'FAILED')
     assert.equal((interrupted?.failure as { code?: string } | null)?.code, 'interrupted')
     assert.equal((await row(suggestionId))?.outcome, null)
-    assert.equal((await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 8))?.status, 'retried')
+    assert.equal((await researcher.retryBatchSchemaSuggestion(projectContextId, suggestionId, 8, refreshed))?.status, 'retried')
 
     assert.equal(await worker.publishBatchSchemaSuggestion(suggestionId, 9, ready('place')), 'published')
 
     // Deleting a member's Source Document deletes only its pin; with none left, retry is refused and the draft stays.
-    const single = await researcher.createBatchSchemaSuggestion(projectContextId, [sources[2]!.sourceDocumentId])
+    const single = await researcher.createBatchSchemaSuggestion(projectContextId, [sources[2]!.sourceDocumentId], displayed)
     assert.ok(single && 'suggestion' in single)
     const singleId = single.suggestion.batchSchemaSuggestionId
     assert.equal(await worker.publishBatchSchemaSuggestion(singleId, 1, ready('gamma')), 'published')
@@ -386,7 +412,7 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
     const orphaned = await researcher.getBatchSchemaSuggestion(projectContextId, singleId)
     assert.deepEqual(orphaned?.sources, [])
     assert.deepEqual(orphaned?.draft, definition('gamma'))
-    assert.deepEqual(await researcher.retryBatchSchemaSuggestion(projectContextId, singleId, 1), { status: 'not-ready' })
+    assert.deepEqual(await researcher.retryBatchSchemaSuggestion(projectContextId, singleId, 1, refreshed), { status: 'not-ready' })
     assert.deepEqual(await attempts(singleId), [`suggest:${singleId}:1`])
     // Its result needs no source: it still applies.
     const orphanApplied = await researcher.applyBatchSchemaSuggestion(projectContextId, singleId, 1, definition('gamma'))
@@ -402,12 +428,12 @@ test('Batch Schema Suggestion attempts on PostgreSQL and DBOS', { timeout: 120_0
   })
 
   await t.test('two retries of the same expected attempt admit one successor', async () => {
-    const created = await researcher.createBatchSchemaSuggestion(projectContextId, [sources[0]!.sourceDocumentId])
+    const created = await researcher.createBatchSchemaSuggestion(projectContextId, [sources[0]!.sourceDocumentId], displayed)
     assert.ok(created && 'suggestion' in created)
     const id = created.suggestion.batchSchemaSuggestionId
     assert.equal(await worker.failBatchSchemaSuggestionAttempt(id, 1, failure), 'published')
     const results = await withBlockedUpdates(databaseUrl, 'BatchSchemaSuggestion', id, 2,
-      () => Promise.all([1, 2].map(() => researcher.retryBatchSchemaSuggestion(projectContextId, id, 1))),
+      () => Promise.all([1, 2].map(() => researcher.retryBatchSchemaSuggestion(projectContextId, id, 1, refreshed))),
     )
     assert.deepEqual(results.map((result) => result?.status).sort(), ['replayed', 'retried'])
     assert.deepEqual(await attempts(id), [`suggest:${id}:1`, `suggest:${id}:2`])

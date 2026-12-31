@@ -120,7 +120,7 @@ function renderRail({
   selection?: SelectionChannel
   documentHistory?: ComponentProps<typeof RightRail>['documentHistory']
   onOpenExtraction?: ComponentProps<typeof RightRail>['onOpenExtraction']
-  run?: { start: () => void; available: boolean; restartUnavailableReason?: string | null } | null
+  run?: ComponentProps<typeof RightRail>['run']
   runUnavailableReason?: string | null
   control?: ComponentProps<typeof RightRail>['control']
   project?: ComponentProps<typeof RightRail>['project']
@@ -154,6 +154,7 @@ function renderRail({
   )
   const rendered = render(rail(open))
   return { ...rendered, setOpen: (next: boolean) => { open = next; rendered.rerender(rail(open)) },
+    setRun: (next: typeof run) => { run = next; rendered.rerender(rail(open)) },
     setView: (next: RailView) => { view = next; rendered.rerender(rail(open)) } }
 }
 const results = () => vi.mocked(DurableResults).mock.lastCall![0]
@@ -185,7 +186,7 @@ describe('RightRail Results', () => {
     proposal.pending = { request: 1, proposal: { extractionId: 'extraction-1', snapshotVersion: 1, corrections: [change], reply: null, dropped: [] } }
     const onViewChange = vi.fn()
     const { setView } = renderRail({ view: 'chat', onViewChange, extraction: { ...defaultController, attempt } })
-    expect(onViewChange).toHaveBeenCalledExactlyOnceWith('results')
+    expect(onViewChange).toHaveBeenCalledExactlyOnceWith('results', 'extraction-1')
     setView('results')
     expect(results().proposed).toMatchObject({ key: 1, extractionId: 'extraction-1' })
     expect([...results().proposed!.changes]).toEqual([['value-1', change]])
@@ -561,6 +562,22 @@ describe('RightRail carries out what a chat message asks for', () => {
     expect(screen.getByTitle('Run extraction')).toBeInTheDocument()
   })
 
+  it('does not send an extraction to models chosen while the assistant was interpreting yes', async () => {
+    const reply = Promise.withResolvers<{ status: 'requested'; action: 'confirm'; focus: null }>()
+    vi.mocked(requestSchemaEdit).mockReturnValueOnce(reply.promise)
+    const run = { start: vi.fn(), available: true, modelBinding: 'fields-a' }
+    const rail = renderRail({ schema: schemaFor(), run })
+    say('yes')
+    await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledOnce())
+    rail.setRun({ ...run, modelBinding: 'fields-b' })
+    await act(async () => reply.resolve({ status: 'requested', action: 'confirm', focus: null }))
+    expect(await screen.findByText(/Check the template and models before choosing again/)).toBeVisible()
+    expect(run.start).not.toHaveBeenCalled()
+    vi.mocked(requestSchemaEdit).mockResolvedValueOnce({ status: 'requested', action: 'confirm', focus: null })
+    say('yes')
+    await waitFor(() => expect(run.start).toHaveBeenCalledOnce())
+  })
+
   it('says so when a yes has nothing to go ahead with', async () => {
     vi.mocked(requestSchemaEdit).mockResolvedValue({ status: 'requested', action: 'confirm', focus: null })
     renderRail({ schema: schemaFor() })
@@ -823,10 +840,18 @@ describe('Issue #491 RightRail auto-close preview and inline template blocker ba
     expect(onViewChange).toHaveBeenCalledWith('history')
   })
 
-  it('keeps Run again with the current template enabled on Web when only the paused extraction blocks a normal run (Round 5 MEDIUM #8)', () => {
+  it.each([
+    'click', 'yes', 'yes during history read', 'yes after history read', 'yes during second history read',
+  ])('checks the paused extraction and a new template before replacing it via %s', async mode => {
     const command = vi.fn()
     const start = vi.fn()
+    const restart = vi.fn()
     const earlierAttempt: ExtractionAttempt = { ...attempt, schemaRevisionId: 'earlier-revision' }
+    const reading = { state: {
+      extractionId: earlierAttempt.extractionId, status: 'PAUSED', controlVersion: 5,
+      selection: { id: 'adopted', schemaRevisionId: earlierAttempt.schemaRevisionId },
+    } }
+    const reader = { subscribe: () => () => {}, snapshot: () => reading } as unknown as DurableReader
     const rev2 = {
       schemaRevisionId: 'revision-2',
       extractionSchemaId: 'schema-1',
@@ -854,20 +879,46 @@ describe('Issue #491 RightRail auto-close preview and inline template blocker ba
         initialExtractableRevisionId: rev2.schemaRevisionId,
       },
     )
+    vi.spyOn(schema, 'requestModelEdit').mockResolvedValue({
+      projectContextId: 'project-1', extractionSchemaId: 'schema-1', schemaRevisionId: rev2.schemaRevisionId,
+    })
+    const answer = Promise.withResolvers<{ status: 'requested'; action: 'confirm'; focus: null }>()
+    vi.mocked(requestSchemaEdit).mockImplementationOnce(() => answer.promise)
     renderRail({
       view: 'chat',
       schema,
       extraction: { ...defaultController, attempt: earlierAttempt, canRun: false },
-      inspection: { ...defaultInspection, attempt: earlierAttempt },
-      run: { start, available: false, restartUnavailableReason: null },
+      inspection: { ...defaultInspection, attempt: earlierAttempt, reader },
+      run: { start, restart, available: false, restartUnavailableReason: null },
       runUnavailableReason: 'The latest Extraction can still continue: pause, resume or stop it in the chat.',
       control: { command, busy: false },
     })
     const restartBtn = within(screen.getByRole('region', { name: 'Extraction' }))
       .getByRole('button', { name: /Run again with the current template/ })
     expect(restartBtn).not.toBeDisabled()
-    fireEvent.click(restartBtn)
-    expect(command).toHaveBeenCalledWith('stop')
+    if (mode === 'click') fireEvent.click(restartBtn)
+    else {
+      const box = chatInput()
+      fireEvent.change(box, { target: { value: 'yes' } })
+      fireEvent.keyDown(box, { key: 'Enter' })
+      await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledOnce())
+      const page = Promise.withResolvers<void>()
+      if (mode.includes('history')) {
+        const earlier = Promise.withResolvers<void>()
+        if (mode === 'yes during second history read') act(() => results().onShowResults!(earlier.promise))
+        act(() => results().onShowResults!(page.promise))
+        if (mode === 'yes during second history read') await act(async () => earlier.resolve())
+        expect(screen.getByRole('textbox', { name: 'Opening saved results…' })).toBeDisabled()
+        if (mode === 'yes after history read') await act(async () => page.resolve())
+      }
+      await act(async () => answer.resolve({ status: 'requested', action: 'confirm', focus: null }))
+      if (mode.includes('during')) await act(async () => page.resolve())
+      expect(chatInput()).toBeEnabled()
+    }
+    if (mode.includes('history')) expect(restart).not.toHaveBeenCalled()
+    else expect(restart).toHaveBeenCalledExactlyOnceWith({ selectionId: 'adopted', controlVersion: 5 })
+    expect(command).not.toHaveBeenCalled()
+    expect(start).not.toHaveBeenCalled()
   })
 
   it('pins Web correction target to the displayed live snapshotVersion and rejects corrections if live snapshot advances during classification (Round 5 MEDIUM #9)', async () => {

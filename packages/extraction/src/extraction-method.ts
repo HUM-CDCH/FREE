@@ -208,6 +208,13 @@ export function sourceBatchReading(article: Readonly<Partial<Record<keyof Articl
     ? 'source_spans' : undefined
 }
 
+/** Calculations require a reader that can verify both operands. Validate the
+ * actual execution pins, including the earlier source_batch reader. */
+export function supportsDeclaredCalculations(article: unknown): boolean {
+  const parsed = articleSettingsSchema.safeParse(article)
+  return parsed.success && !!parsed.data.reading && sourceBatchReading(parsed.data) === 'source_spans'
+}
+
 export function activeSettings(settings: ExtractionSettings, strategy: ExtractionStrategy): ActiveSettings {
   const canonical = canonicalExtractionSettings(settings)
   if (strategy === 'CATALOG') return {

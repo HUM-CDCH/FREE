@@ -326,7 +326,7 @@ export default function DocumentRail({
           />
         )}
       </RailPanel>
-      <RailPanel view="results" active={view}>
+      <RailPanel view="results" active={view} scroll>
         {results ? results({ headerSlot, historySlot, nextReview }) : (
           <div className="flex h-full min-h-0 flex-col items-center justify-center px-6 text-center">
             <p className="m-0 text-content font-semibold text-ink">No results yet</p>

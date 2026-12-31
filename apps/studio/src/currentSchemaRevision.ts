@@ -68,7 +68,7 @@ export type SchemaEditorPersistence = {
     signal?: AbortSignal,
   ): Promise<{ revision: ReconcilableServerRevision; name?: string | null } | null>
   modelContext(revision: PreparedSchema): SchemaModelContext
-  listRevisions(limit: number, signal?: AbortSignal): Promise<SchemaRevisionSummary[]>
+  listRevisions(limit: number, signal?: AbortSignal, beforeRevisionNumber?: number): Promise<SchemaRevisionSummary[]>
   getRevision(schemaRevisionId: string, signal?: AbortSignal): Promise<SchemaRevision>
   onChange(listener: () => void): () => void
   dispose(): void
@@ -113,6 +113,7 @@ export function durableSchemaPersistence(options: {
     extractionSchemaId: string,
     limit: number,
     signal?: AbortSignal,
+    beforeRevisionNumber?: number,
   ): Promise<SchemaRevisionSummary[]>
   getRevision(
     extractionSchemaId: string,
@@ -413,9 +414,9 @@ export function durableSchemaPersistence(options: {
       return initializingPromise ?? coordinator?.waitForInFlight() ?? null
     },
     fetchCurrent: options.fetchCurrent,
-    listRevisions(limit, signal) {
+    listRevisions(limit, signal, beforeRevisionNumber) {
       if (extractionSchemaId === null) return Promise.resolve([])
-      return options.listRevisions(extractionSchemaId, limit, signal)
+      return options.listRevisions(extractionSchemaId, limit, signal, beforeRevisionNumber)
     },
     getRevision(schemaRevisionId, signal) {
       if (extractionSchemaId === null)
@@ -482,7 +483,7 @@ export type SchemaEditorSnapshot = {
   /** True once model generation has finished and the generated revision is committing to persistence (Stop disabled). */
   committingGeneration?: boolean
   generationError: string | null
-  /** A Stop whose server-side cancel failed: the generation may still be running and shows after a reload. */
+  /** A failed Stop or dismissal can leave the generation available on reload. */
   cancellationError: string | null
   /** Proposed rewrites of existing field notes are kept outside the extractable draft. */
   noteRewrites: readonly NoteRewrite[]
@@ -492,6 +493,8 @@ export type SchemaEditorSnapshot = {
   draftVersion: number
   /** Increments on whole-draft replacement and reset, invalidating gestures and local authority. */
   replacementVersion: number
+  /** A newly generated or imported template can prompt review. Merely opening one cannot. */
+  generatedReplacement?: boolean
   /** Durable save lifecycle; null before the first revision. */
   save: SchemaSaveState | null
   history: SchemaRevisionSummary[]
@@ -519,6 +522,33 @@ export type SchemaEditorSnapshot = {
   recordScope: RecordScope | null
 }
 
+/** Keep a partial decision across a reload in this tab. The saved template
+ * is unchanged. The only persisted data is a list of positions on its fixed
+ * base revision, never the field names or the text of either note. */
+function noteDecisions(workflowId: string, base: SchemaDefinition) {
+  const key = `free:kept-notes:${workflowId}`
+  const positions = new Map(enumerateFieldPaths(base.schemaNodes).map(({ id }, index) => [id, index]))
+  const kept = new Set<number>()
+  try {
+    const saved: unknown = JSON.parse(sessionStorage.getItem(key) ?? '[]')
+    if (Array.isArray(saved)) for (const index of saved) {
+      if (Number.isSafeInteger(index) && index >= 0 && index < positions.size) kept.add(index)
+    }
+  } catch { /* Storage is optional. The researcher's text is in the saved revision. */ }
+  return {
+    kept: (id: string) => kept.has(positions.get(id) ?? -1),
+    keep(id: string) {
+      const index = positions.get(id)
+      if (index === undefined) return
+      kept.add(index)
+      try { sessionStorage.setItem(key, JSON.stringify([...kept])) } catch { /* storage unavailable */ }
+    },
+    clear() {
+      try { sessionStorage.removeItem(key) } catch { /* storage unavailable */ }
+    },
+  }
+}
+
 export type SchemaEditorController = {
   inputHandle(): SchemaInputHandle | null
   beginInput(kind: SchemaLocalInput['kind'], value: string, commit: (value: string) => SchemaDefinition): SchemaInputHandle
@@ -535,7 +565,7 @@ export type SchemaEditorController = {
       declareSourceCoverage: (coverage: SourceCoverage | null) => void,
       declareFieldDescriptions: (notes: readonly FieldNote[]) => void,
     ) => Promise<unknown>,
-    options?: { cancel?: () => Promise<void> },
+    options?: { cancel?: () => Promise<void>; discardRewrites?: (baseRevisionId: string) => Promise<void>; workflowId?: string },
   ): Promise<void>
   cancelGeneration(): void
   resolveNoteRewrite(rewrite: NoteRewrite, action: 'accept' | 'discard'): void
@@ -548,6 +578,8 @@ export type SchemaEditorController = {
     sourceCoverage?: SourceCoverage | null,
     fieldDescriptions?: readonly FieldNote[],
     recordScope?: RecordScope | null,
+    discardRewrites?: (baseRevisionId: string) => Promise<void>,
+    workflowId?: string,
   ): Promise<boolean>
 
   confirmDefinition(definition: SchemaDefinition): Promise<void>
@@ -562,6 +594,7 @@ export type SchemaEditorController = {
    *  first revision when none exists yet. */
   setRecordScope(recordScope: RecordScope): void
 
+  listOlderRevisions(beforeRevisionNumber: number, signal: AbortSignal): Promise<SchemaRevisionSummary[]>
   /** Open a read-only Historical Schema Revision. */
   previewHistoricalRevision(schemaRevisionId: string): Promise<SchemaRevision>
   closeHistoricalPreview(): void
@@ -726,6 +759,7 @@ export function createSchemaEditorController(
   let historyAbort: AbortController | null = null
   const disposeAbort = new AbortController()
   let replacementVersion = 0
+  let generatedVersion: number | null = null
   let draftVersion = 0
   let sourceCoverage: SourceCoverage | null = options.initialSourceCoverage ?? null
   /** The choice held for the first revision while no durable revision exists. */
@@ -742,23 +776,42 @@ export function createSchemaEditorController(
   let noteRewrites: readonly NoteRewrite[] = []
   let noteEpoch = 0
 
-  function offerRewrites(rewrites: readonly NoteRewrite[]) {
+  // Only an unchanged revision can recover an already rejected generation.
+  // Never remove it while another note still awaits a decision or a save.
+  let pendingDiscard: { base: string; remove: (base: string) => Promise<void>; decisions?: ReturnType<typeof noteDecisions> } | null = null
+  function offerRewrites(
+    rewrites: readonly NoteRewrite[],
+    base: string | null,
+    remove?: (base: string) => Promise<void>,
+    workflowId?: string,
+  ) {
     noteRewrites = rewrites
     noteEpoch = replacementVersion
+    pendingDiscard = rewrites.length && base && remove && base === currentExtractableRevisionId()
+      ? { base, remove } : null
+    if (pendingDiscard && workflowId && draft) {
+      const decisions = noteDecisions(workflowId, draft)
+      pendingDiscard.decisions = decisions
+      noteRewrites = rewrites.filter(rewrite => !decisions.kept(rewrite.id))
+    }
   }
 
   function pruneRewrites() {
     if (!noteRewrites.length) return
     if (!draft || noteEpoch !== replacementVersion || disposed) {
       noteRewrites = []
+      pendingDiscard = null
       return
     }
     const fields = new Map(enumerateFieldPaths(draft.schemaNodes).map(field => [field.id, field]))
+    const before = noteRewrites.length
     noteRewrites = noteRewrites.filter(rewrite => {
       const field = fields.get(rewrite.id)
       return field && !field.node.descriptionSource && field.node.description === rewrite.original &&
         JSON.stringify(field.path) === JSON.stringify(rewrite.path)
     })
+    // Accepting a rewrite or manually editing its field takes the save path.
+    if (before !== noteRewrites.length) pendingDiscard = null
   }
   let previewRequest = 0
   let pendingAdoption: {
@@ -823,6 +876,7 @@ export function createSchemaEditorController(
       draft,
       draftVersion,
       replacementVersion,
+      generatedReplacement: generatedVersion === replacementVersion,
       save,
       history,
       extractionSchemaId: persistence.extractionSchemaId() ?? null,
@@ -1466,6 +1520,7 @@ export function createSchemaEditorController(
       if (disposed || committingGeneration) return
       writable()
       const base = draft ? structuredClone(draft) : null
+      const baseRevisionId = persistence.saveState()?.acknowledged.schemaRevisionId ?? null
       const baseScope = currentScope()
       const epoch = replacementVersion
       generationAbort?.abort()
@@ -1510,7 +1565,8 @@ export function createSchemaEditorController(
           }
           return
         }
-        offerRewrites(rewrites)
+        generatedVersion = replacementVersion
+        offerRewrites(rewrites, baseRevisionId, options.discardRewrites, options.workflowId)
         generating = false
         publish()
       } catch (error) {
@@ -1530,7 +1586,7 @@ export function createSchemaEditorController(
     /** Saves a generation that finished while no tab waited for it (a reload or a restart), but only onto its base: the
      *  base is still the acknowledged revision of a clean draft, or no Extraction Schema exists yet. Anything else — and a
      *  conflict, meaning newer work landed first — drops it without an error (spec, *Generation*). */
-    async restoreGeneration(template, baseSchemaRevisionId, coverage = null, fieldDescriptions = [], recordScope = null) {
+    async restoreGeneration(template, baseSchemaRevisionId, coverage = null, fieldDescriptions = [], recordScope = null, discardRewrites, workflowId) {
       if (disposed || generating || blocked()) return false
       const save = persistence.saveState() ?? null
       const onBase = baseSchemaRevisionId === null
@@ -1547,16 +1603,20 @@ export function createSchemaEditorController(
       // Keep the Record Scope the recovered generation was made for, both on a first generation
       // and after Clear + scope change + Generate + reload onto an existing base revision.
       if (baseSchemaRevisionId === null && pendingRecordScope === null && recordScope) pendingRecordScope = recordScope
+      const versionBeforeSave = draftVersion
       try {
         const saved = await adoptGenerated(candidate.definition, coverage, undefined, recordScope)
-        if (saved) offerRewrites(candidate.rewrites)
+        if (saved) {
+          generatedVersion = replacementVersion
+          offerRewrites(candidate.rewrites, baseSchemaRevisionId, discardRewrites, workflowId)
+        }
         publish()
         return saved
       } catch (error) {
         if (disposed) return false
-        // A conflict means newer work landed first: adopt it and drop the generation. Any other failure keeps the
-        // visible draft (edits made meanwhile included) and the save engine's own error and retry.
-        if (error instanceof SchemaRevisionConflictError) {
+        // Drop a stale generation silently only while the editor is untouched.
+        // A concurrent edit belongs to the researcher and needs the ordinary conflict UI.
+        if (error instanceof SchemaRevisionConflictError && draftVersion === versionBeforeSave && !input) {
           const current = persistence.reloadCurrent() ?? null
           if (current) {
             draft = normalizeSchemaDefinition(current)
@@ -1575,6 +1635,18 @@ export function createSchemaEditorController(
       if (!noteRewrites.includes(rewrite)) return
       if (action === 'discard') {
         noteRewrites = noteRewrites.filter(item => item !== rewrite)
+        const discard = pendingDiscard
+        if (noteRewrites.length) discard?.decisions?.keep(rewrite.id)
+        if (!noteRewrites.length && discard && discard.base === currentExtractableRevisionId()
+          && persistence.saveState()?.status === 'saved') {
+          pendingDiscard = null
+          const epoch = replacementVersion
+          void discard.remove(discard.base).then(() => discard.decisions?.clear()).catch(() => {
+            if (disposed || epoch !== replacementVersion || discard.base !== currentExtractableRevisionId()) return
+            cancellationError = 'Your original note is still in use. The suggestion could not be dismissed and may return after a reload.'
+            publish()
+          })
+        }
         publish()
         return
       }
@@ -1614,7 +1686,7 @@ export function createSchemaEditorController(
       const preserved = baseNodes
         ? { ...definition, schemaNodes: preserveNodeIdsFromBase(definition.schemaNodes, baseNodes) }
         : definition
-      await adoptGenerated(preserved, null)
+      if (await adoptGenerated(preserved, null)) generatedVersion = replacementVersion
       publish()
     },
     commit(mutator, message) {
@@ -1658,6 +1730,9 @@ export function createSchemaEditorController(
       options.onCommitMessage?.(`✎ Changed to ${RECORD_SCOPE_WORDS[recordScope].long.toLowerCase()}`)
     },
 
+    listOlderRevisions(beforeRevisionNumber, signal) {
+      return persistence.listRevisions(historyLimit, signal, beforeRevisionNumber)
+    },
     async previewHistoricalRevision(schemaRevisionId) {
       if (input || preparing || proposal || creatingFromRevisionId || disposed) throw new Error(blocked() ?? 'Editor busy.')
       const request = ++previewRequest

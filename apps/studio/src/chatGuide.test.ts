@@ -152,14 +152,24 @@ describe('nextStep', () => {
 
   it('leads a halted Extraction on an earlier template with a run of the current one, ahead of Retry or Resume', () => {
     const failed = nextStep({ ...base, latest: latest('FAILED', 'revision-1') })
-    expect(failed?.question).toBe('It ran with an earlier template. Retry keeps that one; run the current template instead?')
+    expect(failed?.question).toBe('It ran with an earlier template. Retry keeps that one. Run the current template instead? Sending new requests may incur additional charges.')
     expect(failed?.options.map(({ action, tone }) => [action, tone])).toEqual([['restart', 'positive'], ['retry', 'secondary'], ['stop', 'danger']])
     expect(failed?.options[0]).toMatchObject({ label: 'Run again with the current template',
-      description: 'Stops this extraction (its saved values and decisions stay), then runs template revision 2' })
+      description: 'Runs template revision 2. This extraction stops only if the new one starts. Saved values and decisions stay.' })
     expect(actions({ latest: latest('PAUSED', 'revision-1') })).toEqual(['restart', 'resume', 'stop'])
     // The same template under another revision, or no way to run here, keeps Retry first.
     expect(actions({ latest: { ...latest('FAILED', 'revision-1'), sameTemplate: true } })).toEqual(['retry', 'stop'])
     expect(actions({ latest: latest('FAILED', 'revision-1'), run: null })).toEqual(['retry', 'stop'])
+  })
+
+  it('does not confirm a restart after a new pause or an input change in another tab', () => {
+    const paused = (controlVersion: number, selectionId: string) => ({
+      ...base, latest: { ...latest('PAUSED', 'revision-1'), target: { controlVersion, selectionId } },
+    })
+    const offer = nextStep(paused(1, 'saved'))!
+    expect(confirmedOption(paused(1, 'saved'), offer)?.option.action).toBe('restart')
+    expect(confirmedOption(paused(3, 'saved'), offer)).toBeNull()
+    expect(confirmedOption(paused(1, 'adopted'), offer)).toBeNull()
   })
 
   it('holds Resume and Retry while pending inputs wait, saying why, and every command while one is under way', () => {

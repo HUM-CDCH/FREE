@@ -244,6 +244,28 @@ describe('DELETE /api/model-operations/<workflow ID>', () => {
     expect(oldestFirst.client.deleteWorkflows).toHaveBeenCalledExactlyOnceWith([`edit:${uuid(1)}`])
   })
 
+  it('only retires the explicitly rejected generation on its named base', async () => {
+    const candidate = (n: number, status: string) => row('suggestion', n, status, {
+      attributes: { projectContextId: PROJECT, extractionSchemaId: SCHEMA },
+      input: { extractionSchemaId: SCHEMA, baseSchemaRevisionId: R1 },
+      output: { ok: true, baseSchemaRevisionId: R1, template: TEMPLATE, fieldDescriptions: [{ path: ['title'], description: 'Rewrite' }] },
+    })
+    const { DELETE, client } = handlers([
+      candidate(1, 'SUCCESS'), candidate(2, 'SUCCESS'), candidate(3, 'PENDING'),
+      row('edit', 4, 'SUCCESS', { output: { ok: true, response: PROPOSED } }),
+    ])
+    const target = encodeURIComponent(`suggestion:${uuid(1)}`)
+    expect((await DELETE(del(target))).status).toBe(204)
+    expect((await DELETE(del(`${target}?discardNoteRewritesFor=${R2}`))).status).toBe(422)
+    expect((await DELETE(del(`suggestion:${uuid(3)}?discardNoteRewritesFor=${R1}`))).status).toBe(422)
+    expect((await DELETE(del(`edit:${uuid(4)}?discardNoteRewritesFor=${R1}`))).status).toBe(422)
+    expect(client.deleteWorkflows).not.toHaveBeenCalled()
+    expect(client.cancelWorkflow).not.toHaveBeenCalled()
+    expect((await DELETE(del(`${target}?discardNoteRewritesFor=${R1}`))).status).toBe(204)
+    expect(client.deleteWorkflows).toHaveBeenCalledExactlyOnceWith([`suggestion:${uuid(1)}`])
+    expect(client.listWorkflows).not.toHaveBeenCalled()
+  })
+
   it('deletes nothing for any other settled operation', async () => {
     const settled = [
       row('suggestion', 1, 'SUCCESS', { output: { ok: true, template: TEMPLATE, raw: '{}', pages: null, baseSchemaRevisionId: null } }),

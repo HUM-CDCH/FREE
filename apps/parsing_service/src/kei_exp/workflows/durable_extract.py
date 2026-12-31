@@ -479,7 +479,7 @@ def publish_result(extraction: str, attempt: str, result: dict, scopes: dict):
         publish_final(lease, result)
 
 
-def delete_quiescent_history(graph, boot_ms, list_statuses, delete_history):
+def delete_quiescent_history(graph, boundary, list_statuses, delete_history):
     from kei_exp.workflows.gc import eligible
     identities = [attempt["workflowId"] for attempt in graph["attempts"]]
     identities += [f"kei-call:{attempt['id']}:{capture['id']}" for attempt in graph["attempts"] for capture in graph["captures"]]
@@ -487,9 +487,8 @@ def delete_quiescent_history(graph, boot_ms, list_statuses, delete_history):
     statuses = {}
     for index in range(0, len(identities), 100):
         statuses.update({status.workflow_id: status for status in list_statuses(identities[index:index + 100])})
-    # Cancellation is not native quiescence. The existing worker boot clock and
-    # slot prove that cancelled steps from an earlier process can no longer write.
-    if not all(eligible(statuses.get(identity), boot_ms) for identity in identities):
+    # Cancellation alone cannot rule out a native writer. Check each stop against the pre-launch snapshot.
+    if not all(eligible(statuses.get(identity), boundary) for identity in identities):
         return False
     for index in range(0, len(identities), 100):
         delete_history(identities[index:index + 100])
@@ -502,7 +501,7 @@ def collect_deleted_history(extraction: str, fence: int) -> dict:
     graph = coordinator().call("read_deleted_graph", extraction, fence)
     if graph is None:
         return {"removed": False}
-    return {"removed": delete_quiescent_history(graph, boot.timestamp_ms(),
+    return {"removed": delete_quiescent_history(graph, boot.boundary(),
         lambda ids: DBOS.list_workflows(workflow_ids=ids, load_input=False, load_output=False), DBOS.delete_workflows)}
 
 

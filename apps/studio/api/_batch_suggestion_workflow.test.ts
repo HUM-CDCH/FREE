@@ -1,6 +1,8 @@
 import type { StepConfig } from '@dbos-inc/dbos-sdk'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { SchemaModelInput } from './_schema_suggestion.js'
+import { chatRecipients, type ModelConfig } from '../shared/modelConfig.contract.js'
+import { modelRoutesDigest } from './_model_operation.js'
+import { generateSchemaWithModel, type SchemaModelInput } from './_schema_suggestion.js'
 import { ApiError } from './_http.js'
 import { ModelKeyRequiredError } from './_model_keys.js'
 import {
@@ -20,6 +22,7 @@ vi.mock('@dbos-inc/dbos-sdk', () => ({ DBOS: { registerWorkflow } }))
 const SUGGESTION = 'suggestion-1'
 const PROJECT = 'project-1'
 const OWNER = 'owner-account'
+const expectedModels = 'a'.repeat(64)
 const A = { sourceDocumentId: 'source-a', sourceRepresentationRevisionId: 'revision-a' }
 const B = { sourceDocumentId: 'source-b', sourceRepresentationRevisionId: 'revision-b' }
 const C = { sourceDocumentId: 'source-c', sourceRepresentationRevisionId: 'revision-c' }
@@ -53,7 +56,7 @@ type Scenario = {
 }
 
 function harness(scenario: Scenario = {}) {
-  const input: SuggestionAttemptInput = { batchSchemaSuggestionId: SUGGESTION, attempt: 2, projectContextId: PROJECT, members: scenario.members ?? [A, B] }
+  const input: SuggestionAttemptInput = { batchSchemaSuggestionId: SUGGESTION, attempt: 2, projectContextId: PROJECT, expectedModels, members: scenario.members ?? [A, B] }
   const steps: string[] = []
   const configs = new Map<string, StepConfig | undefined>()
   const writes: Array<{ kind: 'publish'; result: SuggestionProposal } | { kind: 'fail'; failure: { code: string; message: string } }> = []
@@ -133,8 +136,23 @@ describe('suggestSchemaBatch', () => {
     expect(write.result).not.toHaveProperty('coverage')
   })
 
+  it('refuses another model call for an unbound attempt, including a merge recovered after its sources', async () => {
+    for (const merge of [false, true]) {
+      const checkpoints = new Map<string, unknown>()
+      if (merge) {
+        const crashed = harness({ checkpoints, crashAt: 'merge:reduce:1:1' })
+        await expect(crashed.run()).rejects.toThrow('crashed before merge')
+      }
+      const recovered = harness({ checkpoints })
+      await suggestSchemaBatchWorkflow({ ...recovered.input, expectedModels: undefined }, recovered.ports)
+      expect(recovered.calls).toEqual([])
+      expect(recovered.writes).toMatchObject([{ kind: 'fail', failure: { code: 'model_changed' } }])
+    }
+  })
+
   it('the first failed source ends the attempt: no later source runs, no merge, and its failure is published', async () => {
     const cases = [
+      { error: () => new ApiError(409, 'model_changed', 'Check the destination.'), failure: { code: 'model_changed', message: 'Check the destination.' } },
       { error: () => new ModelKeyRequiredError(), failure: { code: 'model_key_required', message: new ModelKeyRequiredError().message } },
       { error: () => new ApiError(502, 'invalid_model_output', 'The model returned an invalid Schema Suggestion.'), failure: SOURCES_FAILED },
       { error: () => new ApiError(502, 'model_operation_failed', 'The model operation failed.'), failure: SOURCES_FAILED },
@@ -245,12 +263,11 @@ describe('suggestSchemaBatch', () => {
     expect(signals.every((signal) => signal.aborted)).toBe(true)
   })
 
-  it('every call resolves the Project Context owner\'s account', async () => {
+  it('every call checks the displayed destinations for the Project Context owner', async () => {
     const h = harness()
     await h.run()
-    expect(h.calls.map((call) => call.caller)).toEqual([
-      { researcherAccountId: OWNER }, { researcherAccountId: OWNER }, { researcherAccountId: OWNER },
-    ])
+    expect(h.calls).toHaveLength(3)
+    for (const { caller } of h.calls) expect(caller).toEqual({ researcherAccountId: OWNER, expectedModels })
   })
 
   it('every step that reads or writes the store retries a transient PostgreSQL error, and nothing else', async () => {
@@ -308,6 +325,33 @@ describe('suggestSchemaBatch, reading every window', () => {
     ...scenario,
   })
 
+  it.each([1, 3, 4, 5])('stops before sending to a changed Template endpoint after %i requests', async completed => {
+    const h = windowed()
+    const id = '51000000-0000-4000-8009-0000000000c2'
+    const config = (baseUrl: string): ModelConfig => ({
+      connections: [{ id, name: 'Template', provider: 'vllm', baseUrl, hasKey: false }],
+      routes: { interaction: null, schemaSuggestion: { connectionId: id, modelId: 'numind/NuExtract3-FP8' } },
+      extractionModels: {}, extractionSettings: {}, ingestionModels: {},
+    })
+    const displayed = config('https://first.example/v1')
+    const sent: string[] = []
+    const generate: SuggestionWorkflowPorts['generate'] = (caller, input) =>
+      generateSchemaWithModel(caller, input, undefined, {
+        deployment: { connections: [], defaultRoute: null },
+        readConfig: async () => sent.length < completed ? displayed : config('https://changed.example/v1'),
+        fetch: async url => {
+          sent.push(String(url))
+          return Response.json({ choices: [{ message: { role: 'assistant', content: JSON.stringify(sourceTemplate) }, finish_reason: 'stop' }] })
+        },
+      })
+    await suggestSchemaBatchWorkflow(
+      { ...h.input, expectedModels: modelRoutesDigest(chatRecipients(displayed).binding) },
+      { ...h.ports, generate },
+    )
+    expect(sent).toEqual(Array(completed).fill('https://first.example/v1/chat/completions'))
+    expect(h.writes).toMatchObject([{ kind: 'fail', failure: { code: 'model_changed' } }])
+  })
+
   it('suggests from every window of a long source, combines them, and merges the combination as fully read', async () => {
     const h = windowed()
     await h.run()
@@ -316,6 +360,8 @@ describe('suggestSchemaBatch, reading every window', () => {
       'suggestSource:source-a:window:1', 'suggestSource:source-a:window:2', 'suggestSource:source-a:window:3',
       'suggestSource:source-a:reduce:1:1', 'suggestSource:source-b:window:1', 'merge:reduce:1:1', 'publish',
     ])
+    expect(h.calls).toHaveLength(6)
+    for (const { caller } of h.calls) expect(caller).toEqual({ researcherAccountId: OWNER, expectedModels })
     const windowCalls = h.calls.filter((call) => call.input.window === true && !call.input.document.markdown?.startsWith('WINDOW '))
     expect(windowCalls.slice(0, 3).map((call) => call.input.document.markdown).join('')).toBe(LONG_A)
     expect(h.calls.find((call) => call.input.document.markdown?.startsWith('SOURCE DOCUMENT '))?.input.document.markdown).toContain('middle_field')

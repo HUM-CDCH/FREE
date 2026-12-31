@@ -100,7 +100,8 @@ export function createModelOperationHandlers(
     },
     async DELETE(request: Request): Promise<Response> {
       try {
-        const workflowId = decodedTail(new URL(request.url).pathname)
+        const url = new URL(request.url)
+        const workflowId = decodedTail(url.pathname)
         const match = workflowId === null ? null : MODEL_OPERATION_WORKFLOW_ID.exec(workflowId)
         // A chat question is stopped like a generation or an edit; it has nothing to discard once finished.
         const chat = workflowId !== null && CHAT_OPERATION_WORKFLOW_ID.test(workflowId)
@@ -111,7 +112,18 @@ export function createModelOperationHandlers(
         const extractionSchemaId = (recorded?.attributes?.extractionSchemaId ?? null) as string | null
         if (!recorded || recorded.authenticatedUser !== store.researcherAccountId || typeof projectContextId !== 'string'
           || !(await inScope(projectContextId, extractionSchemaId))) throw notFound()
-        if (LIVE_WORKFLOW_STATUSES.has(recorded.status)) {
+        const discardedBase = url.searchParams.get('discardNoteRewritesFor')
+        if (discardedBase !== null) {
+          // A late Stop is not a rejection. Only an explicit final decision on
+          // this generation can retire it, never another operation on its base.
+          const input = recorded.input?.[0] as SchemaGenerationInput | undefined
+          if (!canonicalUuidSchema.safeParse(discardedBase).success || match?.[1] !== 'suggestion'
+            || recorded.status !== 'SUCCESS' || !(recorded.output as OperationResult<SchemaGenerated> | undefined)?.ok
+            || !extractionSchemaId || input?.extractionSchemaId !== extractionSchemaId || input.baseSchemaRevisionId !== discardedBase) {
+            throw new ApiError(422, 'invalid_request', 'This operation is not a completed regeneration on the selected revision.')
+          }
+          await client.deleteWorkflows([workflowId]).catch((cause) => { throw unavailable(cause) })
+        } else if (LIVE_WORKFLOW_STATUSES.has(recorded.status)) {
           await client.cancelWorkflow(workflowId).catch((cause) => { throw unavailable(cause) })
         } else if (match?.[1] === 'edit' && recorded.status === 'SUCCESS' && (recorded.output as OperationResult<SchemaEditProposed> | undefined)?.ok) {
           // Discard persists: this proposal and every older finished one on its base go, so an older one cannot reappear

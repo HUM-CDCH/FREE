@@ -1,3 +1,4 @@
+import { workflowBoot } from '../server/workflowQuiescence.js'
 import type { CanonicalPackageDescriptor, ScopeSnapshot } from 'db'
 import { keiDeleteRunsInputSchema } from 'extraction/kei-handoff'
 import { describe, expect, it } from 'vitest'
@@ -66,17 +67,20 @@ const byId = (...rows: WorkflowRow[]) => new Map(rows.map((entry) => [entry.work
 
 describe('rules shared by every plan', () => {
   it('a workflow is quiescent when absent, ended, or stopped before this boot', () => {
-    expect(quiescent(undefined, BOOT)).toBe(true)
-    expect(quiescent(row('suggest:x:1', 'SUCCESS'), BOOT)).toBe(true)
-    expect(quiescent(row('suggest:x:1', 'ERROR'), BOOT)).toBe(true)
+    const boot = workflowBoot(BOOT, [])
+    expect(quiescent(undefined, boot)).toBe(true)
+    expect(quiescent(row('suggest:x:1', 'SUCCESS'), boot)).toBe(true)
+    expect(quiescent(row('suggest:x:1', 'ERROR'), boot)).toBe(true)
     for (const status of ['CANCELLED', 'MAX_RECOVERY_ATTEMPTS_EXCEEDED']) {
-      expect(quiescent(row('suggest:x:1', status, { updatedAt: BOOT - 1 }), BOOT)).toBe(true)
-      expect(quiescent(row('suggest:x:1', status, { updatedAt: BOOT }), BOOT)).toBe(false)
-      expect(quiescent(row('suggest:x:1', status, { updatedAt: BOOT + 1 }), BOOT)).toBe(false)
-      expect(quiescent(row('suggest:x:1', status), BOOT)).toBe(false)
+      const prior = row('suggest:x:1', status, { updatedAt: BOOT - 1 })
+      expect(quiescent(prior, boot)).toBe(false)
+      expect(quiescent(prior, workflowBoot(BOOT, [prior]))).toBe(true)
+      expect(quiescent(row('suggest:x:1', status, { updatedAt: BOOT }), boot)).toBe(false)
+      expect(quiescent(row('suggest:x:1', status, { updatedAt: BOOT + 1 }), boot)).toBe(false)
+      expect(quiescent(row('suggest:x:1', status), boot)).toBe(false)
     }
     for (const status of ['ENQUEUED', 'DELAYED', 'PENDING', 'SOMETHING_NEW'])
-      expect(quiescent(row('suggest:x:1', status, { updatedAt: BOOT - 1 }), BOOT)).toBe(false)
+      expect(quiescent(row('suggest:x:1', status, { updatedAt: BOOT - 1 }), boot)).toBe(false)
   })
 
   it('maps kei-convert IDs to their Studio parents; durable Extraction and any other kei workflow has none', () => {
@@ -239,7 +243,7 @@ describe('a malformed or missing scope ID never condemns a workflow', () => {
 
   it('deletes its history only once its age allows', () => {
     const plan = (completedAt: number) =>
-      planStudioHistory({ rows: rows('SUCCESS', { completedAt }), scopes: scopes(), nowMs: NOW, bootTimestampMs: BOOT, policy: GC_POLICY })
+      planStudioHistory({ rows: rows('SUCCESS', { completedAt }), scopes: scopes(), nowMs: NOW, boot: workflowBoot(BOOT, []), policy: GC_POLICY })
     expect(plan(NOW - HOUR)).toEqual([])
     expect(plan(NOW - 31 * DAY)).toHaveLength(6)
   })
@@ -251,7 +255,7 @@ describe('Studio history', () => {
       rows,
       scopes: snapshot,
       nowMs: NOW,
-      bootTimestampMs: options.bootTimestampMs ?? BOOT,
+      boot: workflowBoot(options.bootTimestampMs ?? BOOT, rows),
       policy: options.policy ?? GC_POLICY,
     })
 
@@ -287,6 +291,10 @@ describe('Studio history', () => {
       attributes: SCOPE,
     })
     expect(history([cancelled], scopes())).toEqual([])
+    const rolledBack = { ...cancelled, updatedAt: BOOT - 1 }
+    expect(planStudioHistory({
+      rows: [rolledBack], scopes: scopes(), nowMs: NOW, boot: workflowBoot(BOOT, []), policy: GC_POLICY,
+    })).toEqual([])
   })
 
   it('deletes history cancelled before this boot once its age or deleted scope allows', () => {
@@ -369,7 +377,7 @@ describe('kei runs and history', () => {
       parents: new Map(),
       referencedPreprocessIds: new Set(),
       nowMs: NOW,
-      bootTimestampMs: BOOT,
+      boot: workflowBoot(BOOT, input.parents ? [...input.parents.values()] : []),
       policy: GC_POLICY,
       ...input,
     })
@@ -400,7 +408,9 @@ describe('kei runs and history', () => {
   it("never names a live or unquiesced parent's conversion, even when its run is unreferenced", () => {
     expect(cleanup({ kei: [converted()], parents: byId(row(PARENT, 'PENDING')) })).toBeNull()
     expect(cleanup({ kei: [converted()], parents: byId(row(PARENT, 'CANCELLED', { updatedAt: BOOT + 1 })) })).toBeNull()
-    expect(cleanup({ kei: [converted()], parents: byId(row(PARENT, 'CANCELLED', { updatedAt: BOOT - 1 })) })).toEqual({
+    const parent = row(PARENT, 'CANCELLED', { updatedAt: BOOT - 1 })
+    expect(cleanup({ kei: [converted()], parents: byId(parent), boot: workflowBoot(BOOT, []) })).toBeNull()
+    expect(cleanup({ kei: [converted()], parents: byId(parent) })).toEqual({
       conversions: [CONVERSION],
       history: [],
     })

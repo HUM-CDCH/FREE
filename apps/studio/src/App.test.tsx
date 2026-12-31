@@ -13,6 +13,7 @@ import type { ExtractionAttempt } from '../shared/extraction.contract'
 import * as paneScrolling from './scrollWithinPane'
 import type { ParsedDocument } from 'extraction/parsed-document'
 import { notifySchemaMutation } from './schemaRevisions'
+import { createTemplateExit, TemplateExit } from './projectContexts/templateExitGuard'
 /** The chat's composer: its own hint, or the way past the step whose card carries it. */
 const chatInput = () => screen.getByRole('textbox', { name: /^(Describe a change to the results or the template…|Describe a change to the template…|Something else\? Say what to do instead…|Or describe a change to the template…)$/ })
 
@@ -796,6 +797,263 @@ describe('reopened Source Document workspace', () => {
     expect(screen.queryByRole('button', { name: RUN_EXTRACTION })).not.toBeInTheDocument()
   }, 6_000)
 
+  it('protects unsaved field text on every exit, including a failed reopen in the same project', async () => {
+    const exit = createTemplateExit()
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) =>
+      durableRead(String(input)) ?? (String(input).endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning'))))
+    render(<TemplateExit.Provider value={exit}><DocumentWorkspace {...reopened} /></TemplateExit.Provider>)
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    openRailView('Template')
+    fireEvent.click(await screen.findByRole('button', { name: '+ Add field' }))
+    const field = screen.getByPlaceholderText('field_name')
+    fireEvent.change(field, { target: { value: 'Notes for editing' } })
+    act(() => { expect(exit.canLeave()).toBe(false) })
+    const warning = screen.getByRole('dialog', { name: 'Template changes' })
+    fireEvent.click(within(warning).getByRole('button', { name: 'Return to editor' }))
+    expect(field).toHaveValue('Notes for editing')
+    fireEvent.keyDown(field, { key: 'Escape' })
+    expect(exit.canLeave()).toBe(true)
+  })
+
+  it.each(['already adopted', 'adopted before Stop'])('keeps Resume for inputs %s without a new publication', async when => {
+    const latest = { ...reopened.persistedExtraction!, executionStatus: 'PAUSED' as const,
+      schemaRevisionId: '51000000-0000-4000-8005-000000000001' }
+    let adopted = when === 'already adopted'
+    const commands: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/durable/control') && init?.method === 'POST') commands.push(JSON.parse(String(init.body)).action)
+      if (url === `/api/extractions/${latest.extractionId}`) return Response.json({ extraction: latest })
+      const response = durableRead(url, 'PAUSED')
+      if (response && url.endsWith('/durable')) {
+        const state = await response.json()
+        return Response.json({ ...state, selection: { ...state.selection,
+          schemaRevisionId: adopted ? reopened.extractionSchema!.schemaRevisionId : latest.schemaRevisionId } })
+      }
+      return response ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning'))
+    }))
+    render(<DocumentWorkspace {...reopened} persistedExtraction={latest} />)
+    const resume = await screen.findByRole('button', { name: 'Resume extraction' })
+    if (!adopted) {
+      const restart = screen.getByRole('button', { name: /Run again with the current template/ })
+      await waitFor(() => expect(restart).toBeEnabled())
+      adopted = true
+      fireEvent.click(restart)
+      expect(await screen.findByText(/The active inputs changed/)).toBeVisible()
+    }
+    await waitFor(() => expect(screen.queryByRole('button', { name: /Run again with the current template/ })).toBeNull())
+    expect(resume).toBeEnabled()
+    expect(commands).toEqual([])
+  })
+
+  it('disables both restart and resume while changed inputs still need a decision', async () => {
+    const latest = { ...reopened.persistedExtraction!, executionStatus: 'PAUSED' as const,
+      schemaRevisionId: '51000000-0000-4000-8005-000000000001' }
+    const posts: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.method === 'POST') posts.push(url)
+      if (url === `/api/extractions/${latest.extractionId}`) return Response.json({ extraction: latest })
+      const response = durableRead(url, 'PAUSED')
+      if (response && url.endsWith('/durable')) {
+        const state = await response.json()
+        return Response.json({ ...state, pendingSelection: { ...state.selection, id: 'staged' } })
+      }
+      return response ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning'))
+    }))
+    render(<DocumentWorkspace {...reopened} persistedExtraction={latest} />)
+    const restart = await screen.findByRole('button', { name: /Run again with the current template/ })
+    await waitFor(() => expect(restart).toBeDisabled())
+    expect(screen.getByRole('button', { name: 'Resume extraction' })).toBeDisabled()
+    fireEvent.click(restart)
+    expect(posts).toEqual([])
+  })
+
+  it('sends one atomic restart with the paused identity and control version', async () => {
+    const latest = { ...reopened.persistedExtraction!, schemaRevisionId: '51000000-0000-4000-8005-000000000001' }
+    let status: ExtractionAttempt['executionStatus'] = 'PAUSED'
+    const order: string[] = []
+    const starts: { id: string; schemaRevisionId: string; restart?: unknown }[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/durable/control') && init?.method === 'POST') {
+        order.push(JSON.parse(String(init.body)).action)
+        status = 'STOPPED'
+        return Response.json({ controlVersion: 2, status, pendingResume: false })
+      }
+      if (url === '/api/extractions' && init?.method === 'POST') {
+        order.push('start')
+        status = 'STOPPED'
+        const body = JSON.parse(String(init.body))
+        starts.push(body)
+        return Response.json(runningAttempt(body.id), { status: 201 })
+      }
+      if (url === `/api/extractions/${latest.extractionId}`) return Response.json({ extraction: { ...latest, executionStatus: status } })
+      if (starts[0] && url === `/api/extractions/${starts[0].id}`) return Response.json({ extraction: runningAttempt(starts[0].id) })
+      return durableRead(url, starts[0] && url.includes(starts[0].id) ? 'RUNNING' : status, undefined, status === 'STOPPED' ? 2 : 1)
+        ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning'))
+    }))
+    render(<DocumentWorkspace {...reopened} persistedExtraction={{ ...latest, executionStatus: 'PAUSED' }} />)
+    const restart = await screen.findByRole('button', { name: /Run again with the current template/ })
+    await waitFor(() => expect(restart).toBeEnabled())
+    expect(screen.getByText(/Sending new requests may incur additional charges/)).toBeVisible()
+    fireEvent.click(restart)
+    await waitFor(() => expect(order).toEqual(['start']))
+    expect(starts[0]?.restart).toEqual({ extractionId: latest.extractionId, expectedVersion: 1 })
+    expect(starts[0]?.schemaRevisionId).toBe(reopened.extractionSchema!.schemaRevisionId)
+    expect(starts[0]?.id).not.toBe(latest.extractionId)
+  })
+
+  it('requires a new confirmation when another tab has resumed and paused again on the same inputs', async () => {
+    const latest = { ...reopened.persistedExtraction!, executionStatus: 'PAUSED' as const,
+      schemaRevisionId: '51000000-0000-4000-8005-000000000001' }
+    let version = 1
+    const posts: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.method === 'POST') posts.push(url)
+      if (url === `/api/extractions/${latest.extractionId}`) return Response.json({ extraction: latest })
+      return durableRead(url, 'PAUSED', undefined, version)
+        ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning'))
+    }))
+    render(<DocumentWorkspace {...reopened} persistedExtraction={latest} />)
+    const restart = await screen.findByRole('button', { name: /Run again with the current template/ })
+    await waitFor(() => expect(restart).toBeEnabled())
+    version = 3
+    fireEvent.click(restart)
+    expect(await screen.findByText(/The extraction changed. Review it before restarting/)).toBeVisible()
+    expect(posts).toEqual([])
+    await waitFor(() => expect(restart).toBeEnabled())
+  })
+
+  it.each(['model change', 'other cut', 'local cut', 'new edit'])('cancels the Stop before a restart on a %s', async reason => {
+    const latest = { ...reopened.persistedExtraction!, executionStatus: 'PAUSED' as const,
+      schemaRevisionId: '51000000-0000-4000-8005-000000000001' }
+    const commands: unknown[] = []
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if ((url === '/api/extractions' || url.endsWith('/durable/control')) && init?.method === 'POST') {
+        commands.push(JSON.parse(String(init.body)))
+        return Promise.resolve(Response.json({ controlVersion: 2, status: 'STOPPED', pendingResume: false }))
+      }
+      if (url === `/api/extractions/${latest.extractionId}`) return Promise.resolve(Response.json({ extraction: latest }))
+      if (url.includes('/durable/history?summary')) return Promise.resolve(Response.json({
+        selections: [], snapshots: [{ id: 'one', version: 1, valueCount: 1 }, { id: 'two', version: 2, valueCount: 1 }],
+        finalizations: [{ id: 'final', snapshotVersion: 1, feedbackVersion: 1, createdAt: '2026-10-05T00:00:00.000Z' }],
+      }))
+      if (url.includes('/history')) return Promise.resolve(Response.json({ extractions: [] }))
+      const reply = durableRead(url, 'PAUSED', { snapshotVersion: 2, feedbackVersion: 2 })
+      if (reply && url.includes('/values?') && url.includes('feedbackVersion=1'))
+        return reply.json().then(page => Response.json({ ...page, finalization: { id: 'final' } }))
+      return Promise.resolve(reply ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning')))
+    }))
+    const mounted = render(<DocumentWorkspace {...reopened} sourceDocumentId={latest.sourceDocumentId} persistedExtraction={latest} />)
+    const restart = await screen.findByRole('button', { name: /Run again with the current template/ })
+    await waitFor(() => expect(restart).toBeEnabled())
+    if (saved.state.status !== 'ready') throw new Error('Expected visible destinations')
+    if (reason !== 'model change') {
+      const visibleSettings = saved.state
+      const reading = Promise.withResolvers<typeof visibleSettings>()
+      const checked = vi.fn(() => reading.promise)
+      saved.refresh.mockImplementationOnce(checked)
+      fireEvent.click(restart)
+      await waitFor(() => expect(checked).toHaveBeenCalledOnce())
+      if (reason === 'new edit') {
+        openRailView('Template')
+        fireEvent.click(await screen.findByRole('button', { name: '+ Add field' }))
+        fireEvent.change(screen.getByPlaceholderText('field_name'), { target: { value: 'Notes' } })
+      } else if (reason === 'local cut') {
+        openRailView('History')
+        const details = (await screen.findByText('This extraction')).closest('details')!
+        details.open = true
+        fireEvent(details, new Event('toggle'))
+        fireEvent.click(await screen.findByRole('button', { name: 'Open finalized review of results 1' }))
+        expect((await screen.findAllByText(/· Results 1 of 2$/))[0]).toBeVisible()
+      } else {
+        mounted.rerender(<DocumentWorkspace {...reopened} sourceDocumentId={latest.sourceDocumentId} persistedExtraction={latest}
+          persistedReviewCut={{ snapshotVersion: 1, feedbackVersion: 0 }} />)
+      }
+      await act(async () => reading.resolve(visibleSettings))
+      if (reason === 'new edit') expect(screen.getByPlaceholderText('field_name')).toHaveValue('Notes')
+      expect(commands).toEqual([])
+      return
+    }
+    saved.refresh.mockResolvedValueOnce({ config: { ...saved.state.config, extractionModels: { reasoning: 'elsewhere' } } })
+    fireEvent.click(restart)
+    expect(await screen.findByText('Check the updated extraction models and start again. Nothing was started.')).toBeVisible()
+    expect(commands).toEqual([])
+    expect(screen.getByRole('button', { name: 'Resume extraction' })).toBeEnabled()
+    fireEvent.click(within(screen.getByRole('region', { name: 'Extraction' })).getByRole('button', { name: /Stop/ }))
+    await waitFor(() => expect(commands).toEqual([expect.objectContaining({ action: 'stop' })]))
+  })
+
+  it.each(['before submission', 'after submission'])('does not substitute a different template revision %s', async when => {
+    const latest = { ...reopened.persistedExtraction!, executionStatus: 'PAUSED' as const,
+      schemaRevisionId: '51000000-0000-4000-8005-000000000001' }
+    let status: ExtractionAttempt['executionStatus'] = 'PAUSED'
+    const commands: string[] = []
+    const gate = Promise.withResolvers<void>()
+    const hold = vi.fn(() => gate.promise)
+    let armed = false
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/durable/control') && init?.method === 'POST') {
+        commands.push(JSON.parse(String(init.body)).action)
+        status = 'STOPPED'
+        return Response.json({ controlVersion: 2, status, pendingResume: false })
+      }
+      if (url === '/api/extractions' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body))
+        commands.push(body.schemaRevisionId)
+        if (when === 'after submission') await hold()
+        return Response.json(runningAttempt(JSON.parse(String(init.body)).id), { status: 201 })
+      }
+      if (armed && when === 'before submission' && url.endsWith('/durable')) {
+        armed = false
+        await hold()
+      }
+      if (url === `/api/extractions/${latest.extractionId}`) return Response.json({ extraction: { ...latest, executionStatus: status } })
+      return durableRead(url, status, undefined, status === 'STOPPED' ? 2 : 1)
+        ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning'))
+    }))
+    const view = render(<DocumentWorkspace {...reopened} persistedExtraction={latest} />)
+    const restart = await screen.findByRole('button', { name: /Run again with the current template/ })
+    await waitFor(() => expect(restart).toBeEnabled())
+    armed = true
+    fireEvent.click(restart)
+    await waitFor(() => expect(hold).toHaveBeenCalledOnce())
+    view.rerender(<DocumentWorkspace {...reopened} persistedExtraction={latest}
+      extractionSchema={{ ...reopened.extractionSchema!, schemaRevisionId: appendedRevisionId(2), revisionNumber: 2 }} />)
+    await act(async () => gate.resolve())
+    expect(commands).toEqual(when === 'before submission' ? [] : [reopened.extractionSchema!.schemaRevisionId])
+  })
+
+  it.each(['empty', 'duplicate names', 'GLiFormer on Article'])('keeps Resume when the new template cannot run (%s)', async reason => {
+    const initial = saved.state
+    if (initial.status !== 'ready') throw new Error('Expected visible destinations')
+    const template = reopened.extractionSchema!
+    const schemaNodes = reason === 'empty' ? [] : reason === 'duplicate names'
+      ? [...template.schemaNodes, { ...template.schemaNodes[0]!, id: 'other' }] : template.schemaNodes
+    if (reason === 'GLiFormer on Article') {
+      saved.state = { ...initial, config: { ...initial.config, extractionModels: { fields: 'gliformer' } } }
+    }
+    try {
+      const latest = { ...reopened.persistedExtraction!, executionStatus: 'PAUSED' as const,
+        schemaRevisionId: '51000000-0000-4000-8005-000000000001' }
+      vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+        const url = String(input)
+        if (url === `/api/extractions/${latest.extractionId}`) return Response.json({ extraction: latest })
+        return durableRead(url, 'PAUSED') ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning'))
+      }))
+      render(<DocumentWorkspace {...reopened} persistedExtraction={latest} extractionSchema={{ ...template, schemaNodes }} />)
+      await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+      expect(await screen.findByRole('button', { name: /Run again with the current template/ })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Resume extraction' })).toBeEnabled()
+    } finally {
+      saved.state = initial
+    }
+  })
+
   it('shows uncertain re-run admission beside prior results and reconnects the original identity after a page change', async () => {
     const posts: Array<{ id: string; startPage: number }> = []
     const reads: string[] = []
@@ -967,6 +1225,24 @@ describe('reopened Source Document workspace', () => {
     expect(saved.refresh).toHaveBeenCalledTimes(2)
     expect(await screen.findByRole('button', { name: 'Pause extraction' })).toBeEnabled()
     expect(screen.queryByText('Saved advanced settings could not be read. Nothing was started.')).not.toBeInTheDocument()
+  })
+
+  it.each(['fields', 'reasoning'] as const)('shows both extraction models and refuses a changed %s destination at the click', async role => {
+    const initial = saved.state
+    if (initial.status !== 'ready') throw new Error('Fixture requires a ready method')
+    const extractionModels = { fields: 'fields-model', reasoning: 'reasoning-model' }
+    saved.state = { ...initial, config: { ...initial.config, extractionModels } }
+    try {
+      await renderReopened({ persistedExtraction: null })
+      const destinations = await screen.findByRole('group', { name: 'Model destinations' })
+      expect(destinations).toHaveTextContent('Field values: fields-model · Reasoning: reasoning-model')
+      saved.refresh.mockResolvedValueOnce({ config: { ...initial.config, extractionModels: { ...extractionModels, [role]: 'other' } } })
+      fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
+      expect(await screen.findByText('Check the updated extraction models and start again. Nothing was started.')).toBeVisible()
+      expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/api/extractions'))).toHaveLength(0)
+    } finally {
+      saved.state = initial
+    }
   })
 
   it('without a saved record scope the chat asks for it before any Run', async () => {
@@ -3714,12 +3990,15 @@ describe('an Extraction reopened on a superseded Source Representation', () => {
     expect(resultsRunActions()).toEqual([])
   })
 
-  it('hands a failed Extraction to Retry rather than a new run', async () => {
-    const attempt = attemptOn(earlierRepresentationId, { executionStatus: 'FAILED' })
+  it.each([false, true])('warns about the cost of retrying a failed extraction on its earlier source (same revision: %s)', async (sameRevision) => {
+    const attempt = attemptOn(earlierRepresentationId, {
+      executionStatus: 'FAILED', ...(sameRevision && { schemaRevisionId: currentSchema.schemaRevisionId }),
+    })
     stubWorkspace({}, 'FAILED')
     await renderView(pinnedView(attempt))
     expect(screen.queryByRole('button', { name: RUN_EXTRACTION })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Retry extraction' })).toBeEnabled()
+    expect(screen.getByText(sameRevision ? /Retrying may incur another charge/ : /Sending new requests may incur additional charges/)).toBeVisible()
     expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled()
   })
 
@@ -4135,9 +4414,8 @@ describe('Issue #491 hidden state recovery and self-healing sync in DocumentWork
     // Clicking Reload in tabBarSlot SchemaSaveStatus recovers from conflict
     fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
     await waitFor(() => expect(screen.queryByText('Not saved: the template changed elsewhere')).not.toBeInTheDocument())
-    const ready = await screen.findByRole('region', { name: 'Template ready' })
-    fireEvent.click(within(ready).getByRole('button', { name: /Continue/ }))
-    expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeEnabled()
+    expect(await screen.findByRole('button', { name: RUN_EXTRACTION })).toBeEnabled()
+    expect(screen.queryByRole('region', { name: 'Template ready' })).not.toBeInTheDocument()
   })
 
   it('self-heals on 409 invalid_extraction_pins and 422 invalid_batch_selection, and uses live extractableSchemaRevisionId for approval', async () => {
@@ -4238,8 +4516,8 @@ describe('Issue #491 hidden state recovery and self-healing sync in DocumentWork
     fireEvent.click(screen.getByRole('button', { name: /^Only this document/ }))
     expect(await screen.findByText('Template updated to the latest revision. Run again.')).toBeVisible()
     expect(refresh).toHaveBeenCalled()
-    const readyCard = await screen.findByRole('region', { name: 'Template ready' })
-    fireEvent.click(within(readyCard).getByRole('button', { name: /Continue/ }))
+    expect(await screen.findByRole('button', { name: /^Only this document/ })).toBeEnabled()
+    expect(screen.queryByRole('region', { name: 'Template ready' })).not.toBeInTheDocument()
 
     // 2. ApproveSchemaDialog uses live extractableSchemaRevisionId (rev2Id) over lagging summary.currentSchemaRevisionId (rev1Id)
     rerender(
@@ -4380,7 +4658,8 @@ describe('Issue #491 hidden state recovery and self-healing sync in DocumentWork
 })
 
 describe('Compare PDF evidence navigation', () => {
-  it('highlights Later source in PDF on the first click after viewing an Earlier source revision', async () => {
+  it.each([true, false])('highlights Later source in PDF on the first click after viewing an Earlier source revision (opened current reading: %s)', async (openedCurrent) => {
+    const earlierAnchor = openedCurrent ? 'earlier-anchor' : 'bundled-anchor'
     const earlierExtId = '51000000-0000-4000-8006-000000000010'
     const laterExtId = reopened.persistedExtraction!.extractionId
     const earlierDoc = {
@@ -4400,7 +4679,7 @@ describe('Compare PDF evidence navigation', () => {
       evidence_index: {
         anchors: [{
           kind: 'text',
-          anchor_id: 'earlier-anchor',
+          anchor_id: earlierAnchor,
           content_sha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
           preprocess_id: 'bundled-fixture',
           block_id: 'bundled-title',
@@ -4445,10 +4724,17 @@ describe('Compare PDF evidence navigation', () => {
       correctionCompatibility: 'compatible',
     })
 
+    const delayedLater = Promise.withResolvers<Response>()
+    let holdLater = false
+    let laterPending = false
     vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
       const url = String(input)
-      if (url.endsWith('/source') && !url.includes('/durable/')) return Promise.resolve(Response.json(parsedDocument))
-      if (url.endsWith('/markdown')) return Promise.resolve(new Response('# Beretning'))
+      if (url.endsWith('/source') && !url.includes('/durable/')) return Promise.resolve(Response.json(openedCurrent ? parsedDocument : earlierDoc))
+      if (url.endsWith('/markdown')) return Promise.resolve(new Response(openedCurrent ? '# Beretning' : '# Earlier'))
+      if (holdLater && url === `/api/extractions/${laterExtId}/durable/source`) {
+        laterPending = true
+        return delayedLater.promise
+      }
       if (url.endsWith('/history')) {
         return Promise.resolve(Response.json({
           truncated: false,
@@ -4502,7 +4788,7 @@ describe('Compare PDF evidence navigation', () => {
           coverage: null,
           schemaRevisionId: schemaRev.schemaRevisionId,
           schemaRevisions: [],
-          values: [makeValueFor('early', 'Old Elm', 'earlier-anchor')],
+          values: [makeValueFor('early', 'Old Elm', earlierAnchor)],
           total: 1,
           next: null,
         }))
@@ -4534,6 +4820,8 @@ describe('Compare PDF evidence navigation', () => {
     render(
       <DocumentWorkspace
         {...reopened}
+        sourceRepresentationCurrent={openedCurrent}
+        persistedExtraction={openedCurrent ? reopened.persistedExtraction : { ...reopened.persistedExtraction!, extractionId: earlierExtId }}
         sourceDocumentId={reopened.persistedExtraction!.sourceDocumentId}
         routedCompare={{ mode: 'runs', baselineExtractionId: earlierExtId, targetExtractionId: laterExtId }}
       />,
@@ -4554,9 +4842,22 @@ describe('Compare PDF evidence navigation', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Earlier source' }))
     await waitFor(() => expect(page2.querySelectorAll('.parsed-evidence-focus')).toHaveLength(1))
 
-    // A single click on Later source restores parsedDocument and highlights page 1 immediately
+    if (!openedCurrent) {
+      // The same anchor ID exists on both readings. A late response cannot undo another click.
+      holdLater = true
+      fireEvent.click(screen.getByRole('button', { name: 'Later source' }))
+      await waitFor(() => expect(laterPending).toBe(true))
+      holdLater = false
+      fireEvent.click(screen.getByRole('button', { name: 'Earlier source' }))
+      await act(async () => delayedLater.resolve(Response.json({ document: parsedDocument, markdown: '# Beretning' })))
+      expect(page1.querySelectorAll('.parsed-evidence-focus')).toHaveLength(0)
+      expect(page2.querySelectorAll('.parsed-evidence-focus')).toHaveLength(1)
+    }
     fireEvent.click(screen.getByRole('button', { name: 'Later source' }))
     await waitFor(() => expect(page1.querySelectorAll('.parsed-evidence-focus')).toHaveLength(1))
     expect(page2.querySelectorAll('.parsed-evidence-focus')).toHaveLength(0)
+    fireEvent.click(screen.getByRole('button', { name: 'Earlier source' }))
+    await waitFor(() => expect(page2.querySelectorAll('.parsed-evidence-focus')).toHaveLength(1))
+    expect(page1.querySelectorAll('.parsed-evidence-focus')).toHaveLength(0)
   })
 })

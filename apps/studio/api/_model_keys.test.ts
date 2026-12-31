@@ -9,8 +9,16 @@ import {
   withStepCancellation,
 } from './_model_keys.js'
 
-const stepStatus = vi.hoisted(() => ({ current: undefined as undefined | { cancelSignal: AbortSignal } }))
-vi.mock('@dbos-inc/dbos-sdk', () => ({ DBOS: { get stepStatus() { return stepStatus.current } } }))
+const stepStatus = vi.hoisted(() => ({
+  current: undefined as undefined | { cancelSignal: AbortSignal },
+  workflowID: undefined as string | undefined,
+  listWorkflows: vi.fn(),
+}))
+vi.mock('@dbos-inc/dbos-sdk', () => ({ DBOS: {
+  get stepStatus() { return stepStatus.current },
+  get workflowID() { return stepStatus.workflowID },
+  listWorkflows: stepStatus.listWorkflows,
+} }))
 
 const ACCOUNT = '10000000-0000-4000-8000-000000000001'
 const OTHER_ACCOUNT = '10000000-0000-4000-8000-000000000002'
@@ -35,6 +43,8 @@ afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
   stepStatus.current = undefined
+  stepStatus.workflowID = undefined
+  stepStatus.listWorkflows.mockReset()
 })
 
 describe('model key cache', () => {
@@ -221,6 +231,38 @@ describe('model key cache', () => {
     expect(byCancel.aborted).toBe(true)
     expect(byCancel.reason).toEqual(new Error('cancelled'))
     expect(other.signal.aborted).toBe(false)
+  })
+
+  it.each(['CANCELLED', 'SUCCESS', null])('does not release a late key for an inactive step (%s) before the next cancel poll', async status => {
+    const cache = createModelKeyCache()
+    stepStatus.current = { cancelSignal: new AbortController().signal }
+    stepStatus.workflowID = 'suggestion:test'
+    stepStatus.listWorkflows.mockResolvedValue(status ? [{ status }] : [])
+    const key = requireModelKey(cache, ACCOUNT, connection, undefined)
+    cache.put(ACCOUNT, ID, address, 'sk-test-late')
+    await expect(key).rejects.toMatchObject({ name: 'AbortError' })
+    expect(stepStatus.listWorkflows).toHaveBeenCalledWith({ workflowIDs: ['suggestion:test'], loadInput: false, loadOutput: false })
+    expect(stepStatus.current.cancelSignal.aborted).toBe(false)
+  })
+
+  it('rechecks the credential and the signal after the workflow read', async () => {
+    stepStatus.workflowID = 'suggestion:test'
+    for (const change of ['remove', 'replace', 'abort', 'none']) {
+      const cache = createModelKeyCache()
+      const controller = new AbortController()
+      stepStatus.current = { cancelSignal: controller.signal }
+      stepStatus.listWorkflows.mockImplementationOnce(async () => {
+        if (change === 'remove') cache.remove(ACCOUNT, ID)
+        if (change === 'replace') cache.put(ACCOUNT, ID, address, 'sk-test-replacement')
+        if (change === 'abort') controller.abort()
+        return [{ status: 'PENDING' }]
+      })
+      const key = requireModelKey(cache, ACCOUNT, connection, undefined)
+      cache.put(ACCOUNT, ID, address, 'sk-test-correct')
+      if (change === 'none') await expect(key).resolves.toBe('sk-test-correct')
+      else if (change === 'abort') await expect(key).rejects.toMatchObject({ name: 'AbortError' })
+      else await expect(key).rejects.toBeInstanceOf(ModelKeyRequiredError)
+    }
   })
 
   it("requireModelKey ends the wait when the step's cancel signal fires, and returns no key after it", async () => {

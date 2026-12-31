@@ -7,6 +7,8 @@ import {
   extractBatchErrorCode,
   useBatchApi,
   type BatchActionConfirmation,
+  type BatchApi,
+  type BatchExtractionRecipients,
   type OpenBatchExtractionResponse,
 } from '../batchApi'
 import { useDurableApi } from '../durableApi'
@@ -14,19 +16,19 @@ import type { SchemaRevision } from '../../shared/schemaRevision.contract'
 import { Button } from '../ui'
 import {
   BATCH_EXTRACTION_SELECTION_LIMIT,
-  batchExtractionProgress,
   reviewableMember,
   type BatchExtraction,
-  type LatestExtraction,
+  type CoveredSourceRevision,
 } from '../../shared/batchExtraction.contract'
 import { recordScopeOf, strategyOf } from 'extraction/schema'
 import type { ExtractionStrategy } from '../../shared/extraction.contract'
 import PlusIcon from '../PlusIcon'
-import { savedMethodFor, useSavedMethod } from '../savedMethod'
+import { savedMethodFor, useBatchDestinations, useSavedMethod } from '../savedMethod'
 import { SavedMethodSummary } from '../SavedMethodSummary'
 import { useNow } from './ingestionEstimate'
 import type { ProjectContext } from './transport'
 import { BatchPreparation, type PreparationKind } from './BatchPreparation'
+import { TemplateExit, useTemplateExit } from './templateExitGuard'
 import {
   BatchExtractionHistory,
   BatchExtractionMembers,
@@ -78,6 +80,62 @@ function stamp(value: string): string {
   })
 }
 
+/** Keep the routed batch (or both sides of a comparison) separate from the page cursor.
+ * A deep link must never cause the intervening history to be loaded or skipped. */
+async function readBatchWindow(
+  api: BatchApi,
+  projectContextId: string,
+  pages: number,
+  routed: readonly (string | null | undefined)[],
+  signal: AbortSignal,
+  reviewRevision?: string | null,
+) {
+  const listed = await api.listProjectExtractions(projectContextId, signal)
+  const batches = new Map(listed.batchExtractions.map(batch => [batch.batchExtractionId, batch]))
+  let page = listed.batchExtractions
+  for (let index = 1; index < pages && page.length === 50; index++) {
+    signal.throwIfAborted()
+    const beforeBatchExtractionId = page.at(-1)!.batchExtractionId
+    page = await api.readBatchHistory(projectContextId, { beforeBatchExtractionId }, signal)
+    for (const batch of page) batches.set(batch.batchExtractionId, batch)
+  }
+  const hasMore = page.length === 50
+  // Only an explicit Review in grid searches beyond the visible history.
+  // Keep the page cursor and the direct links independent of that search.
+  let reviewTarget: BatchExtraction | undefined
+  if (reviewRevision !== undefined) {
+    // Coverage has only one entry per PDF and revision. Overlapping batches
+    // can hide an earlier result, so prefer each member's own publication.
+    const displaced = new Set(listed.coveredSourceRevisions?.flatMap(pair =>
+      pair.schemaRevisionId === reviewRevision && pair.earlierResult ? [pair.earlierResult.extractionId] : []))
+    const needsReview = (batch: BatchExtraction) => !batchRunning(batch) && batch.members.some(member =>
+      reviewableMember(member) && !(member.resultReviewed ?? member.currentReview) &&
+      (!reviewRevision || (member.resultSchemaRevisionId
+        ? member.resultSchemaRevisionId === reviewRevision
+        : batch.schemaRevisionId === reviewRevision && !displaced.has(member.extractionId))))
+    reviewTarget = [...batches.values()].find(needsReview)
+    const visited = new Set<string>()
+    while (!reviewTarget && page.length === 50) {
+      signal.throwIfAborted()
+      const beforeBatchExtractionId = page.at(-1)!.batchExtractionId
+      if (visited.has(beforeBatchExtractionId)) break
+      visited.add(beforeBatchExtractionId)
+      page = await api.readBatchHistory(projectContextId, { beforeBatchExtractionId }, signal)
+      reviewTarget = page.find(needsReview)
+    }
+  }
+  if (hasMore) {
+    await Promise.all([...new Set(routed)].map(async batchExtractionId => {
+      if (!batchExtractionId || batches.has(batchExtractionId)) return
+      signal.throwIfAborted()
+      const [batch] = await api.readBatchHistory(projectContextId, { batchExtractionId }, signal)
+      if (batch?.projectContextId === projectContextId && batch.batchExtractionId === batchExtractionId)
+        batches.set(batchExtractionId, batch)
+    }))
+  }
+  return { ...listed, batchExtractions: [...batches.values()], hasMore, reviewRevision, reviewTarget }
+}
+
 function batchRunning(batch: BatchExtraction): boolean {
   return batch.executionStatus === 'QUEUED' || batch.executionStatus === 'RUNNING'
 }
@@ -118,6 +176,7 @@ export default function BatchExtractionsPanel({
   onSelectTemplate,
   onNavigate,
   onProgressChange,
+  extractionRecipients,
   onConfirmBatchAction,
   onResumeBatch,
   canResumeBatch,
@@ -146,6 +205,7 @@ export default function BatchExtractionsPanel({
   onGuidedRequestHandled?: () => void
   onNavigate: (route: NavigableRoute, replace?: boolean) => void
   onProgressChange?: () => void
+  extractionRecipients?: BatchExtractionRecipients
   /** Optional batch-level confirmation / consent gate (Desktop uses this for open, Run again, and batch Resume). */
   onConfirmBatchAction?: (action: BatchActionConfirmation) => Promise<boolean>
   /** Optional batch-level resume handler (Desktop paused/interrupted batch members). */
@@ -185,13 +245,25 @@ export default function BatchExtractionsPanel({
     failure: null,
   })
   const [reload, setReload] = useState(0)
-  const [latest, setLatest] = useState<readonly LatestExtraction[]>([])
+  const [pages, setPages] = useState(1)
+  const [guidedGrid, setGuidedGrid] = useState<{ batchId: string; revision: string } | null>(null)
+  const reviewRevision = guidedRequest === 'review' ? summary?.currentSchemaRevisionId ?? null : undefined
+  const [windowRead, setWindowRead] = useState<{
+    pages: number; hasMore: boolean; routeKey: string; reviewRevision?: string | null; reviewTarget?: BatchExtraction
+  }>({ pages: 0, hasMore: false, routeKey: '' })
+  const baselineId = openBatchCompare?.baselineBatchId
+  const targetId = openBatchCompare?.targetBatchId
+  const routeKey = JSON.stringify([openBatchExtractionId, baselineId, targetId])
+  const [coverage, setCoverage] = useState<readonly CoveredSourceRevision[]>([])
   const [newest, setNewest] = useState<ReadonlySet<string> | null>(null)
+  const templateExit = useTemplateExit()
   const showHistory = useCallback(() => {
+    if (!templateExit.canLeave()) return
     setPreparing(null)
     onNavigate({ kind: 'project', projectContextId, tab: 'extractions' })
-  }, [onNavigate, projectContextId])
+  }, [templateExit, onNavigate, projectContextId])
   const startPreparing = (kind: PreparationKind, schemaRevisionId: string | null, selected: readonly string[]) => {
+    if (!templateExit.canLeave()) return
     setRunFailure(null)
     setRunFailureCode(null)
     setMethodConflict(null)
@@ -205,7 +277,8 @@ export default function BatchExtractionsPanel({
   const lastProgressRef = useRef<string | null>(null)
   const progress = batches.value && JSON.stringify(batches.value.map(batch => [
     batch.batchExtractionId, batch.executionStatus,
-    batch.members.map(member => [member.extractionId, member.executionStatus, member.completed, member.currentReview]),
+    batch.members.map(member => [member.extractionId, member.executionStatus, member.completed, member.currentReview,
+      member.resultSchemaRevisionId, member.resultReviewed]),
   ]))
   useEffect(() => {
     if (progress === null) return
@@ -219,6 +292,7 @@ export default function BatchExtractionsPanel({
   const opening = useRef(false)
   // The account's saved method: a start submits what it saw, and admission refuses it if an Apply changed it since.
   const saved = useSavedMethod()
+  const destinations = useBatchDestinations(saved.state, extractionRecipients)
   const [runFailure, setRunFailure] = useState<string | null>(null)
   const [stoppingBatch, setStoppingBatch] = useState(false)
   const [resumingBatch, setResumingBatch] = useState(false)
@@ -311,14 +385,25 @@ export default function BatchExtractionsPanel({
     const requestGeneration = ++historyGeneration.current
     pendingRefresh.current = true
     // Newer runs are offered for comparison without changing this batch’s review targets.
-    void batchApi.listProjectExtractions(projectContextId, controller.signal).then(
+    void readBatchWindow(batchApi, projectContextId, pages, [openBatchExtractionId, baselineId, targetId], controller.signal, reviewRevision).then(
       (listed) => {
         if (
           !controller.signal.aborted &&
           requestGeneration === historyGeneration.current
         ) {
           setBatches({ value: listed.batchExtractions, failure: null })
-          setLatest(listed.latestExtractions)
+          if (reviewRevision !== undefined) {
+            setGuidedGrid(reviewRevision && listed.reviewTarget
+              ? { batchId: listed.reviewTarget.batchExtractionId, revision: reviewRevision } : null)
+          }
+          setWindowRead({ pages, hasMore: listed.hasMore, routeKey, reviewRevision, reviewTarget: listed.reviewTarget })
+          // Older servers only expose the current page and latest results.
+          setCoverage(listed.coveredSourceRevisions ?? [
+            ...listed.latestExtractions.filter(run => run.completed || run.review),
+            ...listed.batchExtractions.flatMap(batch => batch.members
+              .filter(member => member.currentReview || (member.completed && !member.inputsRevised))
+              .map(member => ({ ...member, schemaRevisionId: member.currentReview?.schemaRevisionId ?? batch.schemaRevisionId }))),
+          ])
           setNewest(new Set(listed.newestExtractionIds))
         }
       },
@@ -334,10 +419,10 @@ export default function BatchExtractionsPanel({
         })
       },
     ).finally(() => {
-      pendingRefresh.current = false
+      if (!controller.signal.aborted) pendingRefresh.current = false
     })
     return () => controller.abort()
-  }, [batchApi, projectContextId, reload])
+  }, [batchApi, projectContextId, reload, pages, routeKey, openBatchExtractionId, baselineId, targetId, reviewRevision])
 
   const working = batches.value?.some(batchRunning) ?? false
   const hasLiveEstimate =
@@ -377,6 +462,12 @@ export default function BatchExtractionsPanel({
       (batch) => batch.batchExtractionId === openBatchExtractionId,
     ) ?? null
   const onBatchScreen = screen === 'members' || screen === 'grid'
+  // Guided bulk actions apply only to results of the requested revision.
+  // Opening the batch manually still gives access to all its members.
+  const gridBatch = openBatch && guidedGrid?.batchId === openBatch.batchExtractionId
+    ? { ...openBatch, members: openBatch.members.filter(member =>
+        (member.resultSchemaRevisionId ?? openBatch.schemaRevisionId) === guidedGrid.revision) }
+    : openBatch
   const currentSources = new Map(sourceDocuments.map(doc => [doc.sourceDocumentId, doc.sourceRepresentationRevisionId]))
   const changedReading = (member: { sourceDocumentId: string; sourceRepresentationRevisionId: string }) => {
     const current = currentSources.get(member.sourceDocumentId)
@@ -384,6 +475,13 @@ export default function BatchExtractionsPanel({
   }
   const changedNames = onBatchScreen && openBatch
     ? openBatch.members.filter(changedReading).map(member => documentName(member.sourceDocumentId))
+    : []
+  const earlierResults = coverage.flatMap(pair =>
+    pair.schemaRevisionId === summary?.currentSchemaRevisionId && currentSources.has(pair.sourceDocumentId)
+      && !changedReading(pair) && pair.earlierResult && !pair.earlierResult.reviewed
+      ? [{ sourceDocumentId: pair.sourceDocumentId, ...pair.earlierResult }] : [])
+  const revisedNames = onBatchScreen && openBatch
+    ? openBatch.members.filter(member => member.inputsRevised).map(member => documentName(member.sourceDocumentId))
     : []
   const pinnedExtractionSchemaId = onBatchScreen
     ? (openBatch?.extractionSchemaId ?? null)
@@ -536,6 +634,7 @@ export default function BatchExtractionsPanel({
    */
   const runOpenBatchAgain = async (batch: BatchExtraction) => {
     if (opening.current || saved.state.status !== 'ready') return
+    const checkDestinations = destinations.pin()
     // A fresh run of the stored selection: its strategy, with today's saved method.
     const method = savedMethodFor(saved.state, batch.strategy)
     const sourceIds = batch.members.map((member) => member.sourceDocumentId)
@@ -558,6 +657,8 @@ export default function BatchExtractionsPanel({
         })
         if (!confirmed) return
       }
+      if (shown.current !== from) return
+      checkDestinations()
       const opened = await batchApi.openBatchExtraction({
         projectContextId,
         schemaRevisionId: batch.schemaRevisionId,
@@ -621,7 +722,9 @@ export default function BatchExtractionsPanel({
   const openBatchHasSuccessfulResult = openBatch?.members.some(reviewableMember) ?? false
   // Both screens depend on the list read: a routed Batch Extraction is reached
   // before it has been read, and until then the batch is unknown, not missing.
-  const batchesUnread = reading(batches) ? (
+  const waitingForRoute = !batches.failure && windowRead.routeKey !== routeKey &&
+    [openBatchExtractionId, baselineId, targetId].some(id => id && !batchList.some(batch => batch.batchExtractionId === id))
+  const batchesUnread = reading(batches) || waitingForRoute ? (
     <p className="py-6 text-center text-xs text-ink-muted" aria-busy="true">
       Loading Batch Extractions…
     </p>
@@ -659,12 +762,8 @@ export default function BatchExtractionsPanel({
 
   // The approved revision's batch ticks the documents it has no result for yet: completed or reviewed ones keep theirs.
   const prepareCollectionRun = (revisionId: string) => {
-    const covered = new Set((batches.value ?? []).filter((batch) => batch.schemaRevisionId === revisionId)
-      .flatMap((batch) => batch.members.filter((member) => !changedReading(member) && (member.completed || member.currentReview))
-        .map((member) => member.sourceDocumentId)))
-    for (const run of latest) {
-      if (run.schemaRevisionId === revisionId && !changedReading(run) && (run.completed || run.review)) covered.add(run.sourceDocumentId)
-    }
+    const covered = new Set(coverage.filter(run => run.schemaRevisionId === revisionId && !changedReading(run))
+      .map(run => run.sourceDocumentId))
     const left = guidedBatchSourceIds
       ? guidedBatchSourceIds.filter(id => currentSources.has(id))
       : sourceDocumentIds.filter((id) => !covered.has(id))
@@ -682,6 +781,7 @@ export default function BatchExtractionsPanel({
     if (handledGuidedRequest.current === guidedRequest) return
     // The batch ticks the documents left, so it waits for the batches too.
     if (guidedRequest === 'pilot' ? !hasSourceDocuments : !batchesRead || (guidedRequest === 'batch' && !hasSourceDocuments)) return
+    if (guidedRequest === 'review' && windowRead.reviewRevision !== reviewRevision) return
     handledGuidedRequest.current = guidedRequest
     onGuidedRequestHandled?.()
     const revisionId = summary?.currentSchemaRevisionId ?? null
@@ -690,17 +790,13 @@ export default function BatchExtractionsPanel({
     else if (guidedRequest === 'batch') {
       if (revisionId) prepareCollectionRun(revisionId)
     } else {
-      const unreviewed = (batches.value ?? [])
-        .toSorted(newestBatchFirst)
-        .find(batch => (!revisionId || batch.schemaRevisionId === revisionId)
-          && !batchRunning(batch) && batchExtractionProgress(batch).needsReview > 0)
-      if (unreviewed) reviewBatch(unreviewed)
+      if (windowRead.reviewTarget) reviewBatch(windowRead.reviewTarget)
       // eslint-disable-next-line react-hooks/set-state-in-effect
       else showHistory()
     }
     // Only a new request, or the data it waits for arriving, should act.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [guidedRequest, hasSourceDocuments, batchesRead])
+  }, [guidedRequest, hasSourceDocuments, batchesRead, reviewRevision, windowRead])
 
   return (
     <div
@@ -796,6 +892,16 @@ export default function BatchExtractionsPanel({
           )}
         </div>
       )}
+      {revisedNames.length > 0 && (
+        <p role="status" className="mb-3 text-xs leading-snug text-ink-muted [overflow-wrap:anywhere]">
+          Inputs changed for {revisedNames.join(', ')} after this batch started. Saved values may come from different templates or models.
+        </p>
+      )}
+      {screen === 'grid' && openBatch && gridBatch && gridBatch.members.length < openBatch.members.length && (
+        <p role="status" className="mb-3 text-xs leading-snug text-ink-muted">
+          Showing only results for the selected template revision. Choose Back to documents, then Review in grid to see all members.
+        </p>
+      )}
       {openBatch && changedNames.length > 0 && (
         <p role="status" className="mb-3 text-xs leading-snug text-ink-muted [overflow-wrap:anywhere]">
           This batch uses earlier PDF readings for {changedNames.join(', ')}.{' '}
@@ -808,6 +914,24 @@ export default function BatchExtractionsPanel({
         </p>
       )}
 
+      {screen === 'history' && !batchesUnread && earlierResults.length > 0 && (
+        <section className="mb-3 space-y-2 text-xs" aria-label="Earlier results to review">
+          <p>These extractions now use a different template revision. Open the document and choose the indicated result in History under Intermediate results.</p>
+          {earlierResults.map(({ sourceDocumentId, extractionId, snapshotVersion }) => (
+            <Button key={extractionId} size="sm" variant="secondary"
+              onClick={() => onNavigate({ kind: 'document', projectContextId, sourceDocumentId, extractionId })}>
+              Open {documentName(sourceDocumentId)} · Results {snapshotVersion}
+            </Button>
+          ))}
+        </section>
+      )}
+      {(screen === 'history' || screen === 'compare') && !batchesUnread && windowRead.hasMore && (
+        <div className="mb-3">
+          <Button size="sm" variant="secondary" disabled={windowRead.pages < pages} onClick={() => setPages(value => value + 1)}>
+            {windowRead.pages < pages ? 'Loading older batches…' : 'Show older batches'}
+          </Button>
+        </div>
+      )}
       <div className="min-h-[430px]">
         {screen === 'history' ? (
           batchesUnread ? (
@@ -816,24 +940,27 @@ export default function BatchExtractionsPanel({
             <BatchExtractionHistory batches={batchList} now={now} onOpen={openMembers} />
           )
         ) : preparing ? (
-          <BatchPreparation
-            key={preparing.session}
-            projectContextId={projectContextId}
-            sourceDocuments={sourceDocuments}
-            batches={batchList}
-            kind={preparing.kind}
-            initialSchemaRevisionId={preparing.schemaRevisionId}
-            activeTemplateId={activeTemplateId}
-            onSelectTemplate={onSelectTemplate}
-            initialSelection={preparing.selected}
-            saved={saved}
-            onCancel={showHistory}
-            onOpened={(opened, selectionChanged) => {
-              if (selectionChanged) recordBatch(opened.batchExtraction)
-              else acceptOpenedBatch(preparing.session, opened)
-            }}
-            onConfirmBatchAction={confirmBatchAction}
-          />
+          <TemplateExit.Provider value={templateExit}>
+            <BatchPreparation
+              key={preparing.session}
+              projectContextId={projectContextId}
+              sourceDocuments={sourceDocuments}
+              batches={batchList}
+              kind={preparing.kind}
+              initialSchemaRevisionId={preparing.schemaRevisionId}
+              activeTemplateId={activeTemplateId}
+              onSelectTemplate={onSelectTemplate}
+              initialSelection={preparing.selected}
+              saved={saved}
+              extractionRecipients={extractionRecipients}
+              onCancel={showHistory}
+              onOpened={(opened, selectionChanged) => {
+                if (selectionChanged) recordBatch(opened.batchExtraction)
+                else acceptOpenedBatch(preparing.session, opened)
+              }}
+              onConfirmBatchAction={confirmBatchAction}
+            />
+          </TemplateExit.Provider>
         ) : screen === 'compare' && openBatchCompare ? (
           batchesUnread ? (
             batchesUnread
@@ -896,10 +1023,10 @@ export default function BatchExtractionsPanel({
           <p className="py-6 text-center text-xs text-ink-muted">
             That Batch Extraction is no longer listed.
           </p>
-        ) : screen === 'grid' ? (
+        ) : screen === 'grid' && gridBatch ? (
           <BatchReviewGrid
             key={openBatch.batchExtractionId}
-            batch={openBatch}
+            batch={gridBatch}
             schemaNodes={currentPinnedBatchSchema?.schemaNodes ?? []}
             documentName={documentName}
             onBack={() => onNavigate({ kind: 'project', projectContextId, tab: 'extractions', batchExtractionId: openBatch.batchExtractionId })}
@@ -934,9 +1061,9 @@ export default function BatchExtractionsPanel({
             }
             opening={openingBatch}
             canRunAgain={saved.state.status === 'ready'}
-            runAgainRefusal={runAgainRefusal}
+            runAgainRefusal={runAgainRefusal ?? destinations.unavailableReason ?? null}
             runAgainMethod={
-              <SavedMethodSummary saved={saved.state} conflict={methodConflict}
+              <SavedMethodSummary saved={saved.state} conflict={methodConflict} recipients={destinations.label}
                 method={saved.state.status === 'ready' ? savedMethodFor(saved.state, openBatch.strategy) : null}
                 onRefresh={() => { setMethodConflict(null); void saved.refresh() }} />
             }
@@ -955,9 +1082,10 @@ export default function BatchExtractionsPanel({
                 : undefined
             }
             resuming={resumingBatch}
-            onOpenGridReview={() =>
-              onNavigate({ kind: 'project', projectContextId, tab: 'extractions', batchExtractionId: openBatch.batchExtractionId, view: 'grid' })
-            }
+            onOpenGridReview={() => {
+              setGuidedGrid(null)
+              reviewBatch(openBatch)
+            }}
             onOpenMember={(sourceDocumentId, extractionId) =>
               onNavigate({
                 kind: 'document',

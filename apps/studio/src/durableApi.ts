@@ -156,6 +156,7 @@ export type DurableApi = {
     extractionSchemaId: string,
     limit?: number,
     signal?: AbortSignal,
+    beforeRevisionNumber?: number,
   ) => Promise<SchemaRevisionSummary[]>
   getSchemaRevision: (
     projectContextId: string,
@@ -320,8 +321,11 @@ export const defaultHttpDurableApi: DurableApi = {
     assertDefaultDurableApiAllowed()
     return signal === undefined ? studioApi.readExtractionModels() : studioApi.readExtractionModels(signal)
   },
-  listSchemaRevisions(projectContextId, extractionSchemaId, limit, signal) {
+  listSchemaRevisions(projectContextId, extractionSchemaId, limit, signal, beforeRevisionNumber) {
     assertDefaultDurableApiAllowed()
+    if (beforeRevisionNumber !== undefined) {
+      return schemaRevisionsHttp.listSchemaRevisions(projectContextId, extractionSchemaId, limit, signal, beforeRevisionNumber)
+    }
     if (signal !== undefined) {
       return schemaRevisionsHttp.listSchemaRevisions(projectContextId, extractionSchemaId, limit, signal)
     }

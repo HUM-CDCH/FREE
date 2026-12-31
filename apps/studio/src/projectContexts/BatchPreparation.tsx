@@ -8,6 +8,7 @@ import {
   type BatchExtractionEstimateResponse,
 } from '../../shared/batchExtraction.contract'
 import type { BatchSchemaSuggestion } from '../../shared/batchSchemaSuggestion.contract'
+import { chatRecipients } from '../../shared/modelConfig.contract'
 import type { ExtractionStrategy } from '../../shared/extraction.contract'
 import type { SchemaRevision } from '../../shared/schemaRevision.contract'
 import {
@@ -16,13 +17,14 @@ import {
   useBatchApi,
   type BatchActionConfirmation,
   type BatchApi,
+  type BatchExtractionRecipients,
   type ExtractionSchemaListItem,
   type OpenBatchExtractionResponse,
 } from '../batchApi'
 import { DESKTOP_HTTP_FORBIDDEN_ERROR, useDurableApi } from '../durableApi'
 import { requestModelKeyResend } from '../auth/authenticatedFetch'
 import { SavedMethodSummary } from '../SavedMethodSummary'
-import { savedMethodFor, type useSavedMethod } from '../savedMethod'
+import { savedMethodFor, useBatchDestinations, type useSavedMethod } from '../savedMethod'
 import SchemaPanel from '../SchemaPanel'
 import SchemaConversation from '../SchemaConversation'
 import { useSchemaChat, type SchemaChatTransport } from '../useSchemaChat'
@@ -34,6 +36,7 @@ import {
 import { ProjectContextsContext } from './useProjectContexts'
 import { sourceCoverageNotice, UNCOMBINED_NOTICE } from '../sourceCoverageNotice'
 import { Button } from '../ui'
+import { TemplateExitWarning } from './TemplateExit'
 import { useDurableCurrentSchemaRevision } from '../useCurrentSchemaRevision'
 import { preStartEstimateLabel } from './ingestionEstimate'
 
@@ -41,6 +44,11 @@ export type PreparationKind = 'pilot' | 'batch' | 'custom'
 type SourceDocument = { sourceDocumentId: string; sourceRepresentationRevisionId?: string; name: string; pageCount: number | null }
 type SavedMethod = ReturnType<typeof useSavedMethod>
 type OpenedBatch = OpenBatchExtractionResponse
+
+function batchRecipients(batchApi: BatchApi, { state }: SavedMethod) {
+  if (batchApi.getChatRecipients) return batchApi.getChatRecipients()
+  return state.status === 'ready' ? chatRecipients(state.config, state.deployment) : null
+}
 type ExtractionSchemas = ExtractionSchemaListItem[]
 
 const NOOP_SUBSCRIBE_SYNC = () => () => {}
@@ -64,8 +72,8 @@ function createFailClosedSchemaPersistence(
     initialize: () => Promise.reject(new Error(DESKTOP_HTTP_FORBIDDEN_ERROR)),
     reconcileInitialization: () => Promise.reject(new Error(DESKTOP_HTTP_FORBIDDEN_ERROR)),
     fetchCurrent: () => Promise.reject(new Error(DESKTOP_HTTP_FORBIDDEN_ERROR)),
-    listRevisions: (extractionSchemaId, limit, signal) =>
-      durableApi.listSchemaRevisions(projectContextId, extractionSchemaId, limit, signal),
+    listRevisions: (extractionSchemaId, limit, signal, before) =>
+      durableApi.listSchemaRevisions(projectContextId, extractionSchemaId, limit, signal, before),
     getRevision: (extractionSchemaId, schemaRevisionId, signal) =>
       durableApi.getSchemaRevision(projectContextId, extractionSchemaId, schemaRevisionId, signal),
   })
@@ -140,6 +148,7 @@ export function BatchPreparation({
   onSelectTemplate,
   initialSelection,
   saved,
+  extractionRecipients,
   onCancel,
   onOpened,
   onConfirmBatchAction,
@@ -154,6 +163,7 @@ export function BatchPreparation({
   onSelectTemplate?: (id: string) => void
   initialSelection: readonly string[]
   saved: SavedMethod
+  extractionRecipients?: BatchExtractionRecipients
   onCancel(): void
   onOpened(opened: OpenedBatch, selectionChanged: boolean): void
   onConfirmBatchAction?: (action: BatchActionConfirmation) => Promise<boolean>
@@ -296,15 +306,15 @@ export function BatchPreparation({
     document.name.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase()))
   const allSelected = sourceDocuments.length > 0 && sourceDocuments.every((document) => selected.has(document.sourceDocumentId))
 
-  const templateSelect = (
+  const templateSelect = (blocked = false) => (
     <label className="text-[11px] font-semibold text-ink-muted">
       Extraction Template
       <select
         className={`${control} mt-1 block w-full font-normal`}
         value={templateId}
         // The workflow's pilot and batch run its Current Schema Revision; another schema is a custom run.
-        disabled={schemas.value === null || (guided && templateId !== '')}
-        onChange={(event) => chooseTemplate(event.target.value)}
+        disabled={blocked || schemas.value === null || (guided && templateId !== '')}
+        onChange={(event) => { if (!blocked) chooseTemplate(event.target.value) }}
       >
         {schemas.value ? (
           <>
@@ -433,14 +443,17 @@ export function BatchPreparation({
           name={chosenSchema.name}
           selected={selected}
           saved={saved}
+          extractionRecipients={extractionRecipients}
           templateSelect={templateSelect}
-          provenance={suggestionsEnabled && savedFrom && (
+          provenance={blocked => suggestionsEnabled && savedFrom && (
             <SuggestionStatus
+              saved={saved}
               suggestion={savedFrom}
               suggestions={suggestions}
               documentName={documentName}
               // Suggesting again re-reads the same Source Documents; its result is saved as another template, and this
               // one stays the researcher's.
+              suggestAgainDisabled={blocked}
               onSuggestAgain={!currentSuggestion(savedFrom) ? undefined : () => {
                 setSelected(new Set(savedFrom.sources.map((source) => source.sourceDocumentId)))
                 setTemplateId(SUGGEST)
@@ -454,7 +467,7 @@ export function BatchPreparation({
       ) : (
         <>
           <div className="mb-5 grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {templateSelect}
+            {templateSelect()}
             <StrategySelect strategy={null} disabled />
           </div>
           {suggestionsEnabled && templateId === SUGGEST && (
@@ -469,11 +482,12 @@ export function BatchPreparation({
                 </div>
               )}
               <SuggestionStatus
+                saved={saved}
                 suggestion={suggestion}
                 suggestions={suggestions}
                 documentName={documentName}
-                onRequest={selected.size === 0 || overSelectionLimit ? undefined : async () => {
-                  suggestions.record(await batchApi.createSchemaSuggestion(projectContextId, [...selected]))
+                onRequest={selected.size === 0 || overSelectionLimit ? undefined : async (expectedModels) => {
+                  suggestions.record(await batchApi.createSchemaSuggestion(projectContextId, [...selected], expectedModels))
                 }}
               />
             </section>
@@ -574,23 +588,39 @@ function suggestionFailureText(failure: { code: string; message: string }): stri
  * saving is idempotent, so another tab or a reload saves the same one.
  */
 function SuggestionStatus({
+  saved,
   suggestion,
   suggestions,
   documentName,
   onRequest,
   onSuggestAgain,
+  suggestAgainDisabled,
 }: {
+  saved: SavedMethod
   suggestion: BatchSchemaSuggestion | null
   suggestions: Suggestions
   documentName(sourceDocumentId: string): string | undefined
-  onRequest?: () => Promise<void>
+  onRequest?: (expectedModels: string) => Promise<void>
   onSuggestAgain?: () => void
+  suggestAgainDisabled?: boolean
 }) {
   const batchApi = useBatchApi()
   const mounted = useMounted()
   const [busy, setBusy] = useState<'requesting' | 'stopping' | 'retrying' | 'saving' | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const { projectContextId, record } = suggestions
+  const recipients = batchRecipients(batchApi, saved)
+  const expectedModels = recipients?.template ? recipients.binding : null
+  const destination = (
+    <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-muted [overflow-wrap:anywhere]">
+      <span>Template · {recipients?.template ?? 'Choose a Template model in Settings.'}</span>
+      {(!expectedModels || suggestion?.failure?.code === 'model_changed') && (
+        <Button size="sm" variant="secondary" disabled={saved.state.status === 'loading'} onClick={() => void saved.refresh()}>
+          Refresh models
+        </Button>
+      )}
+    </div>
+  )
   const act = useCallback(async (step: NonNullable<typeof busy>, work: () => Promise<void>, fallback: string) => {
     setBusy(step)
     setFailure(null)
@@ -619,10 +649,16 @@ function SuggestionStatus({
     save()
   }, [save, saveKey, unsaved])
 
+  // A retry can return after another edit has opened or a different template was selected.
+  const maySwitch = useRef(false)
+  useLayoutEffect(() => {
+    maySwitch.current = !suggestAgainDisabled
+    return () => { maySwitch.current = false }
+  }, [suggestAgainDisabled])
   // `then` follows the recorded response, so what it shows already reads the new attempt.
-  const retry = (then?: () => void) => suggestion && void act('retrying', async () => {
-    record(await batchApi.retrySchemaSuggestion(projectContextId, suggestion.batchSchemaSuggestionId, suggestion.attempt))
-    then?.()
+  const retry = (then?: () => void) => suggestion && expectedModels && void act('retrying', async () => {
+    record(await batchApi.retrySchemaSuggestion(projectContextId, suggestion.batchSchemaSuggestionId, suggestion.attempt, expectedModels))
+    if (maySwitch.current) then?.()
   }, 'The suggestion could not be regenerated.')
   const notices = suggestion?.phase === 'READY' || suggestion?.phase === 'HETEROGENEOUS'
     ? (suggestion.sourceCoverage ?? []).flatMap(({ sourceDocumentId, sourceCoverage, combined }) => {
@@ -636,8 +672,9 @@ function SuggestionStatus({
   if (suggestion === null)
     return (
       <div className="space-y-2">
-        <Button size="sm" disabled={!onRequest || busy !== null}
-          onClick={() => onRequest && void act('requesting', onRequest, 'Common fields could not be suggested.')}>
+        {destination}
+        <Button size="sm" disabled={!onRequest || !expectedModels || busy !== null}
+          onClick={() => onRequest && expectedModels && void act('requesting', () => onRequest(expectedModels), 'Common fields could not be suggested.')}>
           Suggest common fields
         </Button>
         {(failure || suggestions.failure) && (
@@ -661,11 +698,12 @@ function SuggestionStatus({
         </div>
       )}
       {busy === 'saving' && <p className="text-xs text-ink-muted" aria-busy="true">Saving the suggested fields…</p>}
+      {!working && (onSuggestAgain || suggestion.executionStatus === 'FAILED') && destination}
       {shownFailure && (
         <div className="flex flex-wrap items-center gap-2">
           <p className="min-w-0 text-[11px] text-danger [overflow-wrap:anywhere]" role="alert">{shownFailure}</p>
           {busy === null && (suggestion.executionStatus === 'FAILED' || unsaved) && (
-            <Button size="sm" disabled={suggestion.sources.length === 0 && !unsaved}
+            <Button size="sm" disabled={!(unsaved && !suggestion.failure) && (!expectedModels || suggestion.sources.length === 0)}
               onClick={unsaved && !suggestion.failure ? save : () => retry()}>
               Try again
             </Button>
@@ -681,7 +719,7 @@ function SuggestionStatus({
         </p>
       )}
       {onSuggestAgain && !working && suggestion.sources.length > 0 && (
-        <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => retry(onSuggestAgain)}>
+        <Button size="sm" variant="secondary" disabled={suggestAgainDisabled || !expectedModels || busy !== null} onClick={() => retry(onSuggestAgain)}>
           Suggest again from these Source Documents
         </Button>
       )}
@@ -752,6 +790,7 @@ function PreparedTemplate({
   name,
   selected,
   saved,
+  extractionRecipients,
   templateSelect,
   provenance,
   onRefreshSchemas,
@@ -764,8 +803,9 @@ function PreparedTemplate({
   name: string
   selected: ReadonlySet<string>
   saved: SavedMethod
-  templateSelect: ReactNode
-  provenance: ReactNode
+  extractionRecipients?: BatchExtractionRecipients
+  templateSelect: (blocked: boolean) => ReactNode
+  provenance: (blocked: boolean) => ReactNode
   onRefreshSchemas(): void
   onOpened(opened: OpenedBatch, selectionChanged: boolean): void
   onConfirmBatchAction?: (action: BatchActionConfirmation) => Promise<boolean>
@@ -795,13 +835,12 @@ function PreparedTemplate({
           }
         : {}),
   })
+  const recipients = batchRecipients(batchApi, saved)
   const chat = useSchemaChat({
     schema,
-    ...(batchApi.schemaChatTransport
-      ? { transport: batchApi.schemaChatTransport }
-      : isCustomBatchApi
-        ? { transport: FAIL_CLOSED_CHAT_TRANSPORT }
-        : {}),
+    ...(isCustomBatchApi || !recipients?.assistant
+      ? { transport: (recipients?.assistant && batchApi.schemaChatTransport?.(recipients.binding)) || FAIL_CLOSED_CHAT_TRANSPORT }
+      : { expectedModels: recipients.binding }),
   })
   const snap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const [opening, setOpening] = useState(false)
@@ -809,6 +848,7 @@ function PreparedTemplate({
   // A confirmation applies only to the selection and template shown at the
   // click. A switch, even away and back, ends that confirmation.
   const admissionScope = useRef(0)
+  const destinations = useBatchDestinations(saved.state, extractionRecipients)
   useLayoutEffect(() => {
     return () => { admissionScope.current += 1 }
   }, [templateChanged, selected])
@@ -821,6 +861,9 @@ function PreparedTemplate({
   const acknowledged = snap.save?.acknowledged ?? revision
   // Saves append revisions, which start unstabilised: only a clean saved state carries an approval.
   const savedClean = (snap.save?.status ?? 'saved') === 'saved'
+  // Changing the preparation's own selection unmounts the editor. Its open form
+  // and a failed save can only be resolved while this controller is still here.
+  const switchBlocked = !!snap.useBlockedReason || !savedClean || chat.loading || opening
   const unchanged = acknowledged.schemaRevisionId === revision.schemaRevisionId && savedClean
   const stabilisedAt = savedClean
     ? (acknowledged.stabilisedAt ?? (unchanged ? revision.stabilisedAt : null))
@@ -890,7 +933,7 @@ function PreparedTemplate({
               // Run waits for the editor's save; a failed or conflicting one blocks it until the editor recovers.
               : saveStatus === 'error' || saveStatus === 'conflict'
                 ? (runBlocker?.message ?? 'The template has unsaved changes: resolve them above first.')
-                : null)
+                : destinations.unavailableReason ?? null)
 
   const reloadLatestTemplate = async () => {
     if (reloadingTemplate) return
@@ -914,6 +957,7 @@ function PreparedTemplate({
 
   const run = async () => {
     if (openingRef.current || templateChanged || saved.state.status !== 'ready') return
+    const checkDestinations = destinations.pin()
     const scope = admissionScope.current
     const stillHere = () => mounted.current && admissionScope.current === scope
     const savedState = saved.state
@@ -924,6 +968,7 @@ function PreparedTemplate({
     try {
       const admitted = await schema.prepareUse()
       if (!stillHere()) return
+      checkDestinations()
       // The saved revision's own scope decides what runs; admission refuses any other.
       if (admitted.recordScope === null) throw new Error(`${CHOOSE_RECORD_SCOPE} before running.`)
       const runStrategy = strategyOf(admitted.recordScope)
@@ -941,6 +986,7 @@ function PreparedTemplate({
       }
       // The project selector stays usable while saving or confirming.
       if (!stillHere()) return
+      checkDestinations()
       const opened = await batchApi.openBatchExtraction({
         projectContextId,
         schemaRevisionId: admitted.schemaRevisionId,
@@ -998,8 +1044,9 @@ function PreparedTemplate({
   const saveFailure = saveStatus === 'error' ? snap.save?.error?.message ?? 'The template could not be saved.' : null
   return (
     <>
+      <TemplateExitWarning schema={schema} pendingProposal={!!chat.proposalReview.pending} />
       <div className="mb-5 grid grid-cols-1 gap-3 sm:grid-cols-2">
-        {templateSelect}
+        {templateSelect(switchBlocked)}
         <StrategySelect
           strategy={strategy}
           disabled={opening || snap.editingBlockedReason !== null}
@@ -1010,7 +1057,7 @@ function PreparedTemplate({
       </div>
       <div className="mb-3">
         {strategy !== null && (
-          <SavedMethodSummary saved={saved.state} conflict={methodConflict}
+          <SavedMethodSummary saved={saved.state} conflict={methodConflict} recipients={destinations.label}
             method={saved.state.status === 'ready' ? savedMethodFor(saved.state, strategy) : null}
             onRefresh={() => { setRefusal(null); void saved.refresh() }} />
         )}
@@ -1025,7 +1072,7 @@ function PreparedTemplate({
           </p>
         </div>
       )}
-      {provenance}
+      {provenance(switchBlocked)}
       <section
         className="mb-5 flex h-[32rem] flex-col overflow-hidden rounded-md border border-line bg-surface"
         aria-label="Extraction Template fields"
@@ -1042,7 +1089,7 @@ function PreparedTemplate({
           }}
           sourceDocumentName={`${name} · Template Revision ${acknowledged.revisionNumber}`}
         />
-        <SchemaConversation chat={chat} />
+        <SchemaConversation chat={chat} recipients={recipients} />
       </section>
       {saveFailure && (
         <div className="-mt-3 mb-5 flex flex-wrap items-center gap-2">

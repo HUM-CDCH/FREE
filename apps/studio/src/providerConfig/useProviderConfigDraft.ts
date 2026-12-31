@@ -64,6 +64,16 @@ type DraftInputs = {
   serverManagesAddressKeyRemoval?: boolean
 }
 
+export function draftConnection(provider: ProviderDescriptor): ModelConnection {
+  return {
+    id: crypto.randomUUID(),
+    name: provider.label,
+    provider: provider.kind,
+    baseUrl: provider.transport === 'cli' ? null : (provider.defaultBaseUrl ?? ''),
+    hasKey: provider.authentication === 'managed',
+  }
+}
+
 /** The document as Apply would store it, for the unsaved-changes check: under full source the inactive context ceiling
  *  is stored as the reference value (design §2), so a ceiling left behind by a bounded draft changes nothing. */
 function comparable(config: ModelConfig): ModelConfig {
@@ -160,13 +170,14 @@ export function useProviderConfigDraft({
     config: ModelConfig,
     initialExtractionRoutes?: ProviderConfigExtractionRoutes,
     initialPendingKeyRemovals?: Iterable<string>,
+    initialConnection?: ModelConnection,
   ): void {
     const resolvedRoutes: ProviderConfigExtractionRoutes = initialExtractionRoutes ?? {
       fields: decodeExtractionRouteKey(config.extractionModels.fields),
       reasoning: decodeExtractionRouteKey(config.extractionModels.reasoning),
     }
     setSaved(config)
-    setDraft(config)
+    setDraft(initialConnection ? { ...config, connections: [...config.connections, initialConnection] } : config)
     setSavedExtractionRoutes(resolvedRoutes)
     setExtractionRoutes(resolvedRoutes)
     setKeyEdits({})
@@ -223,13 +234,7 @@ export function useProviderConfigDraft({
   function addConnection(kind: ProviderKind): string | null {
     const provider = providers.find((item) => item.kind === kind)
     if (!provider) return null
-    const connection: ModelConnection = {
-      id: crypto.randomUUID(),
-      name: provider.label,
-      provider: kind,
-      baseUrl: provider.transport === 'cli' ? null : (provider.defaultBaseUrl ?? ''),
-      hasKey: provider.authentication === 'managed',
-    }
+    const connection = draftConnection(provider)
     setDraft((current) => current && { ...current, connections: [...current.connections, connection] })
     scheduleProbe(connection, connection.hasKey ? undefined : null)
     return connection.id

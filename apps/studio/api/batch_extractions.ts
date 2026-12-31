@@ -96,6 +96,11 @@ function batchDto(
         reviewable: member.reviewable,
         missingCount: member.missingCount,
         completed: member.completed,
+        ...(member.inputsRevised ? { inputsRevised: true } : {}),
+        ...(member.resultSchemaRevisionId && {
+          resultSchemaRevisionId: member.resultSchemaRevisionId,
+          resultReviewed: member.resultReviewed,
+        }),
         currentReview: member.currentReview && {
           ...member.currentReview,
           createdAt: member.currentReview.createdAt.toISOString(),
@@ -344,11 +349,15 @@ export function createResearcherApiHandlers(
         'invalid_request',
         'projectContextId must be a canonical lowercase UUID.',
       )
+    const beforeBatchExtractionId = url.searchParams.get('beforeBatchExtractionId')
+    if (beforeBatchExtractionId !== null && !canonicalUuidSchema.safeParse(beforeBatchExtractionId).success)
+      throw new ApiError(422, 'invalid_request', 'The Batch Extraction cursor is invalid.')
     let batches: readonly BatchExtractionSnapshot[]
     try {
       batches = await extractionModule.listBatches({
         projectContextId,
         limit: boundedLimit(url),
+        ...(beforeBatchExtractionId && { beforeBatchExtractionId }),
       })
     } catch (error) {
       unavailableUnlessNotFound(error, 'Project Context was not found.')
@@ -365,7 +374,7 @@ export function createResearcherApiHandlers(
           batchDto(batch, liveEstimates?.batchEstimates, liveEstimates?.memberEstimates),
         ),
         ...latest && { latestExtractions: latest.extractions.map(dated), reviewedExtractions: latest.reviewedExtractions.map(dated),
-          newestExtractionIds: latest.newestExtractionIds },
+          newestExtractionIds: latest.newestExtractionIds, coveredSourceRevisions: latest.coveredSourceRevisions },
       }),
       { headers: noStore },
     )

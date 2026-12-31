@@ -6,7 +6,7 @@ import { configurePlaywrightStack, playwrightWebServerCommand } from './e2e/play
 
 /**
  * The recovery tier: one worker, a restartable Studio (its specs SIGKILL Vite under an open page and the wrapper
- * spawns it again), Studio's data and log under artifacts/recovery-tests so the planted-key sweep can read them.
+ * spawns it again). The planted-key sweep reads this stack's private data and the log in artifacts/recovery-tests.
  */
 const stack = configurePlaywrightStack({
   applicationPort: 30_771,
@@ -17,15 +17,10 @@ const stack = configurePlaywrightStack({
 })
 const origin = `http://localhost:${stack.applicationPort}`
 const recoveryTests = resolve(import.meta.dirname, '../../artifacts/recovery-tests')
-const state = resolve(recoveryTests, 'state')
-mkdirSync(state, { recursive: true })
+mkdirSync(recoveryTests, { recursive: true })
 // A kei stand-in port of its own (the default suite's is 29750), below the ephemeral and Compose lease ranges.
 process.env.FREE_PLAYWRIGHT_KEI_EXP_URL = 'http://127.0.0.1:29751'
-process.env.FREE_PLAYWRIGHT_SOURCE_INBOX = resolve(state, 'source-inbox')
-// Workers read these too: their package store writes where Studio reads, and the sweep scans Studio's data directory
-// and its log.
-process.env.XDG_DATA_HOME = state
-process.env.FREE_PLAYWRIGHT_RECOVERY_STATE = state
+process.env.FREE_PLAYWRIGHT_RECOVERY_STATE = stack.dataDirectory
 process.env.FREE_PLAYWRIGHT_STUDIO_LOG = resolve(recoveryTests, 'studio.log')
 
 export default defineConfig({
@@ -45,7 +40,7 @@ export default defineConfig({
     env: {
       DATABASE_URL: stack.databaseUrl,
       KEI_EXP_URL: process.env.FREE_PLAYWRIGHT_KEI_EXP_URL,
-      FREE_SOURCE_INBOX: process.env.FREE_PLAYWRIGHT_SOURCE_INBOX,
+      FREE_SOURCE_INBOX: stack.sourceInbox,
       FREE_PLAYWRIGHT_LIFECYCLE_ID: stack.lifecycleId,
       FREE_PLAYWRIGHT_RESTARTABLE: '1',
       FREE_PLAYWRIGHT_STUDIO_LOG: process.env.FREE_PLAYWRIGHT_STUDIO_LOG,
@@ -54,7 +49,6 @@ export default defineConfig({
       FREE_SESSION_SECRET: randomBytes(32).toString('base64'),
       STUDIO_ORIGIN: origin,
       STUDIO_BASE_PATH: '/',
-      XDG_DATA_HOME: state,
       FREE_ENTRA_REAL: '0',
       FREE_ENTRA_MOCK_ISSUER: stack.oidcIssuer,
       FREE_ENTRA_MOCK_BROWSER_ISSUER: stack.oidcIssuer,

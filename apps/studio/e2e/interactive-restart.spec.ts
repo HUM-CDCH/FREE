@@ -3,6 +3,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { expect, test, type Page } from '@playwright/test'
+import { chatRecipients, getModelConfigResponseSchema } from '../shared/modelConfig.contract.js'
 import { STUDIO_BOOT_HEADER } from '../shared/studioBoot.js'
 import { plantedKey } from '../test/support/plantedKey.js'
 import { E2E_ORIGIN, e2eStudioPath } from './auth.js'
@@ -217,9 +218,11 @@ test('a planted key reaches no pg_dump, data volume or Studio log after a genera
   // A Batch Schema Suggestion over one document: refused once, then answered. A lone source needs no merge call.
   stack.model.reply(refusal, { text: TEMPLATE, headers: echo })
   const mutation = { headers: { origin: E2E_ORIGIN } } // Studio's CSRF check: mutations name the page's origin
+  const { config, deployment } = getModelConfigResponseSchema.parse(await (await page.request.get(e2eStudioPath('/api/model_config'))).json())
+  const expectedModels = chatRecipients(config, deployment).binding
   const created = await page.request.post(e2eStudioPath('/api/batch-schema-suggestions'), {
     ...mutation,
-    data: { projectContextId: stack.projectContextId, sourceDocumentIds: [stack.sourceDocumentId] },
+    data: { projectContextId: stack.projectContextId, sourceDocumentIds: [stack.sourceDocumentId], expectedModels },
   })
   expect(created.status()).toBe(202)
   type SuggestionDto = { batchSchemaSuggestion: { batchSchemaSuggestionId: string; attempt: number; executionStatus: string; failure: { code: string } | null; proposal: unknown } }
@@ -229,7 +232,7 @@ test('a planted key reaches no pg_dump, data volume or Studio log after a genera
   await expect.poll(async () => (await suggestion()).executionStatus, { timeout: 60_000 }).toBe('FAILED')
   const retried = await page.request.post(e2eStudioPath(`/api/batch-schema-suggestions/${batchSchemaSuggestionId}/retry?projectContextId=${stack.projectContextId}`), {
     ...mutation,
-    data: { expectedAttempt: 1 },
+    data: { expectedAttempt: 1, expectedModels },
   })
   expect(retried.ok()).toBe(true)
   await expect.poll(async () => (await suggestion()).executionStatus, { timeout: 60_000 }).toBe('COMPLETED')
@@ -258,7 +261,7 @@ test('a planted key reaches no pg_dump, data volume or Studio log after a genera
   for (const id of listed) expect(dump.stdout.includes(id), `the dump holds ${id}`).toBe(true)
 
   const files = await filesUnder(process.env.FREE_PLAYWRIGHT_RECOVERY_STATE!)
-  expect(files.length).toBeGreaterThan(0)
+  expect(files.some((file) => file.path.endsWith('.zip'))).toBe(true)
   expect(files.filter((file) => file.bytes.includes(key)).map((file) => file.path)).toEqual([])
 
   const log = await readFile(process.env.FREE_PLAYWRIGHT_STUDIO_LOG!, 'utf8')

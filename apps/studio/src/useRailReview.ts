@@ -112,6 +112,15 @@ export function useDisplayedReview({
     setPanel({ extractionId, nonce, routeCutKey, instance: alreadyLive ? panel.instance : panel.instance + 1 })
   }
   const cutKey = `${panel.instance}:${routeCutKey}`
+  // History starts an asynchronous read. An answer to the previous prompt
+  // cannot authorize a command during the read or after returning to live results.
+  const [history, setHistory] = useState<{ visit: number; pending?: { cutKey: string } }>({ visit: 0 })
+  const trackHistoryRead = useCallback((read: Promise<unknown>) => {
+    const pending = { cutKey }
+    setHistory(previous => ({ visit: previous.visit + 1, pending }))
+    const done = () => setHistory(previous => previous.pending === pending ? { visit: previous.visit } : previous)
+    void read.then(done, done)
+  }, [cutKey])
   const current = useRef({ cutKey, onLive })
   useLayoutEffect(() => { current.current = { cutKey, onLive } }, [cutKey, onLive])
   const handleDisplayedCut = useCallback((next: DisplayedCutInfo | null) => {
@@ -124,10 +133,12 @@ export function useDisplayedReview({
   const activeDisplayedCut = displayedCut?.cutKey === cutKey && displayedCut.extractionId === extractionId
     ? displayedCut : null
   const awaitingLinkedCut = initialCut !== null && activeDisplayedCut === null
-  const localHistoricalCutReadOnly = !readOnly && (Boolean(activeDisplayedCut?.readOnly) || awaitingLinkedCut)
+  const openingHistory = history.pending?.cutKey === cutKey
+  const localHistoricalCutReadOnly = !readOnly && (Boolean(activeDisplayedCut?.readOnly) || awaitingLinkedCut || openingHistory)
   const shownCut = useMemo(() => resolveShownCut(activeDisplayedCut, initialCut), [activeDisplayedCut, initialCut])
   return {
     activeDisplayedCut, handleDisplayedCut, resultsKey: panel.instance, shownCut, localHistoricalCutReadOnly,
+    trackHistoryRead, historyVisit: history.visit, openingHistory,
     shownReadOnly: readOnly || localHistoricalCutReadOnly,
   }
 }
@@ -209,9 +220,9 @@ export function useRailViewChange(
 export function useRailCorrections({
   chat, view, onView, ...options
 }: Pick<Parameters<typeof useResultCorrections>[0], 'target' | 'document' | 'onSaved' | 'transport' | 'expectedModels'> & {
-  chat: SchemaChat
+  chat: Pick<SchemaChat, 'proposeTemplateChange' | 'appendMessage'>
   view: RailView
-  onView: (view: RailView) => void
+  onView: (view: RailView, targetJobId?: string) => void
 }) {
   const proposeTemplateChange = useRef(chat.proposeTemplateChange)
   useEffect(() => { proposeTemplateChange.current = chat.proposeTemplateChange })
@@ -230,7 +241,9 @@ export function useRailCorrections({
     changes: new Map(pendingCorrections.proposal.corrections.map((correction) => [correction.valueId, correction] as const)),
   }, [pendingCorrections])
   const proposalRequest = pendingCorrections?.request ?? null
-  const showProposal = useEffectEvent(() => { if (view !== 'results') onView('results') })
+  const showProposal = useEffectEvent(() => {
+    if (view !== 'results' && pendingCorrections) onView('results', pendingCorrections.proposal.extractionId)
+  })
   useEffect(() => { if (proposalRequest !== null) showProposal() }, [proposalRequest])
   return { corrections, proposed }
 }

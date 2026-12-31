@@ -10,6 +10,11 @@ import { DEVELOPMENT_ENTRA_TENANT_ID } from '../server/entraIdentityProvider.js'
 import { startScriptedModelServer } from '../test/support/scriptedModelServer.js'
 import { e2eStudioPath, loginResearcher } from './auth.js'
 import { workspaceRail } from './rail.js'
+import { playwrightPackageRoot } from './playwrightStack.js'
+
+export function fixturePackageStore() {
+  return createCanonicalPackageStore(playwrightPackageRoot())
+}
 
 const sha256 = (value: Uint8Array) => createHash('sha256').update(value).digest('hex')
 
@@ -81,7 +86,7 @@ export async function prepareInteractiveDocument(
   const sourceDocumentId = randomUUID()
   const sourceRepresentationRevisionId = randomUUID()
   const extractionSchemaId = options.schema === 'none' ? null : randomUUID()
-  const packageStore = createCanonicalPackageStore()
+  const packageStore = fixturePackageStore()
   const seeded = await canonicalPackage('interactive.pdf', options.sourceDocument)
   const descriptor = await packageStore.save(seeded.bytes)
 

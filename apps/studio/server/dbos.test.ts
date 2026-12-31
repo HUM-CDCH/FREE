@@ -6,12 +6,18 @@ const sdk = vi.hoisted(() => {
   const calls: string[] = []
   const state = { initialized: false }
   type FakeClient = {
+    listWorkflows: ReturnType<typeof vi.fn>
     registerQueue: ReturnType<typeof vi.fn>
     destroy: ReturnType<typeof vi.fn>
   }
   const clients: FakeClient[] = []
+  const listWorkflows = vi.fn(async (): Promise<unknown[]> => {
+    calls.push('stopped')
+    return []
+  })
   return {
     calls,
+    listWorkflows,
     clients,
     state,
     DBOS: {
@@ -36,6 +42,7 @@ const sdk = vi.hoisted(() => {
         `client:${String(options.applicationName)}:${String(options.systemDatabaseSchemaName)}`,
       )
       const client: FakeClient = {
+        listWorkflows,
         registerQueue: vi.fn(),
         destroy: vi.fn(async () => {
           calls.push(`destroy:${String(options.applicationName)}`)
@@ -111,12 +118,41 @@ describe('Studio DBOS', () => {
       'setConfig',
       'client:studio:dbos',
       'client:kei:kei_dbos',
+      'stopped',
       'launch',
       'registerQueue:studio',
       'registerQueue:suggest',
       'registerQueue:gc',
     ])
     expect(dbos.bootTimestampMs).toBe(1789000000000)
+    expect(sdk.listWorkflows).toHaveBeenCalledExactlyOnceWith({
+      status: ['CANCELLED', 'MAX_RECOVERY_ATTEMPTS_EXCEEDED'], loadInput: false, loadOutput: false,
+    })
+  })
+
+  it('protects prior stops from a changed timestamp and current stops from a backward clock step', async () => {
+    const { launchStudioDbos, studioDbos } = await import('./dbos.js')
+    const stopped = { workflowID: 'ingest:test', status: 'CANCELLED', updatedAt: 1788999999999 }
+    sdk.listWorkflows.mockResolvedValueOnce([stopped])
+    sdk.DBOS.launch.mockImplementationOnce(async () => {
+      const boot = studioDbos()
+      expect(boot.stoppedBeforeBoot(stopped)).toBe(true)
+      expect(boot.stoppedBeforeBoot({ ...stopped, updatedAt: stopped.updatedAt - 1 })).toBe(false)
+      expect(boot.stoppedBeforeBoot({ ...stopped, status: 'MAX_RECOVERY_ATTEMPTS_EXCEEDED' })).toBe(false)
+      expect(boot.stoppedBeforeBoot({ ...stopped, workflowID: 'ingest:new' })).toBe(false)
+    })
+    await launchStudioDbos({ ...databaseUrls, register: () => undefined })
+  })
+
+  it('starts conservatively on a fresh DBOS schema but surfaces other failures to read it', async () => {
+    const { launchStudioDbos } = await import('./dbos.js')
+    const options = { ...databaseUrls, register: () => undefined }
+    sdk.listWorkflows.mockRejectedValueOnce(Object.assign(new Error('offline'), { code: '08006' }))
+    await expect(launchStudioDbos(options)).rejects.toThrow('offline')
+    expect(sdk.DBOS.launch).not.toHaveBeenCalled()
+    sdk.listWorkflows.mockRejectedValueOnce(Object.assign(new Error('not initialized'), { code: '42P01' }))
+    const boot = await launchStudioDbos(options)
+    expect(boot.stoppedBeforeBoot({ workflowID: 'ingest:test', status: 'CANCELLED', updatedAt: 0 })).toBe(false)
   })
 
   it('exposes both clients to recovered work dispatched during launch', async () => {

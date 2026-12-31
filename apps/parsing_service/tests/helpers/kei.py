@@ -1,5 +1,5 @@
 """kei's DBOS worker inside this test process, on one fresh disposable database: the registered workflows, the four
-lanes polled every 0.1 s, the boot timestamp, and a portable client that enqueues as Studio will (M4)."""
+lanes polled every 0.1 s, the boot boundary, and a portable client that enqueues as Studio will (M4)."""
 from __future__ import annotations
 
 import hashlib
@@ -72,7 +72,8 @@ class Kei:
             return dict(zip(names, cursor.fetchone(), strict=True))
 
     def db_now_ms(self) -> int:
-        return boot.database_clock_ms(self.url)
+        with psycopg.connect(self.url) as connection:
+            return int(connection.execute(boot.BOOT_CLOCK_SQL).fetchone()[0])
 
 
 @contextmanager
@@ -83,7 +84,7 @@ def launched_url(url: str, root: Path, monkeypatch) -> Iterator[Kei]:
     monkeypatch.setattr(runs, "RUNS", root / "runs")
     monkeypatch.setattr(runs, "INBOX", root / "inbox")
     DBOS.destroy()
-    monkeypatch.setattr(boot, "_timestamp_ms", boot.database_clock_ms(url))  # restored after the test
+    monkeypatch.setattr(boot, "_boundary", boot.read_boundary(url))  # restored after the test
     worker = DBOS(config=config.dbos_config(url, "test", log_level="WARNING"))
     DBOS.launch()
     shutdown = worker._executor.shutdown

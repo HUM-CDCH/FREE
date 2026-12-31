@@ -29,6 +29,7 @@ export function sourceSuggestionFailure(error: unknown): {
     | 'invalid_model_config'
     | 'model_operation_failed'
     | 'invalid_model_output'
+    | 'model_changed'
     | 'model_key_required'
     | 'merge_input_too_large'
     | 'unexpected_failure'
@@ -38,6 +39,7 @@ export function sourceSuggestionFailure(error: unknown): {
     (error.code === 'invalid_model_config' ||
       error.code === 'model_operation_failed' ||
       error.code === 'invalid_model_output' ||
+      error.code === 'model_changed' ||
       error.code === 'model_key_required' ||
       error.code === 'merge_input_too_large')
   )

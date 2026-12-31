@@ -121,6 +121,11 @@ const batchExtractionMemberSchema = z
     sourceRepresentationRevisionId: canonicalUuidSchema,
     executionStatus: z.enum(['QUEUED', 'RUNNING', 'PAUSING', 'PAUSED', 'STOPPING', 'STOPPED', 'COMPLETED', 'FAILED']),
     completed: z.boolean(),
+    /** The member adopted another selection after admission. Each value still has its own producer. */
+    inputsRevised: z.boolean().optional(),
+    /** The latest publication and its review status, independent of pilot eligibility. */
+    resultSchemaRevisionId: canonicalUuidSchema.optional(),
+    resultReviewed: z.boolean().optional(),
     reviewable: z.boolean(),
     /** How many values its current result cut found nothing for (`absent`): the review queue leads with the most. */
     missingCount: z.number().int().nonnegative(),
@@ -181,14 +186,31 @@ const latestExtractionSchema = z
 
 export type LatestExtraction = z.output<typeof latestExtractionSchema>
 
+/** A completed run or a current finalization on this exact input pair.
+ * Independent of batch pagination and the latest attempt's current inputs. */
+const coveredSourceRevision = latestExtractionSchema.pick({
+  sourceDocumentId: true, sourceRepresentationRevisionId: true, schemaRevisionId: true,
+}).extend({
+  /** The result is still available in History after this Extraction published on another revision. */
+  earlierResult: z.object({
+    extractionId: canonicalUuidSchema,
+    snapshotVersion: z.number().int().positive(),
+    reviewed: z.boolean(),
+  }).strict().optional(),
+})
+export type CoveredSourceRevision = z.output<typeof coveredSourceRevision>
+
 export const batchExtractionListResponseSchema = z
   // With latest=1: current results and named reviews per document and revision,
   // plus the newest attempt of any state for each document and template.
   .object({ batchExtractions: z.array(batchExtractionSchema), latestExtractions: z.array(latestExtractionSchema).optional(),
-    reviewedExtractions: z.array(latestExtractionSchema).optional(), newestExtractionIds: z.array(canonicalUuidSchema).optional() })
+    reviewedExtractions: z.array(latestExtractionSchema).optional(), newestExtractionIds: z.array(canonicalUuidSchema).optional(),
+    coveredSourceRevisions: z.array(coveredSourceRevision).optional() })
   .strict()
 /** The same list asked for with `latest=1`. */
-export const projectExtractionsResponseSchema = batchExtractionListResponseSchema.required()
+export const projectExtractionsResponseSchema = batchExtractionListResponseSchema.required({
+  latestExtractions: true, reviewedExtractions: true, newestExtractionIds: true,
+})
 
 /** A member's run has settled for now: paused, stopped, failed or completed, so its saved values hold still. */
 const SETTLED: ReadonlySet<BatchExtractionMember['executionStatus']> = new Set(['PAUSED', 'STOPPED', 'FAILED', 'COMPLETED'])
@@ -215,8 +237,8 @@ export function batchExtractionProgress(batch: BatchExtraction) {
   const extracted = batch.members.filter((member) => member.completed || member.currentReview !== null)
   // Reviewed, or reviewable now: a member stopped or failed partway with saved values is reviewed like any other.
   const toReview = batch.members.filter((member) => member.currentReview !== null || reviewableMember(member))
-  // A completed member without saved values can never be finalized, so it is its own outcome — never counted as what a
-  // researcher has reviewed. These three groups partition `extracted`.
+  // An empty result can have a named review, but cannot establish a reviewed pilot.
+  // Keep it separate from the members with saved values to review.
   const reviewed = extracted.filter((member) => member.currentReview !== null)
   const unreviewable = extracted.filter((member) => !member.reviewable && member.currentReview === null)
   return {

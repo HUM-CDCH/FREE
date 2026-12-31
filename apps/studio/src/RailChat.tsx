@@ -9,9 +9,9 @@ import type { ChatWhere } from '../shared/schemaChat.contract'
 import ChatDrawer, { MessageComposer } from './ChatDrawer'
 import { DeleteDialog } from './ui'
 import { ChatStep, SetAsideStepView, StepChoice } from './ChatStep'
-import { templateRunBlocker, type SchemaEditorController } from './currentSchemaRevision'
+import { templateRunBlocker, type SchemaEditorController, type SchemaEditorSnapshot } from './currentSchemaRevision'
 import { RERUN_LABEL, confirmedOption, correctionStep, extractStep, rerunOfferStep, nextStep, reviewFollowing, type ChatOffer, type GuideInput, type ProjectGuideInput, type StepAction,
-  type StepCard, type StepOption } from './chatGuide'
+  type OfferedExtraction, type StepCard, type StepOption } from './chatGuide'
 import { NO_RESULTS_REPLY, type ResultCorrections } from './useResultCorrections'
 import { ChatTranscript } from './SchemaChatParts'
 import { useSameTemplateAsRun } from './useSameTemplateAsRun'
@@ -38,7 +38,15 @@ export type RailChatProps = {
   onRegenerate?: () => void
   recordScope?: { value: RecordScope | null; onChange: (scope: RecordScope) => void; disabled?: boolean }
   /** Run extraction, where the workspace offers it. */
-  run?: { start: (extractToken?: string) => void; available: boolean; unavailableReason: string | null; restartUnavailableReason?: string | null } | null
+  run?: {
+    start: (extractToken?: string) => void
+    available: boolean
+    unavailableReason: string | null
+    restartUnavailableReason?: string | null
+    /** Submit one versioned replacement. A refused start leaves the existing work open. */
+    restart?: (extractToken?: string) => void
+    modelBinding?: string
+  } | null
   /** The project's workflow, where the workspace knows its project: the guide's view of it, and what its steps do. */
   project?: {
     guide: ProjectGuideInput
@@ -62,8 +70,6 @@ export type RailChatProps = {
    *  May return `false` (or a Promise resolving to `false`) when a confirmation dialog was canceled. */
   control?: (Exclude<GuideInput['control'], null> & {
     command: (action: 'pause' | 'resume' | 'retry' | 'stop') => boolean | void | Promise<boolean | void>
-    /** Notifies the host while a halted Extraction is being stopped for a restart so cross-template restarts stay observable until STOPPED. */
-    onRestartTarget?: (extractionId: string | null) => void
   }) | null
   /** The live extraction behind the displayed results, even when opened from History. */
   latest: GuideInput['latest']
@@ -98,6 +104,12 @@ const RESULTS_HINT = 'Describe a change to the results or the template…'
 /** The next document to review, as Results' Mark as reviewed dialog offers it. */
 export type NextReview = { name: string; open: () => void }
 
+function stillOffered(choice: OfferedExtraction, snap: SchemaEditorSnapshot, modelBinding?: string) {
+  // Sending a message may flush this exact draft, giving a previously unsaved template its revision ID.
+  return choice.modelBinding === modelBinding && choice.draftVersion === snap.draftVersion
+    && (choice.revisionId === null || choice.revisionId === snap.extractableSchemaRevisionId)
+}
+
 /**
  * The workspace's chat, the rail's home: the schema chat's conversation (instructions and answers before the first
  * schema, edit requests and proposals after) and the next step with its numbered options. Under another rail view the
@@ -125,7 +137,7 @@ export default function RailChat({ actionsSlot, recipients, chat, schema, source
   const [templateReady, setTemplateReady] = useState(false)
   if (snap.replacementVersion !== seenReplacement) {
     setSeenReplacement(snap.replacementVersion)
-    setTemplateReady(true)
+    setTemplateReady(snap.generatedReplacement === true)
   } else if (templateReady && (snap.generating || snap.view !== 'editing')) setTemplateReady(false)
   // Likewise each run of this document seen at work and then completed holds the chat at Results ready; a run already
   // completed when the chat first sees it (an opened document) does not.
@@ -188,7 +200,7 @@ export default function RailChat({ actionsSlot, recipients, chat, schema, source
     run: run && {
       unavailableReason: run.unavailableReason,
       available: run.available,
-      restartUnavailableReason: run.restartUnavailableReason,
+      restartUnavailableReason: run.restartUnavailableReason ?? (run.restart ? null : 'Restart is unavailable.'),
     },
     control: control && { busy: control.busy, continueBlocked: control.continueBlocked,
       continueDescription: control.continueDescription, pauseDescription: control.pauseDescription },
@@ -249,42 +261,10 @@ export default function RailChat({ actionsSlot, recipients, chat, schema, source
     settleDismissedCorrection(dismissedCorrectionSend)
   }, [dismissedCorrectionSend, chat.loading, chat.asking, chat.heard, corrections?.busy])
 
-  // Run again with the current template: the halted Extraction is stopped first, and once it has stopped (and a run may
-  // start) the current template runs. Anything else becoming of it drops the request.
-  const restartBlockedReason = run?.restartUnavailableReason ?? blocker?.message ?? null
-  const restartBlocked = restartBlockedReason !== null
-  const [restartFor, setRestartFor] = useState<{ id: string; extractToken?: string } | null>(null)
-  if (
-    restartFor !== null
-    && (
-      latest?.extractionId !== restartFor.id
-      || !['PAUSED', 'FAILED', 'STOPPING', 'STOPPED'].includes(latest.status)
-      || restartBlocked
-    )
-  ) {
-    setRestartFor(null)
-  }
-  const notifyRestartTarget = useEffectEvent((extractionId: string | null) => {
-    control?.onRestartTarget?.(extractionId)
-  })
-  const restartTargetId = restartFor?.id ?? null
-  useEffect(() => {
-    notifyRestartTarget(restartTargetId)
-  }, [restartTargetId])
-  useEffect(() => () => { notifyRestartTarget(null) }, [])
-  const restarted = useRef<string | null>(null)
-  const restartReady = restartFor !== null && latest?.extractionId === restartFor.id && latest.status === 'STOPPED' && !!run?.available
-  useEffect(() => {
-    // Once per request: the new run replaces the stopped one as the latest, which ends the request.
-    if (!restartReady || !run || !restartFor || restarted.current === restartFor.id) return
-    restarted.current = restartFor.id
-    if (restartFor.extractToken !== undefined) run.start(restartFor.extractToken)
-    else run.start()
-    notifyRestartTarget(null)
-  }, [restartReady, restartFor, run])
+  const extraction = { modelBinding: run?.modelBinding, revisionId: snap.extractableSchemaRevisionId, draftVersion: snap.draftVersion }
 
   // The step a message is sent beside, with its ticks, which a "yes" goes ahead with (ADR 0034).
-  const offer = (card: StepCard | null): ChatOffer | null => card && { card, picked: picked ? [...picked] : [] }
+  const offer = (card: StepCard | null): ChatOffer | null => card && { card, picked: picked ? [...picked] : [], extraction }
 
   function choose(
     card: StepCard,
@@ -340,32 +320,9 @@ export default function RailChat({ actionsSlot, recipients, chat, schema, source
       'review-schema': () => onShowView('schema'),
       continue: () => {},
       restart: () => {
-        if (!run || restartBlocked) return
-        const targetId = latest?.extractionId ?? null
-        setRestartFor(
-          targetId
-            ? { id: targetId, ...(tokens?.extractToken !== undefined ? { extractToken: tokens.extractToken } : {}) }
-            : null,
-        )
-        control?.onRestartTarget?.(targetId)
-        const outcome = control?.command('stop')
-        if (outcome === false) {
-          setRestartFor((current) => (current?.id === targetId ? null : current))
-          control?.onRestartTarget?.(null)
-        } else if (outcome && typeof (outcome as PromiseLike<boolean | void>).then === 'function') {
-          void Promise.resolve(outcome).then(
-            (confirmed) => {
-              if (confirmed === false) {
-                setRestartFor((current) => (current?.id === targetId ? null : current))
-                control?.onRestartTarget?.(null)
-              }
-            },
-            () => {
-              setRestartFor((current) => (current?.id === targetId ? null : current))
-              control?.onRestartTarget?.(null)
-            },
-          )
-        }
+        if (readOnly || !run?.restart || run.restartUnavailableReason || blocker || !latest?.extractionId) return
+        if (tokens?.extractToken !== undefined) run.restart(tokens.extractToken)
+        else run.restart()
       },
       discard: chat.discard,
       'scope:records': () => recordScope?.onChange('records'),
@@ -381,11 +338,7 @@ export default function RailChat({ actionsSlot, recipients, chat, schema, source
       pause: () => { void control?.command('pause') },
       resume: () => { void control?.command('resume') },
       retry: () => { void control?.command('retry') },
-      stop: () => {
-        setRestartFor(null)
-        control?.onRestartTarget?.(null)
-        void control?.command('stop')
-      },
+      stop: () => { void control?.command('stop') },
       'stop-batch': () => { if (option.batchExtractionId) project?.stopBatch(option.batchExtractionId) },
       pilot: () => {
         // The trial on more documents starts: after its review the chat asks for the approval again.
@@ -564,15 +517,29 @@ export default function RailChat({ actionsSlot, recipients, chat, schema, source
           ...(request.extractToken ? { extractToken: request.extractToken } : {}),
         }
       : undefined
+    const confirm = (card: StepCard, option: StepOption, ticks: ReadonlySet<string> | null) => {
+      if (['run', 'restart', 'apply-run', 'pilot', 'resume', 'retry'].includes(option.action)) {
+        const offered = request.offer
+        const original = offered?.card.options.find(({ tone, disabled }) => tone === 'positive' && !disabled)
+        if (original?.action !== option.action || !offered?.extraction
+          || !stillOffered(offered.extraction, schema.snapshot(), run?.modelBinding)) {
+          // Sending the message set this step aside. Leave it available for a fresh choice.
+          setDismissed(current => new Set([...current].filter(key => key !== card.key)))
+          appendMessage('The extraction changed. Check the template and models before choosing again.')
+          return
+        }
+      }
+      choose(card, option, '', ticks, tokens)
+    }
     const beside = [correcting, offeredRun].find((card) => card && request.offer?.card.key === card.key)
     if (beside) {
       const lead = beside.options.find(({ tone, disabled }) => tone === 'positive' && !disabled)
-      if (lead) choose(beside, lead, '', picked, tokens)
+      if (lead) confirm(beside, lead, picked)
       else appendMessage(NOTHING_TO_CONFIRM_REPLY)
       return
     }
     const confirmed = request.offer && confirmedOption(guide, request.offer.card)
-    if (confirmed) choose(confirmed.card, confirmed.option, '', new Set(request.offer!.picked), tokens)
+    if (confirmed) confirm(confirmed.card, confirmed.option, new Set(request.offer!.picked))
     else appendMessage(NOTHING_TO_CONFIRM_REPLY)
   })
   useEffect(() => {
@@ -618,7 +585,7 @@ export default function RailChat({ actionsSlot, recipients, chat, schema, source
     readOnly
       ? readOnlyReason ?? 'Return to the latest results to edit in chat.'
       : snap.historicalPreview !== null || snap.previewingRevisionId !== null
-        ? 'Close the historical preview in Template to continue editing in chat.'
+        ? 'Close the historical preview in Template to edit.'
         : snap.save?.status === 'conflict'
           ? 'Reload the latest template to continue editing in chat.'
           : snap.input !== null
@@ -627,7 +594,7 @@ export default function RailChat({ actionsSlot, recipients, chat, schema, source
   const composerHint = readOnly
     ? blockedComposerHint
     : sayInCard && (preSchema || editable) ? sayOption!.label
-      : preSchema ? 'Add a generation instruction (e.g. "Focus on names, dates, and locations"), or ask about the document…'
+      : preSchema ? 'Add a generation instruction or ask about the PDF…'
         // With a result shown, a message may change its values as well as the template (ADR 0035).
         : editable ? corrections?.available ? RESULTS_HINT : 'Describe a change to the template…' : blockedComposerHint
   const maxLines = sayInCard ? 4 : mode === 'step' ? 5 : 6
@@ -669,10 +636,11 @@ export default function RailChat({ actionsSlot, recipients, chat, schema, source
         <ChatTranscript chat={chat} empty={preSchema ? PRE_SCHEMA_EMPTY : CONVERSATION_EMPTY} after={pendingAsk} readOnly={readOnly} />
       </ChatDrawer>
       {!readOnly && recipients !== undefined && (
-        <div className="shrink-0 border-t border-line bg-surface px-3 py-1 text-compact text-ink-muted [overflow-wrap:anywhere]" role="group" aria-label="Model destinations">
+        <div className="max-h-[20%] shrink-0 overflow-y-auto border-t border-line bg-surface px-3 py-1 text-compact text-ink-muted [overflow-wrap:anywhere]" role="group" aria-label="Model destinations">
           {recipients ? <>
             <p>Chat, PDF questions and corrections · {recipients.assistant ?? 'Choose an Assistant model to send messages'}</p>
             <p>Template generation and edits · {recipients.template ?? 'Choose a Template model'}</p>
+            {recipients.extraction && <p>{recipients.extraction}</p>}
           </> : <p>Model destinations unavailable. Check your saved models before sending.</p>}
         </div>
       )}

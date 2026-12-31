@@ -365,11 +365,18 @@ function HistoryAudit({id}:{id:string}) {
     </details>})}
     {history.captures?.map(capture=>{
       const stage=capture.descriptor?.stage??'extraction'
+      const output=capture.output
+      const calls:{ok?:boolean;error?:unknown}[]=Array.isArray(output?.calls)?output.calls:[]
+      const loop=!!output?.whitespaceLoop || calls.some(call=>
+        call?.ok===false && typeof call.error==='string' && call.error.startsWith('the reply ran into a whitespace loop'))
+      const recovery=output?.whitespaceRecovery===true || capture.request?.body?.max_whitespace===16
       const selectionOrdinal=capture.selectionId
         ? (history.selections.find(selection=>selection.id===capture.selectionId)?.ordinal??capture.selectionId.slice(0,8))
         : null
       return <details key={capture.id}>
-      <summary className="cursor-pointer">Call · {stage}{selectionOrdinal!==null?` · input selection ${selectionOrdinal}`:''}{capture.feedbackVersion!==undefined?` · decisions ${capture.feedbackVersion}`:''}</summary>
+      <summary className="cursor-pointer">Call · {stage}{selectionOrdinal!==null?` · input selection ${selectionOrdinal}`:''}{capture.feedbackVersion!==undefined?` · decisions ${capture.feedbackVersion}`:''}{recovery?' · whitespace recovery':''}{loop?' · whitespace loop':''}</summary>
+      {recovery&&<p className="text-compact text-ink-muted">One extra call with stricter spacing rules. The provider may charge for both calls.</p>}
+      {loop&&<p className="text-compact text-ink-muted">The model repeated whitespace between JSON tokens.{output?.inputTokens===null?' Token usage was not reported.':''}</p>}
       <p className="text-compact text-ink-muted">This call keeps its captured guidance even when a correction is later excluded or superseded.</p>
       <p className="text-compact text-ink-muted [overflow-wrap:anywhere]">{capture.outputDigest?'Saved output':'No saved output'} · capture {capture.id}</p>
       <details><summary className="cursor-pointer">{capture.invoked?'Consumed guidance and omitted candidates':'Captured guidance and omitted candidates'}</summary>
@@ -530,7 +537,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
    *  rail drops the rest of its document navigation. */
   railOpen?:boolean;
   /** The History tab's body: guidance and saved versions render there, not in Results. */
-  historySlot?:HTMLElement|null;headerSlot?:HTMLElement|null;historyShown?:boolean;onShowResults?:()=>void;onShowHistory?:()=>void;
+  historySlot?:HTMLElement|null;headerSlot?:HTMLElement|null;historyShown?:boolean;onShowResults?:(read:Promise<unknown>)=>void;onShowHistory?:()=>void;
   /** Set while this is not the document's latest Extraction: the status line says so and opens the latest. */
   onOpenLatest?:(()=>void)|null;
   /** Opens one value's history, followed from this Extraction. */
@@ -1603,17 +1610,20 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       {!latest&&<p role="status" className="m-0 text-secondary">Showing saved results {page.snapshotVersion}{reviewed==='reviewed'?' · reviewed':''}.{' '}
         <button type="button" className={linkClass} onClick={showLatest}>Show the latest results</button></p>}
     </div>}
-    <div ref={resultsContainer} className="min-h-0 flex-1 space-y-3 overflow-y-auto bg-canvas p-2">
+    <div ref={resultsContainer} className="min-h-32 flex-1 space-y-3 overflow-y-auto bg-canvas p-2">
       {historySlot&&createPortal(<div className="space-y-3 p-3">
         <History key={`${id}:${state.snapshotVersion}:${state.selection.id}:${page.finalization?.id??''}`} id={id} projectId={projectContextId??state.projectId??null} shown={historyShown} current={page.snapshotVersion} live={page.feedbackVersion===headFeedback} review={page.finalization?.id??null}
           onCompare={onCompare?(version,feedback)=>onCompare({mode:'runs',baselineExtractionId:id,...(feedback===undefined?{baselineKey:`${id}@s${version}:latest`}:{baselineCut:{snapshotVersion:version,feedbackVersion:feedback}}),targetExtractionId:id,targetCut:{snapshotVersion:page.snapshotVersion,feedbackVersion:page.feedbackVersion}}):undefined}
-          onSnapshot={(version,feedback)=>{void selectPage({snapshotVersion:version,...(feedback===undefined?{}:{feedbackVersion:feedback})});onShowResults?.()}}/>
+          onSnapshot={(version,feedback)=>{
+            const read=selectPage({snapshotVersion:version,...(feedback===undefined?{}:{feedbackVersion:feedback})})
+            onShowResults?.(read)
+          }}/>
       </div>,historySlot)}
       {page.coverage?.historicalProposals&&Object.keys(page.coverage.historicalProposals).length>0&&<details className="rounded-md border border-line p-3"><summary className="cursor-pointer text-secondary font-semibold">Remaining-source proposals need review</summary><pre className="whitespace-pre-wrap break-words text-compact">{JSON.stringify(page.coverage.historicalProposals,null,2)}</pre></details>}
       {review&&(focus||!inline)&&<div data-result-key={review.value.id} style={evidenceColorVars(fieldColor(fieldOrder,review.value.node.name))} className="space-y-2 border-b border-line pb-3">{valueReview}</div>}
       {focus&&!review&&<p role="status" className="py-4 text-center text-secondary">All saved values are checked. New ones show up here as they arrive.</p>}
       {!focus&&(article&&page.total===0&&active&&pinned?<p className="m-0 px-1 py-6 text-center text-secondary text-ink-muted">Reading the document…</p>
-        :<ReviewList model={model} article={article} hasParts={hasParts} finding={!article&&page.total===0&&active&&!state.records} filter={filter}
+        :<ReviewList model={model} article={article} hasParts={hasParts} finding={!article&&page.total===0&&active&&!state.records} completed={state.status==='COMPLETED'} filter={filter}
           selectedKey={inlineKey} linkedKeys={linkedKeys} selection={selection} isOpen={isOpen} prioritized={prioritized} order={order} documentRecords={!wantReading} moves={learning.moves} onKeep={learning.keep}
           onToggle={record=>setToggledRecords(previous=>new Map(previous).set(record.key!,!isOpen(record)))} renderRow={renderValue}>
           {inline&&valueReview&&createPortal(valueReview,reviewHost)}

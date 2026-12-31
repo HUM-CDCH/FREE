@@ -5,6 +5,7 @@ import type { ParsedDocument, ParsedEvidenceAnchor } from 'extraction/parsed-doc
 import type { BatchExtraction } from '../../studio/shared/batchExtraction.contract'
 import { MAX_NAMED_INGESTIONS, type SourceIngestion } from '../../studio/shared/sourceDocumentIngestion.contract'
 import type { BatchActionConfirmation } from '../../studio/src/batchApi'
+import { TemplateExit, useTemplateExit } from '../../studio/src/projectContexts/templateExitGuard'
 import { BatchApiProvider } from '../../studio/src/BatchApiProvider'
 import { DurableApiProvider } from '../../studio/src/DurableApiProvider'
 import type { PinnedExtractionSource } from '../../studio/src/durableExtractionApi'
@@ -13,7 +14,7 @@ import { reviewDocumentRoute, type SavedReviewCut } from '../../studio/src/durab
 import type { CompareEvidenceContext } from '../../studio/src/ExtractionCompareView'
 import { ProjectApiProvider } from '../../studio/src/ProjectApiProvider'
 import { ProviderConfigApiProvider } from '../../studio/src/ProviderConfigApiProvider'
-import type { NavigableRoute } from '../../studio/src/projectNavigation'
+import type { DocumentCompareRoute, NavigableRoute } from '../../studio/src/projectNavigation'
 import { createSelectionChannel } from '../../studio/src/selectionChannel'
 import { Button, ModalDialog, Panel, Toast } from '../../studio/src/ui'
 import ProfileMenu from '../../studio/src/ui/ProfileMenu'
@@ -52,6 +53,9 @@ import {
   pruneDeletedDocument,
   pruneDeletedProject,
   pushRoute,
+  rememberComparison,
+  resolveInspectorView,
+  retainDocumentOrigin,
   routeDocumentId,
   routeExtractionId,
   routeProjectId,
@@ -151,7 +155,7 @@ export function resolveAdmitTargets(
 }
 
 type BoardDialog =
-  | { kind: 'stop'; id: string; resolve?: (confirmed: boolean) => void; reject?: (reason: unknown) => void }
+  | { kind: 'stop'; id: string; restartJob?: () => Promise<void>; resolve?: (confirmed: boolean) => void; reject?: (reason: unknown) => void }
   | { kind: 'reprocess'; id: string; documentId: string; requestKey: string }
   | { kind: 'models' }
 
@@ -181,34 +185,23 @@ export function batchJobForSource(sourceIds: readonly string[], jobIds: readonly
   return index >= 0 ? jobIds[index] : undefined
 }
 
-/**
- * Resolves the rail panel and selected job ID when switching Inspector views.
- * Preserves a freshly admitted `targetJobId` (or pending newly admitted job before refresh lands)
- * so re-running an extraction never snaps back to the previous render's stale `latestJobId`.
- */
-export function resolveInspectorView(panel: InspectorView, jobId: string): InspectorView {
-  return jobId && panel !== 'history' && panel !== 'compare' ? 'results' : panel
-}
+export { resolveInspectorView } from './navigation.ts'
 
 export function resolveViewSelection(
   next: InspectorView,
   context: {
     latestJobId?: string
+    pinnedJobId?: string
     pendingAdmittedJobId?: string
     targetJobId?: string
   },
 ): { panel: InspectorView; jobId: string | undefined } {
-  if (next === 'results') {
-    const resolvedJobId = context.targetJobId ?? context.pendingAdmittedJobId ?? context.latestJobId
-    return {
-      panel: resolvedJobId ? 'chat' : 'results',
-      jobId: resolvedJobId,
-    }
-  }
-  if (next === 'history') {
-    return { panel: next, jobId: context.targetJobId }
-  }
-  return { panel: next, jobId: undefined }
+  const { latestJobId, pinnedJobId, pendingAdmittedJobId, targetJobId } = context
+  const jobId = next === 'results'
+    ? targetJobId ?? pendingAdmittedJobId ?? pinnedJobId ?? latestJobId
+    : next === 'history' ? targetJobId ?? pinnedJobId
+      : next === 'compare' ? pinnedJobId ?? latestJobId : pinnedJobId
+  return { panel: next, jobId }
 }
 
 /**
@@ -297,15 +290,16 @@ export async function runGuardedNavigation(options: {
 
 /**
  * Resolves the source revision shown in the PDF viewer and read by the docked Q&A assistant:
- * when viewing Results on an extraction, uses that extraction's pinned `sourceRevisionId`;
- * otherwise uses the document's current source revision.
+ * an explicitly opened extraction keeps its revision across Chat, Template,
+ * History and Results. A document opened without a pin follows reprocessing.
  */
 export function resolveDisplayedSourceRevisionId(
   view: InspectorView,
   source: Pick<DesktopWorkspaceState['sources'][number], 'id'> | undefined,
   job: Pick<JobSummary, 'inputs'> | undefined,
+  pinned = false,
 ): string | undefined {
-  return view === 'results' && job ? job.inputs.sourceRevisionId : source?.id
+  return (view === 'results' || pinned) && job ? job.inputs.sourceRevisionId : source?.id
 }
 
 export type ViewerSourceResolution = {
@@ -339,7 +333,7 @@ export function resolveViewerSource(input: {
       historicalBanner: isHistorical ? 'Showing the source revision saved with this compared extraction.' : null,
     }
   }
-  if (view === 'results' && displayedPdfId && currentSourceId && displayedPdfId !== currentSourceId) {
+  if (displayedPdfId && currentSourceId && displayedPdfId !== currentSourceId) {
     const matchedPinned = pinnedSource && pinnedSource.extractionId === shownJobId ? pinnedSource.source : null
     return {
       pdfId: displayedPdfId,
@@ -366,7 +360,8 @@ export type CompareSourceState = {
 
 export type CompareEvidenceDispatchDeps = {
   getCurrentDocumentId?: () => string | undefined
-  getCurrentDocument: () => ParsedDocument | null
+  getCurrentSource: () => PinnedExtractionSource | null
+  getInspectedSourceId: () => string | undefined
   getCurrentSourceId: () => string | undefined
   getJobSourceRevisionId: (extractionId: string) => string | null
   getCachedCompareSource: () => CompareSourceState | null
@@ -411,18 +406,32 @@ export function dispatchCompareEvidence(
     || (context.currentSource === true && !revisionDisagrees)
     || (context.currentSource === undefined && revisionMatches)
 
+  const originDocumentId = deps.getCurrentDocumentId?.()
+  const jump = (source: PinnedExtractionSource, revisionId: string | null, anchor: ParsedEvidenceAnchor) => {
+    // Clearing the override restores the inspected reading. That can be older than the current one.
+    const useDefault = context?.currentSource !== false && revisionId !== null
+      && revisionId === deps.getCurrentSourceId()
+      && revisionId === deps.getInspectedSourceId() && deps.getCurrentSource() !== null
+    deps.setCompareSource(!targetId || useDefault ? null : {
+      ...(originDocumentId ? { documentId: originDocumentId } : {}),
+      extractionId: targetId,
+      sourceRevisionId: revisionId,
+      source,
+    })
+    deps.onJump(anchor, link, revisionId ?? deps.getCurrentSourceId() ?? null)
+  }
+
   if (isCurrentSourceMatch) {
-    const currentAnchor = filterAnchor(deps.getCurrentDocument())
-    if (currentAnchor) {
-      deps.setCompareSource(null)
-      deps.onJump(currentAnchor, link, currentSourceId ?? null)
+    const currentSource = deps.getCurrentSource()
+    const currentAnchor = filterAnchor(currentSource?.document ?? null)
+    if (currentSource && currentAnchor) {
+      jump(currentSource, currentSourceId ?? null, currentAnchor)
       return
     }
   }
 
   if (!targetId) return
 
-  const originDocumentId = deps.getCurrentDocumentId?.()
   const cached = deps.getCachedCompareSource()
   if (
     cached
@@ -443,20 +452,7 @@ export function dispatchCompareEvidence(
     if (originDocumentId && deps.getCurrentDocumentId && deps.getCurrentDocumentId() !== originDocumentId) return
     const historicalAnchor = filterAnchor(loaded.document)
     if (!historicalAnchor) return
-    const liveSourceId = deps.getCurrentSourceId()
-    const matchesLive = Boolean(targetSourceRevisionId && liveSourceId && targetSourceRevisionId === liveSourceId && context?.currentSource !== false)
-    if (matchesLive) {
-      deps.setCompareSource(null)
-      deps.onJump(historicalAnchor, link, liveSourceId ?? null)
-    } else {
-      deps.setCompareSource({
-        ...(originDocumentId ? { documentId: originDocumentId } : {}),
-        extractionId: targetId,
-        sourceRevisionId: targetSourceRevisionId,
-        source: loaded,
-      })
-      deps.onJump(historicalAnchor, link, targetSourceRevisionId ?? liveSourceId ?? null)
-    }
+    jump(loaded, targetSourceRevisionId, historicalAnchor)
   }, () => {})
 }
 
@@ -623,7 +619,7 @@ export function shouldGuardJobViewSwitch(
 }
 
 export function selectHistoricalJob(options: {
-  job: Pick<JobSummary, 'id' | 'documentId' | 'inputs'> & { extractionSchemaId?: string | null }
+  job: Pick<JobSummary, 'id' | 'documentId' | 'inputs'> & Partial<Pick<JobSummary, 'extractionSchemaId' | 'templateChanges' | 'resultSchemaRevisionId'>>
   currentDocumentId: string
   currentSelectedSchemaId: string | null
   currentJobId?: string
@@ -649,8 +645,7 @@ export function selectHistoricalJob(options: {
   if (!job.documentId) return false
   const current = sources.find(s => s.documentId === job.documentId)
   if (!current) return false
-  const revRow = schemas.find(s => s.id === job.inputs.schemaRevisionId)
-  const nextSchemaId = job.extractionSchemaId ?? revRow?.extractionSchemaId ?? null
+  const nextSchemaId = templateForResult(job, schemas, options.nextCut)
   const commit = () => {
     commitSelect(current.documentId, job.id, options.nextCut)
     if (nextSchemaId) onSelectSchema(nextSchemaId)
@@ -804,12 +799,20 @@ export function resolveSchemaIdForExtraction(
   extractionId: string | null | undefined,
   jobs: readonly DesktopJobSummary[],
   schemas: readonly DesktopSchemaRecord[],
+  cut?: SavedReviewCut,
 ): string | null {
-  if (!extractionId) return null
-  const matchedJob = jobs.find(j => j.id === extractionId)
-  if (!matchedJob) return null
-  if (matchedJob.extractionSchemaId) return matchedJob.extractionSchemaId
-  return schemas.find(s => s.id === matchedJob.inputs.schemaRevisionId)?.extractionSchemaId ?? null
+  const job = extractionId && jobs.find(j => j.id === extractionId)
+  return job ? templateForResult(job, schemas, cut) : null
+}
+
+function templateForResult(
+  job: Pick<JobSummary, 'inputs'> & Partial<Pick<JobSummary, 'extractionSchemaId' | 'templateChanges' | 'resultSchemaRevisionId'>>,
+  schemas: readonly DesktopSchemaRecord[],
+  cut?: SavedReviewCut,
+) {
+  const producer = cut && job.templateChanges?.findLast(change => change.from <= cut.snapshotVersion)
+  return producer?.extractionSchemaId ?? job.extractionSchemaId
+    ?? schemas.find(s => s.id === (job.resultSchemaRevisionId ?? job.inputs.schemaRevisionId))?.extractionSchemaId ?? null
 }
 
 /**
@@ -875,9 +878,11 @@ export async function queuePdfSelection(options: Omit<Parameters<typeof queueTic
     if (positions.length) notices.push(`${positions.length === 1 ? 'Item' : 'Items'} ${positions.join(', ')}. ${advice}`)
   }
   let admitted = 0, failed = 0
+  let submitted = false
   if (files.length) {
     try {
       await prepare()
+      submitted = true
       await queueTicketsInChunks({
         ...request, files,
         onChunkQueued: queued => {
@@ -895,7 +900,7 @@ export async function queuePdfSelection(options: Omit<Parameters<typeof queueTic
   const counts = [`${selected} selected.`, `${admitted - failed} queued.`]
   if (rejected.length) counts.push(`${rejected.length} skipped.`)
   if (failed) counts.push(`${failed} failed. See Sources for details.`)
-  if (admitted < files.length) counts.push(`${files.length - admitted} unconfirmed. Check Sources before selecting the missing files again.`)
+  if (submitted && admitted < files.length) counts.push(`${files.length - admitted} unconfirmed. Check Sources before selecting the missing files again.`)
   return [...counts, ...notices].join(' ')
 }
 
@@ -1221,6 +1226,7 @@ export function directBatchResume(summary: BatchConsentSummary): BatchResumeDeci
 export async function confirmStopExtraction(options: {
   id: string
   stopJob: (id: string) => Promise<unknown>
+  restartJob?: () => Promise<void>
   resolve?: (confirmed: boolean) => void
   reject?: (reason: unknown) => void
   refresh?: () => void
@@ -1228,7 +1234,8 @@ export async function confirmStopExtraction(options: {
 }): Promise<void> {
   const { id, stopJob, resolve, reject, refresh, close } = options
   try {
-    await stopJob(id)
+    if (options.restartJob) await options.restartJob()
+    else await stopJob(id)
     resolve?.(true)
   } catch (reason) {
     if (reject) reject(reason)
@@ -1375,6 +1382,7 @@ function Board({
   projectId,
   route,
   preferredPanel,
+  onCompareChange,
   documentId,
   activeDocumentId,
   jobId,
@@ -1397,12 +1405,13 @@ function Board({
   projectId: string
   route: NavigableRoute
   preferredPanel?: InspectorView
+  onCompareChange: (compare: DocumentCompareRoute) => void
   activeDocumentId: string | null
   /** Stable `document.id` of the open PDF, or empty on the Project overview. */
   documentId: string
   jobId: string
-  select: (documentId?: string, jobId?: string, cut?: SavedReviewCut) => void
-  commitSelect?: (documentId?: string, jobId?: string, cut?: SavedReviewCut) => void
+  select: (documentId?: string, jobId?: string, cut?: SavedReviewCut, panel?: InspectorView) => void
+  commitSelect?: (documentId?: string, jobId?: string, cut?: SavedReviewCut, panel?: InspectorView) => void
   onNavigate: (next: NavigableRoute, replace?: boolean, panel?: InspectorView) => void
   onDeleteSourceDocument: (sourceDocumentId: string) => Promise<void>
   onDownloadSourceDocument: (sourceDocumentId: string, name: string) => Promise<void>
@@ -1417,18 +1426,7 @@ function Board({
 }) {
   const { data, work, refresh } = useSession()
   const { jobs, schemas, sources, preparation } = data
-  const [panel, setPanel] = useState<InspectorView>(
-    () => (route.kind === 'document' && route.compare ? 'compare' : (preferredPanel ?? 'chat')),
-  )
-  const routeCompareKey = route.kind === 'document' && route.compare ? JSON.stringify(route.compare) : null
-  useEffect(() => {
-    if (routeCompareKey) {
-      setPanel('compare')
-    } else if (preferredPanel) {
-      setPanel(preferredPanel)
-    }
-  }, [routeCompareKey, preferredPanel, documentId])
-  const view: InspectorView = resolveInspectorView(panel, jobId)
+  const view = resolveInspectorView(route.kind === 'document' && route.compare ? 'compare' : preferredPanel, jobId)
   const currentViewRef = useRef<InspectorView>(view)
   currentViewRef.current = view
   const boardNavGenRef = useRef(0)
@@ -1480,18 +1478,19 @@ function Board({
   const routeExtractionForSync = route.kind === 'document'
     ? (route.extractionId ?? (route.compare?.mode === 'runs' ? (route.compare.targetExtractionId ?? route.compare.baselineExtractionId) : null))
     : null
+  const routeCut = route.kind === 'document' ? route.reviewCut : undefined
   const lastSyncedExtractionRef = useRef<string | null>(null)
   useEffect(() => {
     if (!routeExtractionForSync) {
       lastSyncedExtractionRef.current = null
       return
     }
-    if (lastSyncedExtractionRef.current === routeExtractionForSync) return
-    const ownerSchemaId = resolveSchemaIdForExtraction(routeExtractionForSync, jobs, schemas)
-    if (!ownerSchemaId) return
-    lastSyncedExtractionRef.current = routeExtractionForSync
+    const ownerSchemaId = resolveSchemaIdForExtraction(routeExtractionForSync, jobs, schemas, routeCut)
+    const key = `${routeExtractionForSync}:${ownerSchemaId}`
+    if (!ownerSchemaId || lastSyncedExtractionRef.current === key) return
+    lastSyncedExtractionRef.current = key
     selectSchema(ownerSchemaId)
-  }, [routeExtractionForSync, jobs, schemas, selectSchema])
+  }, [routeExtractionForSync, routeCut, jobs, schemas, selectSchema])
   const handleSchemaDeleted = useCallback((deletedId: string) => {
     setDeletedSchemaIds(current => {
       const next = new Set(current)
@@ -1699,7 +1698,7 @@ function Board({
   const activeCompareSource = compareSource && (!compareSource.documentId || compareSource.documentId === source?.documentId)
     ? compareSource
     : null
-  const pdfId = resolveDisplayedSourceRevisionId(view, source, job)
+  const pdfId = resolveDisplayedSourceRevisionId(view, source, job, Boolean(jobId))
   const activeBaseDocument = activeBaseSource?.document ?? null
   const viewerSource = resolveViewerSource({
     view,
@@ -1719,8 +1718,10 @@ function Board({
   useLayoutEffect(() => { currentDocumentIdRef.current = source?.documentId }, [source?.documentId])
   const currentSourceIdRef = useRef(source?.id)
   useLayoutEffect(() => { currentSourceIdRef.current = source?.id }, [source?.id])
-  const activeBaseDocumentRef = useRef(activeBaseDocument)
-  useLayoutEffect(() => { activeBaseDocumentRef.current = activeBaseDocument }, [activeBaseDocument])
+  const inspectedSourceIdRef = useRef(pdfId)
+  useLayoutEffect(() => { inspectedSourceIdRef.current = pdfId }, [pdfId])
+  const activeBaseSourceRef = useRef(activeBaseSource)
+  useLayoutEffect(() => { activeBaseSourceRef.current = activeBaseSource }, [activeBaseSource])
   const viewerPdfIdRef = useRef(viewerSource.pdfId)
   useLayoutEffect(() => { viewerPdfIdRef.current = viewerSource.pdfId }, [viewerSource.pdfId])
 
@@ -1740,10 +1741,12 @@ function Board({
     link?: ReviewEvidenceLink,
     context?: CompareEvidenceContext,
   ) => {
+    setEvidenceRequest(null)
     dispatchCompareEvidence(
       {
         getCurrentDocumentId: () => currentDocumentIdRef.current,
-        getCurrentDocument: () => activeBaseDocumentRef.current,
+        getCurrentSource: () => activeBaseSourceRef.current,
+        getInspectedSourceId: () => inspectedSourceIdRef.current,
         getCurrentSourceId: () => currentSourceIdRef.current,
         getJobSourceRevisionId: targetId => jobsRef.current.find(j => j.id === targetId)?.inputs.sourceRevisionId ?? null,
         getCachedCompareSource: () => compareSourceRef.current,
@@ -1773,6 +1776,7 @@ function Board({
       : undefined
     const resolved = resolveViewSelection(next, {
       latestJobId: latest?.id,
+      pinnedJobId: jobId || undefined,
       pendingAdmittedJobId,
       targetJobId,
     })
@@ -1781,9 +1785,8 @@ function Board({
         boardNavGenRef.current += 1
         currentViewRef.current = next
       }
-      setPanel(resolved.panel)
       const retainedCut = route.kind === 'document' && route.extractionId === resolved.jobId ? route.reviewCut : undefined
-      if (source) (commitSelect ?? select)(source.documentId, resolved.jobId, retainedCut)
+      if (source) (commitSelect ?? select)(source.documentId, resolved.jobId, retainedCut, resolved.panel)
     }
     if (source && guardNavigation && shouldGuardJobViewSwitch(shownId, resolved.jobId, latest?.id)) {
       guardNavigation(apply)
@@ -1804,8 +1807,7 @@ function Board({
       schemas,
       guardNavigation: guardNavigation ?? (fn => fn()),
       commitSelect: (nextDocId, nextJobId, nextCut) => {
-        setPanel('chat')
-        ;(commitSelect ?? select)(nextDocId, nextJobId, nextCut)
+        ;(commitSelect ?? select)(nextDocId, nextJobId, nextCut, 'results')
         onSelected?.()
       },
       onSelectSchema: selectSchema,
@@ -1878,6 +1880,7 @@ function Board({
     expectedTargetOverride?: Target,
     expectedReasoningTargetOverride?: Target | null,
     batchStrategy?: 'ARTICLE' | 'CATALOG',
+    restart?: { extractionId: string; expectedVersion: number },
   ): Promise<string | undefined> {
     const { target, reasoningTarget } = resolveAdmitTargets(
       data,
@@ -1903,6 +1906,7 @@ function Board({
       if (mode === 'single') {
         ids = await call<string[]>('admit', {
           ...destination, request: crypto.randomUUID(), mode, schemaId: schemaRevisionId, sourceIds: [...sourceRevisionIds],
+          ...(restart && { restart }),
         })
       } else {
         if (!batchStrategy) throw Error('invalid_batch_selection')
@@ -1946,7 +1950,11 @@ function Board({
     }
   }
 
-  async function controlExtraction(targetJob: JobSummary, action: 'pause' | 'resume' | 'resume-saved' | 'retry' | 'restart' | 'stop'): Promise<boolean | void> {
+  async function controlExtraction(
+    targetJob: JobSummary,
+    action: 'pause' | 'resume' | 'resume-saved' | 'retry' | 'restart' | 'stop',
+    replaceOnConfirm?: (fresh: DesktopWorkspaceState) => Promise<void>,
+  ): Promise<boolean | void> {
     if (action === 'pause') {
       await call('control', { id: targetJob.id, intent: 'PAUSE' })
       refresh?.()
@@ -1967,7 +1975,10 @@ function Board({
         }
         open(current => {
           if (current?.kind === 'stop') current.resolve?.(false)
-          return { kind: 'stop', id: targetJob.id, resolve: settle, reject: fail }
+          const restartJob = replaceOnConfirm
+            ? async () => replaceOnConfirm(await call<DesktopWorkspaceState>('state', { projectId }))
+            : undefined
+          return { kind: 'stop', id: targetJob.id, restartJob, resolve: settle, reject: fail }
         })
       })
     }
@@ -2060,13 +2071,12 @@ function Board({
       onNavigate={(next, replace) => {
         if (next.kind === 'document') {
           const targetExtractionId = next.extractionId ?? (next.compare?.mode === 'runs' ? (next.compare.targetExtractionId ?? next.compare.baselineExtractionId) : undefined)
-          const ownerSchemaId = resolveSchemaIdForExtraction(targetExtractionId, jobs, schemas)
+          const ownerSchemaId = resolveSchemaIdForExtraction(targetExtractionId, jobs, schemas, next.reviewCut)
           if (ownerSchemaId) {
-            lastSyncedExtractionRef.current = targetExtractionId ?? null
+            lastSyncedExtractionRef.current = `${targetExtractionId}:${ownerSchemaId}`
             selectSchema(ownerSchemaId)
           }
           const nextPanel: InspectorView = next.compare ? 'compare' : next.extractionId ? 'results' : 'chat'
-          setPanel(nextPanel)
           setRailOpen(true)
           onNavigate(next, replace, nextPanel)
           return
@@ -2080,14 +2090,13 @@ function Board({
       onDismissIngestion={handleDismissIngestion}
       onDeleteSource={onDeleteSourceDocument}
       onDownloadSource={onDownloadSourceDocument}
-      openDocument={docId => { setPanel('chat'); setRailOpen(true); select(docId) }}
+      openDocument={docId => { setRailOpen(true); select(docId) }}
       getNavLocation={readBoardLocation}
       onOpenTemplate={(extractionSchemaId, origin) => {
         if (origin && !shouldOpenCreatedTemplate(origin, readBoardLocation(), sources.length > 0)) return
         selectSchema(extractionSchemaId)
         const targetDoc = sources.find(s => s.documentId === activeDocumentId) ?? sources[0]
         if (targetDoc) {
-          setPanel('schema')
           setRailOpen(true)
           onNavigate(
             { kind: 'document', projectContextId: projectId, sourceDocumentId: targetDoc.documentId },
@@ -2169,6 +2178,7 @@ function Board({
           uploading={ingestions.some(row => row.status === 'queued' || row.status === 'parsing')}
           onOpenProject={() => onNavigate({ kind: 'project', projectContextId: projectId, tab: 'sources' })}
           initialCompare={route.kind === 'document' ? (route.compare ?? null) : null}
+          onCompareChange={view === 'compare' ? onCompareChange : undefined}
           getNavLocation={readBoardLocation}
           registerBeforeExit={registerBeforeExit}
           admitting={isReviewLockedForAdmission({
@@ -2208,6 +2218,7 @@ function Board({
           setStoppingDialogId(stopDialog.id)
           void confirmStopExtraction({
             id: stopDialog.id,
+            restartJob: stopDialog.restartJob,
             stopJob: id => call('control', { id, intent: 'STOP' }),
             resolve: stopDialog.resolve,
             reject: stopDialog.reject,
@@ -2221,6 +2232,7 @@ function Board({
         },
       }}>
         <p>Stopping is permanent. You cannot resume this extraction. Saved results and corrections will be kept.</p>
+        {dialog.restartJob && <p>The current extraction stops only if the replacement starts. Running again with the current template may incur new charges.</p>}
       </Dialog>
     )}
   </>
@@ -2244,7 +2256,7 @@ export default function App() {
     documentId: currentLocationRef.current.documentId,
     navGen: navGenRef.current,
   }), [])
-  const [dialog, open] = useState<'connections' | 'archive'>()
+  const [dialog, open] = useState<'connections' | 'archive' | 'codex'>()
   const [connectionsApplying, setConnectionsApplying] = useState(false)
   const lastBatchResumeDecisionRef = useRef<BatchResumeDecision | null>(null)
   const reprocessDefaultsRef = useRef<{ ocr: boolean; ocrModel: OcrModel } | undefined>(undefined)
@@ -2260,6 +2272,7 @@ export default function App() {
   const [busy, setBusy] = useState(''), [error, setError] = useState(''), [notice, setNotice] = useState('')
   const [revision, update] = useState(0)
   const lock = useRef(false)
+  const templateExit = useTemplateExit()
   const beforeExitRef = useRef<(() => Promise<void>) | null>(null)
   const appNavSeqRef = useRef(0)
   const cancelShellNavRef = useRef<(() => void) | null>(null)
@@ -2274,8 +2287,10 @@ export default function App() {
     cancelShellNavRef.current = cancel
   }, [])
   const ensureBeforeExit = useCallback(async () => {
+    if (!templateExit.canLeave()) throw new Error('Resolve the open template changes before leaving.')
     await navigateWithFlush(beforeExitRef.current, () => {})
-  }, [])
+    if (!templateExit.canLeave()) throw new Error('Resolve the open template changes before leaving.')
+  }, [templateExit])
   const guardNavigation = useCallback((navigate: () => void) => {
     cancelShellNavRef.current?.()
     void runGuardedNavigation({
@@ -2301,7 +2316,7 @@ export default function App() {
   useEffect(() => {
     const unbindTray = bindTrayQuitFlush(
       onFlushBeforeQuit,
-      () => beforeExitRef.current,
+      () => ensureBeforeExit,
       ackQuitFlush,
       reason => setError(explainDesktopError(reason)),
     )
@@ -2320,7 +2335,7 @@ export default function App() {
       if (typeof window !== 'undefined') window.removeEventListener('blur', flushOnBackground)
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [])
+  }, [ensureBeforeExit])
   const loadHardware = useCallback(async (refreshProbe: boolean) => {
     const seq = ++hardwareSeq.current
     setHardwareLoading(true)
@@ -2439,13 +2454,14 @@ export default function App() {
     [],
   )
   const panel = archive && <Archive status={archive} active={!!data?.active} close={() => open(undefined)}
-    beforeInstallUpdate={() => beforeExitRef.current?.() ?? Promise.resolve()}
+    beforeInstallUpdate={ensureBeforeExit}
     refresh={() => { open(undefined); setArchive(undefined); setData(undefined); update(v => v + 1) }} />
   if (archive?.recovery || archive?.restart) return panel
   if (!data) return <main className="grid h-dvh place-content-center gap-2 text-secondary"><p>{error || 'Opening archive…'}</p>{error && <Button onClick={() => update(v => v + 1)}>Retry</Button>}</main>
   const project = data.projects.find(p => p.id === projectId)
 
   const applyRouteEntry = (next: NavigableRoute, replace = false, panelPref?: InspectorView) => {
+    if (!templateExit.canLeave()) return
     const prevProjectId = routeProjectId(currentRouteEntry(historyRef.current).route)
     appNavSeqRef.current += 1
     navGenRef.current += 1
@@ -2466,7 +2482,7 @@ export default function App() {
     }
     applyRouteEntry(next, replace, panelPref)
   }
-  const commitSelect = (nextDocumentId = '', nextJobId = '', reviewCut?: SavedReviewCut) => {
+  const commitSelect = (nextDocumentId = '', nextJobId = '', reviewCut?: SavedReviewCut, nextPanel?: InspectorView) => {
     const activeProjectId = currentLocationRef.current.projectId
     if (!activeProjectId) return
     const next: NavigableRoute = nextDocumentId
@@ -2477,9 +2493,9 @@ export default function App() {
           ...(nextJobId ? { extractionId: nextJobId, reviewCut } : {}),
         }
       : { kind: 'project', projectContextId: activeProjectId, tab: 'sources' }
-    applyRouteEntry(next)
+    applyRouteEntry(retainDocumentOrigin(currentRouteEntry(historyRef.current).route, next), false, nextPanel)
   }
-  const select = (nextDocumentId = '', nextJobId = '', reviewCut?: SavedReviewCut) => {
+  const select = (nextDocumentId = '', nextJobId = '', reviewCut?: SavedReviewCut, nextPanel?: InspectorView) => {
     const activeProjectId = currentLocationRef.current.projectId
     if (!activeProjectId) return
     const next: NavigableRoute = nextDocumentId
@@ -2490,7 +2506,7 @@ export default function App() {
           ...(nextJobId ? { extractionId: nextJobId, reviewCut } : {}),
         }
       : { kind: 'project', projectContextId: activeProjectId, tab: 'sources' }
-    navigateTo(next)
+    navigateTo(next, false, nextPanel)
   }
   const commitChoose = (id: string, nextDocumentId = '') => {
     const next: NavigableRoute = !id
@@ -2511,7 +2527,7 @@ export default function App() {
   const stepHistory = (direction: 'back' | 'forward') => {
     const snapshot = historyRef.current
     const preview = direction === 'back' ? goBack(snapshot) : goForward(snapshot)
-    if (preview === snapshot) return
+    if (preview === snapshot || !templateExit.canLeave()) return
     const current = currentRouteEntry(snapshot).route
     const previewTarget = currentRouteEntry(preview).route
     const commit = () => {
@@ -2534,6 +2550,7 @@ export default function App() {
     commit()
   }
   const confirmShellNavigation = async (next: NavigableRoute): Promise<boolean> => {
+    if (!templateExit.canLeave()) return false
     const current = currentRouteEntry(historyRef.current).route
     if (!isLeavingDocumentRoute(current, next)) return true
     try {
@@ -2589,7 +2606,8 @@ export default function App() {
       refresh()
     }
   }
-  const connect = () => { setError(''); setNotice(''); open('connections') }
+  const configure = (target: 'connections' | 'codex') => { setError(''); setNotice(''); open(target) }
+  const connect = () => configure('connections')
   const openWizard = () => { setError(''); setNotice(''); setWizardOpen(true) }
   const showWizard = wizardOpen || shouldAutoOpenWizard(data, archive, wizardDismissed)
   const settings = (
@@ -2597,7 +2615,7 @@ export default function App() {
       <Button onClick={connect}>Configure models</Button>
       <Button disabled={!!busy} onClick={openWizard}>Setup wizard</Button>
       <Button disabled={!!busy} onClick={() => open('archive')}>Backup &amp; updates</Button>
-      <Button onClick={() => void quitWithFlush(beforeExitRef.current, () => call('exit')).catch(e => setError(explainDesktopError(e)))}>Quit FREE</Button>
+      <Button onClick={() => void quitWithFlush(ensureBeforeExit, () => call('exit')).catch(e => setError(explainDesktopError(e)))}>Quit FREE</Button>
     </ProfileMenu>
   )
   return (
@@ -2624,34 +2642,37 @@ export default function App() {
                 onConfigure={connect}
                 session={!data.connections.length ? <div className="min-w-0 flex-1">
                   {!data.projects.length && <button className="mb-3 cursor-pointer text-secondary font-semibold text-accent"
-                    onClick={connect} title="Sign in with Codex or configure an API key connection.">Configure Codex</button>}
+                    onClick={() => configure('codex')} title="Set up the local Codex CLI connection.">Configure Codex</button>}
                   {settings}
                 </div> : settings}
               >
                 {active => project && data.projectId === projectId ? (
-                  <Board
-                    key={project.id}
-                    activeDocumentId={active}
-                    column={column}
-                    projectId={project.id}
-                    route={route}
-                    preferredPanel={activeEntry.panel}
-                    documentId={documentId}
-                    jobId={jobId}
-                    select={select}
-                    commitSelect={commitSelect}
-                    onNavigate={navigateTo}
-                    onDeleteSourceDocument={handleDeleteSourceDocument}
-                    onDownloadSourceDocument={handleDownloadSourceDocument}
-                    onResumeBatch={handleResumeBatch}
-                    guardNavigation={guardNavigation}
-                    ensureBeforeExit={ensureBeforeExit}
-                    getNavLocation={getNavLocation}
-                    onHome={() => choose('')}
-                    onOpenWizard={openWizard}
-                    registerBeforeExit={registerBeforeExit}
-                    onReprocessDefaultsChange={defaults => { reprocessDefaultsRef.current = defaults }}
-                  />
+                  <TemplateExit.Provider value={templateExit}>
+                    <Board
+                      key={project.id}
+                      activeDocumentId={active}
+                      column={column}
+                      projectId={project.id}
+                      route={route}
+                      preferredPanel={activeEntry.panel}
+                      onCompareChange={compare => setHistory(state => rememberComparison(state, activeEntry, compare))}
+                      documentId={documentId}
+                      jobId={jobId}
+                      select={select}
+                      commitSelect={commitSelect}
+                      onNavigate={navigateTo}
+                      onDeleteSourceDocument={handleDeleteSourceDocument}
+                      onDownloadSourceDocument={handleDownloadSourceDocument}
+                      onResumeBatch={handleResumeBatch}
+                      guardNavigation={guardNavigation}
+                      ensureBeforeExit={ensureBeforeExit}
+                      getNavLocation={getNavLocation}
+                      onHome={() => choose('')}
+                      onOpenWizard={openWizard}
+                      registerBeforeExit={registerBeforeExit}
+                      onReprocessDefaultsChange={defaults => { reprocessDefaultsRef.current = defaults }}
+                    />
+                  </TemplateExit.Provider>
                 ) : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
               </Shell>
               {!dialog && !showWizard && (busy || error || notice) && (
@@ -2663,7 +2684,7 @@ export default function App() {
                 </div>
               )}
               {dialog === 'archive' && panel}
-              {dialog === 'connections' && (
+              {(dialog === 'connections' || dialog === 'codex') && (
                 <ModalDialog
                   ariaLabel="Model Configuration"
                   dismissDisabled={connectionsApplying}
@@ -2674,6 +2695,7 @@ export default function App() {
                   className="m-auto max-h-[92dvh] w-[min(96vw,58rem)] overflow-y-auto rounded-2xl bg-transparent p-0 text-ink shadow-lift backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]"
                 >
                   <Connections
+                    initialProvider={dialog === 'codex' ? 'codex-cli' : undefined}
                     onClose={() => {
                       if (!connectionsApplying) open(undefined)
                     }}

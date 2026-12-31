@@ -263,12 +263,15 @@ export async function getDocumentReopenSnapshot(
   sourceDocumentId: string,
   signal?: AbortSignal,
   extractionId?: string,
+  snapshotVersion?: number,
 ): Promise<DocumentSnapshot> {
   await awaitPendingSchemaWrites(projectContextId, signal)
   const template = selectedTemplateId(projectContextId)
   const params = new URLSearchParams()
-  if (extractionId) params.set('extractionId', extractionId)
-  else if (template && canonicalUuidSchema.safeParse(template).success) params.set('extractionSchemaId', template)
+  if (extractionId) {
+    params.set('extractionId', extractionId)
+    if (snapshotVersion !== undefined) params.set('snapshotVersion', String(snapshotVersion))
+  } else if (template && canonicalUuidSchema.safeParse(template).success) params.set('extractionSchemaId', template)
   const query = params.size ? '?' + params.toString() : ''
   return request(
     `/api/project-contexts/${projectContextId}/source-documents/${sourceDocumentId}/reopen${query}`,

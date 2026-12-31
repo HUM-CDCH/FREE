@@ -3,7 +3,7 @@
  *
  *  Env: KEI_STAND_IN_DATABASE_URL, KEI_STAND_IN_SCHEMA, KEI_STAND_IN_PORT (0 = any; the chosen port is printed as
  *  `kei stand-in serving <port>` once launched) and KEI_STAND_IN_FIXTURE (a directory with a version 5 `result.json`
- *  and `pages/<n>.json`; Studio's test/fixtures/kei-exp by default). SIGTERM closes the stand-in and exits 0.
+ *  and `pages/<n>.json`; Studio's test/fixtures/kei-exp by default). SIGTERM or an opted-in stdin EOF closes the stand-in and exits 0.
  *
  *  Control: POST /control/policy (a StandInPolicy, merged into the current one; it starts `'auto'`), GET /control/held
  *  (the decisions a `'hold'` parked, as HeldWork), POST /control/answer ({ workflowId } and a StandInAnswer), which
@@ -137,16 +137,20 @@ function send(response: ServerResponse, status: number, body: unknown) {
 }
 
 let stopping = false
-for (const signal of ['SIGTERM', 'SIGINT'] as const)
-  process.on(signal, () => {
-    if (stopping) return
-    stopping = true
-    standIn.close().then(
-      () => process.exit(0),
-      (error: unknown) => {
-        console.error('The kei stand-in failed to stop:', error)
-        process.exit(1)
-      },
-    )
-  })
+function stop() {
+  if (stopping) return
+  stopping = true
+  standIn.close().then(
+    () => process.exit(0),
+    (error: unknown) => {
+      console.error('The kei stand-in failed to stop:', error)
+      process.exit(1)
+    },
+  )
+}
+for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, stop)
+if (process.env.KEI_STAND_IN_STOP_ON_EOF === '1') {
+  process.stdin.once('end', stop)
+  process.stdin.resume()
+}
 process.stdout.write(`kei stand-in serving ${new URL(standIn.readUrl).port}\n`)

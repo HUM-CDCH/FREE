@@ -74,6 +74,7 @@ const {
   destination,
   effectiveRoleTarget,
   extractDestinations,
+  extractionDestinationsLabel,
   sameTarget,
 } = await import('../ui/session.ts')
 
@@ -442,7 +443,7 @@ test('desktopProviderConfigApi helpers enforce official hosts, Article reader co
   assert.match(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, reading: 'source_batch' } }) ?? '', /source-spans/i)
   assert.equal(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, context: 'bounded' } }), null)
   assert.equal(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, grounding: 'quoted', evidence_policy: 'schema' } }), null)
-  assert.ok(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, grounding: 'off' } }))
+  assert.equal(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, grounding: 'off' } }), null)
 
   // Loopback & auto-probe gating: CLI + loopback + saved unchanged endpoints auto-probe; new/changed remote hosts do not.
   assert.equal(isLoopbackHttpUrl('http://127.0.0.1:11434'), true)
@@ -490,6 +491,141 @@ test('desktopProviderConfigApi helpers enforce official hosts, Article reader co
     formatDesktopExtractionModelKey(`${CONN_OPENAI}:gpt-5-mini`, null, prev.connections),
     'OpenAI Primary · gpt-5-mini',
   )
+})
+
+test('Configure Codex opens the local panel with a disposable draft and reuses an existing Codex connection', async () => {
+  const dom = await setupJsdom()
+  dom.trapFetchAndStorage()
+  setDefaultProviderConfigApiForbidden(true)
+  const root = dom.createRoot(dom.container)
+  const calls: string[] = []
+  try {
+    for (const empty of [true, false]) {
+      const payload = makeBaseLoadPayload()
+      if (empty) {
+        payload.config.connections = []
+        payload.config.routes = { interaction: null, schemaSuggestion: null }
+        payload.config.extractionModels = { fields: null, reasoning: null }
+      }
+      const invoke = async <T,>(method: string): Promise<T> => {
+        calls.push(method)
+        if (method === 'providerConfigLoad') return payload as T
+        if (method === 'providerConfigProbe') return { status: 'connected', catalog: [] } as T
+        if (method === 'codexAuthStatus' || method === 'claudeAuthStatus') return { state: 'authenticated' } as T
+        throw new Error(`Unexpected IPC: ${method}`)
+      }
+      const api = createDesktopProviderConfigApi(invoke, {
+        renderCodexRuntime: (connection) => React.createElement('span', { 'data-codex': connection.id }),
+      })
+      await act(async () => {
+        root.render(React.createElement(ProviderConfigApiProvider, { api },
+          React.createElement(Connections, { initialProvider: 'codex-cli' })))
+      })
+      await flushTicks()
+      const tab = () => dom.container.querySelector('[role="tab"][aria-selected="true"]')?.textContent
+      assert.equal(tab(), `Connections · ${empty ? 1 : payload.config.connections.length}`)
+      const panel = dom.container.querySelector('[data-codex]')
+      assert.ok(panel)
+      const discard = [...dom.container.querySelectorAll('button')].find(button => button.textContent === 'Discard')!
+      if (empty) {
+        assert.equal(payload.config.connections.length, 0)
+        await act(async () => { discard.click() })
+        await flushTicks()
+        assert.equal(tab(), 'Connections · 0')
+        assert.equal(dom.container.querySelector('[data-codex]'), null)
+      } else {
+        assert.equal(panel.getAttribute('data-codex'), CONN_CODEX)
+        assert.equal(discard.disabled, true)
+      }
+    }
+    assert.deepEqual(calls.filter(method => !['providerConfigLoad', 'providerConfigProbe', 'codexAuthStatus', 'claudeAuthStatus'].includes(method)), [])
+  } finally {
+    await act(async () => { root.unmount() })
+    setDefaultProviderConfigApiForbidden(false)
+    dom.cleanup()
+  }
+})
+
+test('the Models tab follows the installation inventory when no local OCR preference has been set', async () => {
+  const dom = await setupJsdom()
+  dom.trapFetchAndStorage()
+  const root = dom.createRoot(dom.container)
+  try {
+    const payload = { ...makeBaseLoadPayload(), ocrModel: null }
+    payload.config.ingestionModels = {}
+    payload.ingestionListing.models.ocr[0]!.serving = false
+    payload.ingestionListing.defaults.ocr = 'granite_docling_v2_2b'
+    const api = createDesktopProviderConfigApi(async <T,>(method: string): Promise<T> => {
+      if (method === 'providerConfigLoad') return payload as T
+      if (method === 'providerConfigProbe') return { status: 'connected', catalog: [] } as T
+      throw new Error(`Unexpected IPC: ${method}`)
+    })
+    await act(async () => {
+      root.render(React.createElement(ProviderConfigApiProvider, { api }, React.createElement(Connections)))
+    })
+    await flushTicks()
+    const content = dom.container.textContent ?? ''
+    assert.match(content, /Scanned pages are read by Granite Docling v2 2B/)
+    assert.doesNotMatch(content, /Missing PDF models|Deployment default|Scanned pages are read by Surya 2/)
+  } finally {
+    await act(async () => { root.unmount() })
+    dom.cleanup()
+  }
+})
+
+test('the Models tab shows missing local weights and directs a connected user to pick a field model', async () => {
+  const dom = await setupJsdom()
+  dom.trapFetchAndStorage()
+  const root = dom.createRoot(dom.container)
+  try {
+    const payload = { ...makeBaseLoadPayload(), extractionRoutes: { fields: null, reasoning: null } }
+    payload.config.ingestionModels = {}
+    payload.config.extractionModels = {}
+    payload.config.connections = payload.config.connections.filter(c => c.id === CONN_OLLAMA)
+    payload.config.routes = { interaction: null, schemaSuggestion: null }
+    payload.ingestionListing.models.ocr[0]!.serving = false
+    const api = createDesktopProviderConfigApi(async <T,>(method: string): Promise<T> => {
+      if (method === 'providerConfigLoad') return payload as T
+      if (method === 'providerConfigProbe') return { status: 'connected', catalog: [] } as T
+      throw new Error(`Unexpected IPC: ${method}`)
+    })
+    await act(async () => {
+      root.render(React.createElement(ProviderConfigApiProvider, { api }, React.createElement(Connections)))
+    })
+    await flushTicks()
+    const step = (title: string) => {
+      const section = [...dom.container.querySelectorAll('h3')].find(item => item.textContent === title)?.closest('section')
+      assert.ok(section)
+      return section
+    }
+    const reading = step('Reading documents')
+    const extraction = step('Extracting data')
+    assert.equal(reading.dataset.editing, 'true')
+    assert.match(reading.textContent ?? '', /Missing PDF models.*Surya 2/)
+    const reset = [...reading.querySelectorAll('button')].find(item => item.textContent === 'Use defaults')
+    assert.ok(reset)
+    await act(async () => { reset.click() })
+    assert.equal(reading.dataset.editing, 'false')
+    assert.match(extraction.textContent ?? '', /Choose a model for field values/)
+    assert.doesNotMatch(extraction.textContent ?? '', /Add a connection in the Connections tab first/)
+    assert.match(reading.textContent ?? '', /Missing PDF models.*Surya 2/)
+    assert.doesNotMatch(reading.textContent ?? '', /Scanned pages are read by Surya 2/)
+    const change = [...reading.querySelectorAll('button')].find(item => item.textContent === 'Change')
+    assert.ok(change)
+    await act(async () => { change.click() })
+    assert.equal(reading.dataset.editing, 'true')
+    assert.match(reading.textContent ?? '', /Missing PDF models.*Surya 2/)
+    assert.match(reading.textContent ?? '', /Device default · Surya 2/)
+    assert.doesNotMatch(reading.textContent ?? '', /Deployment default/)
+    const ocr = reading.querySelector<HTMLButtonElement>('[aria-label="Text recognition"]')
+    assert.ok(ocr)
+    await act(async () => { ocr.click() })
+    assert.match(document.body.textContent ?? '', /Not installed/)
+    assert.doesNotMatch(document.body.textContent ?? '', /Not loaded on the OCR server/)
+  } finally {
+    await act(async () => { root.unmount() })
+    dom.cleanup()
+  }
 })
 
 test('Desktop <Connections /> mounts Studio ProviderConfigPage over IPC with zero fetch/localStorage, all 8 providers, manual remote probe, session-only key default, CLI runtimes, dual routes, and Advanced gate', async () => {
@@ -671,6 +807,23 @@ test('Desktop <Connections /> mounts Studio ProviderConfigPage over IPC with zer
     assert.ok(advancedTab)
     await act(async () => { advancedTab.click() })
     await flushTicks(4)
+    const setting = dom.container.querySelector<HTMLSelectElement>('select[aria-label="One-record setting"]')!
+    const verification = [...setting.options].find(option => option.textContent?.endsWith('Verification'))!
+    await act(async () => {
+      setting.value = verification.value
+      setting.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    const radio = (label: string) => [...dom.container.querySelectorAll('label')]
+      .find(node => node.textContent?.trim() === label)!.querySelector<HTMLInputElement>('input[type=radio]')!
+    assert.equal(radio('Check in windows').checked, true)
+    assert.equal(radio('Off').disabled, false, 'Switching verification off also clears large checks')
+    await act(async () => { radio('Off').click() })
+    assert.equal(radio('Off').checked, true)
+    assert.equal(radio('Leave unchecked').checked, true)
+    assert.equal(radio('Check in windows').disabled, true)
+    await act(async () => { radio('Source labels').click() })
+    await act(async () => { radio('Check in windows').click() })
+    assert.equal(radio('Check in windows').checked, true)
     const helpBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('How this works')) as HTMLButtonElement
     assert.ok(helpBtn, 'Expected How this works button in Advanced tab')
     await act(async () => { helpBtn.click() })
@@ -694,6 +847,15 @@ test('direct resume refuses a changed reasoning role and explicit restart pins b
   const dests = extractDestinations(ws)
   assert.equal(dests.fields?.id, CONN_OPENAI)
   assert.equal(dests.reasoning?.id, CONN_ANTHROPIC)
+  const disclosure = extractionDestinationsLabel(ws)
+  assert.ok(disclosure.includes(dests.fields!.model))
+  assert.ok(disclosure.includes(dests.reasoning!.model))
+  assert.doesNotMatch(disclosure, /same as field values|Both calls/)
+  const notice = (model: string) => extractionDestinationsLabel(makeWorkspace({
+    roles: { ...ws.roles, fields: { ...dests.fields!, provider: 'vllm', model } },
+  }))
+  assert.match(notice('instruct'), /Both calls may incur charges/)
+  assert.doesNotMatch(notice('nuMind/NuExtract3-FP8'), /Both calls/)
 
   const pausedDualJob: DesktopJobSummary = {
     id: JOB_1,

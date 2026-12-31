@@ -105,9 +105,40 @@ export function* legacyBatchDigests(pins: Pins, fields: unknown, reasoning: unkn
   }
 }
 
+/** Earlier versions removed members on PDF deletion but kept the digest of
+ * the larger set. Only after matching every surviving document and method
+ * pin, verify the original request and the independent job fingerprints.
+ * No rewrite on load, including for archives already upgraded to v11. */
+export function matchesSurvivingAdmission(
+  batchId: string,
+  storedDigest: string,
+  members: readonly Record<string, unknown>[],
+): boolean {
+  const request = members[0]?.request
+  if (typeof request !== 'string' || !/^[a-f0-9]{64}$/.test(storedDigest)) return false
+  const root = request.split('/')[0]
+  if (!root) return false
+  let digest: string | undefined
+  for (const member of members) {
+    if (member.request !== (member.ordinal === 0 ? root : root + '/' + member.ordinal) ||
+        typeof member.inputs !== 'string') return false
+    // Restore adds this one execution marker after admission, including to completed jobs.
+    const { cleanRestartAfterVersion: _floor, ...initial } = JSON.parse(member.inputs) as Record<string, unknown>
+    if (initial.batchId !== batchId || initial.documentId !== member.sourceDocumentId ||
+        initial.selectionId !== member.selectionId || (initial.mode !== 'sample' && initial.mode !== 'batch') ||
+        typeof initial.requestDigest !== 'string' || !/^[a-f0-9]{64}$/.test(initial.requestDigest) ||
+        fingerprint(initial) !== member.fingerprint) return false
+    // The panel used the batch ID and selection digest. Guided runs had
+    // their own request UUID and a shared digest of the complete command.
+    digest ??= root === batchId ? storedDigest : initial.requestDigest
+    if (initial.requestDigest !== digest) return false
+  }
+  return true
+}
+
 /** Before the document cascades away, validate the original batch identity
  * and index the surviving set in the same transaction. The original requests,
- * selections and checkpoints stay unchanged and replay still verifies them. */
+ * selections and checkpoints stay unchanged. Replay verifies each admission. */
 export function reindexSurvivingBatches(db: DatabaseSync, projectId: string, documentId: string) {
   const batches = db.prepare(`SELECT b.id, b.schemaRevisionId, b.strategy, b.selectionDigest
     FROM batch_extraction b JOIN batch_extraction_member m ON m.batchId=b.id

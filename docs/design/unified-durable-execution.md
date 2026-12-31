@@ -198,7 +198,7 @@ statuses in one `listWorkflows({workflowIDs})` call. A DBOS/store outage is
 **Studio → kei handoff** (ingestion and reprocessing):
 - **`submitToKei`** enqueues the deterministic kei ID through the kei
   `DBOSClient`. It passes the queue, portable arguments, an explicit priority,
-  `workflowTimeoutMS` and the parent's attributes. It is idempotent (M0 #1).
+  `workflowTimeoutMS` and the parent's scope attributes. It is idempotent (M0 #1).
 - **Conversion lane.** Admission counts the PDF's pages and records the lane
   in the workflow input, so recovery and replay keep it. At most
   `SMALL_DOCUMENT_PAGES` (30) pages go to `kei-convert-small`, and more go to
@@ -287,9 +287,13 @@ contentSha256)` is unique.
 - Then `submitToKei` (the admitted conversion lane), `pollKei`, verify
   manifest and pages, translate/package, and commit under the ownership and
   content constraints. A replayed commit returns the same document/revision.
-  The workflow deletes its own staging file on success; a failure keeps it, so `POST
-  …/source-ingestions/<id>/retry` can admit the same bytes again (ADR 0014,
-  4); Retry, dismissal or GC removes it. GC handles the rest.
+  The workflow checks the existing package before reporting success for
+  previously published content. On success it removes its own staging file.
+  A failure, including an unreadable package, retains the upload for
+  `POST …/source-ingestions/<id>/retry` while the bytes remain available
+  (ADR 0014, 4). Retry, dismissal or GC removes the old file.
+  A retry records the previous workflow ID in `retryOf` so that its
+  predecessor stays superseded even after a clock change or database restore.
 
 **`reprocessSource`** keeps its separate request key, fingerprint and
 expected-head checks, before start and at commit. It shares conversion and
@@ -367,6 +371,16 @@ user action carries a client-minted ID (*Client IDs*).
   - For a finished proposal, it deletes that proposal and every older finished
     proposal on the same base, so an older one cannot reappear and a newer
     one from another tab survives. That is how Discard persists.
+  - If a regeneration only rewrites researcher notes, the base can stay
+    current. Keeping every original explicitly dismisses that generation.
+    The client names the base in `discardNoteRewritesFor` and the server
+    deletes only the completed generation on that base. A partial decision
+    leaves the operation available for recovery. In the same tab or desktop
+    window the editor also remembers which original notes were kept, using
+    only their positions on the unchanged revision in session storage. If
+    this storage is unavailable or the session ends, a partial choice may
+    be offered again. An accepted note advances the revision through the
+    ordinary editor save.
   - Deleting a workflow also deletes its deduplication record. A retry of the
     same POST still in flight from another tab could therefore run the edit
     once more and show one more proposal. That costs one model call and
@@ -486,13 +500,18 @@ the scope unreadable immediately; execution and file cleanup can finish later.
   - **kei boot boundary.** Lanes run beside cleanup, so exclusion does not
     protect a cancelled native step. After taking the flock (the previous
     process has exited) and before `DBOS.launch()`, kei reads its boot
-    timestamp from the database clock. A run whose kei workflows all ended
+    timestamp from the database clock and keeps an immutable, in-memory
+    snapshot of the stopped workflows it reads from its own schema. Before
+    the first launch the status table may be absent, giving an empty set.
+    A failed read aborts startup. A run whose kei workflows all ended
     `SUCCESS` or `ERROR` is eligible, because their steps returned. Any other
     terminal status is eligible only once that workflow's `updatedAt` is
     before the boot timestamp: `CANCELLED` (explicit or deadline, both stamped
-    from the database clock) and `MAX_RECOVERY_ATTEMPTS_EXCEEDED`. Until a kei
-    restart, a native step may still write files or checkpoints, and no
-    elapsed age proves otherwise.
+    from the database clock) and `MAX_RECOVERY_ATTEMPTS_EXCEEDED`. Its ID,
+    status and update time must also match a stop recorded before launch.
+    This guards against a clock moving backwards. Until a kei restart, a
+    native step may still write files or checkpoints, and no elapsed age
+    proves otherwise.
   - **Durable Extraction graphs.** Attempts only read runs. For a tombstoned
     graph the reconciler cancels its queued attempts and calls, waits until
     none is live, then enqueues `deleteDurableHistoryV1` on `kei-gc`. kei
@@ -518,10 +537,16 @@ the scope unreadable immediately; execution and file cleanup can finish later.
   limit.
 - **Cancelled Studio history:** capture `bootTimestamp` using the database
   clock before launch, only after the previous Studio process has terminated.
-  Delete cancelled history only when `updatedAt < bootTimestamp` and its age
-  or deleted-scope rule permits it. Cancellation updates this timestamp using
-  the database clock. Current-process cancellations wait for a later process
-  restart. No in-place DBOS shutdown/relaunch is supported.
+  Before dispatching work, record the IDs, statuses and update times of
+  `CANCELLED` and `MAX_RECOVERY_ATTEMPTS_EXCEEDED` executions, without payloads.
+  An interrupted workflow is quiescent only if all three values still match
+  and `updatedAt < bootTimestamp`. This prevents a backward clock step from
+  making a new cancellation collectible. A DBOS schema that is uninitialized
+  or still missing columns needed by the SDK has no eligible stops at this
+  boot. The age or deleted-scope rule must also permit deletion.
+  Retry and dismissal of a stopped Source Ingestion and cleanup
+  of its conversion use the same restart check. Current-process cancellations
+  wait for a later process restart. No in-place DBOS shutdown/relaunch is supported.
   `SUCCESS`/`ERROR` executions can use ordinary terminal retention.
 
 A failed reference/status query deletes nothing. DBOS payload tables lack
@@ -745,8 +770,14 @@ keys, with their risks. What touches execution:
   boundary.
 - **Waiting for a key.** For a keyed connection with no cached key, the
   attempt waits up to 60 s for a page to resend it; an abort or the workflow's
-  `cancelSignal` ends the wait, and no provider call starts after either. The
-  attempt then fails with `model_key_required`, marked `isRetryable: false`,
+  `cancelSignal` ends the wait, and no provider call starts after either.
+  A key may arrive after cancellation commits but before the next signal
+  poll. Inside the model step Studio checks the current workflow status after
+  receiving the key, then rechecks the signal and the cached credential.
+  The status query excludes inputs and outputs. A cancellation already
+  committed when that query reads the row blocks the attempt. A later
+  cancellation interrupts an in-flight call through the step signal.
+  A missing or replaced credential fails with `model_key_required`, marked `isRetryable: false`,
   so the AI SDK does not retry it.
 - **Resending.** Every API response carries `X-FREE-Studio-Boot`, a UUID drawn
   at startup. When it changes, `authenticatedFetch` resends the page's keys

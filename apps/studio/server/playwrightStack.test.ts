@@ -4,12 +4,16 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createConnection, createServer, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { studioFixtureDirectory } from 'db/test-data-home'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   acquirePlaywrightPortLeaseForTest,
+  configurePlaywrightStack,
+  consumeViteCrashForTest,
   acquirePlaywrightProjectLeaseForTest,
   projectLeasePortForTest,
   playwrightViteArgumentsForTest,
+  playwrightPackageRoot,
   recoverPlaywrightStackForTest,
   retryWhilePortIsHeldForTest,
   spawnSupervisedProcessForTest,
@@ -98,6 +102,58 @@ afterEach(async () => {
       rm(`${directory}-completions`, { force: true, recursive: true }),
     ]),
   )
+})
+
+describe('Playwright test storage', () => {
+  it('pins packages and uploads to this lifecycle, ignoring a profile or inbox inherited from another run', async () => {
+    const inherited = await temporaryLifecycleDirectory()
+    const keys = ['PORT', 'COMPOSE_PROJECT', 'DATABASE_NAME', 'LIFECYCLE_ID', 'OIDC_PORT', 'POSTGRES_PORT', 'SOURCE_INBOX']
+    try {
+      for (const key of keys) vi.stubEnv('FREE_PLAYWRIGHT_' + key, undefined)
+      for (const key of ['DATABASE_URL', 'EXTRACTION_TEST_DATABASE_URL', 'FREE_KEI_QUEUE_DATABASE_URL'])
+        vi.stubEnv(key, undefined)
+      vi.stubEnv('TEST_WORKER_INDEX', '0')
+      vi.stubEnv('FREE_PLAYWRIGHT_SOURCE_INBOX', inherited)
+      vi.stubEnv('FREE_SOURCE_INBOX', inherited)
+      vi.stubEnv('FREE_PLAYWRIGHT_STUDIO_LOG', join(inherited, 'log'))
+      const homeKey = process.platform === 'win32' ? 'LOCALAPPDATA' : process.platform === 'darwin' ? 'HOME' : 'XDG_DATA_HOME'
+      vi.stubEnv(homeKey, inherited)
+      const defaults = {
+        applicationPort: 30771, oidcPort: 30772, postgresPort: 31436,
+        databaseName: 'free_test_studio_recovery', composeProject: 'free-studio-recovery-e2e',
+      } as const
+      const stack = configurePlaywrightStack(defaults)
+      const root = join(tmpdir(), 'free-playwright-' + stack.lifecycleId)
+      expect(process.env.FREE_PLAYWRIGHT_SOURCE_INBOX).toBe(join(root, 'source-inbox'))
+      expect(process.env.FREE_SOURCE_INBOX).toBe(stack.sourceInbox)
+      expect(process.env.FREE_PLAYWRIGHT_STUDIO_LOG).toBeUndefined()
+      expect(process.env[homeKey]).toBe(inherited)
+      const packages = playwrightPackageRoot()
+      expect(packages).toBe(join(studioFixtureDirectory(root), 'source-representations'))
+      expect(configurePlaywrightStack(defaults).lifecycleId).toBe(stack.lifecycleId)
+      expect(playwrightPackageRoot()).toBe(packages)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('never removes an inherited inbox during teardown, even if stack cleanup fails', async () => {
+    const inbox = await temporaryLifecycleDirectory()
+    const sentinel = join(inbox, 'unrelated.txt')
+    await writeFile(sentinel, 'keep')
+    vi.stubEnv('FREE_PLAYWRIGHT_SOURCE_INBOX', inbox)
+    vi.doMock('../e2e/playwrightStack.js', () => ({
+      teardownPlaywrightStack: vi.fn().mockRejectedValue(new Error('stack failed')),
+    }))
+    try {
+      const { default: teardown } = await import('../e2e/globalTeardown.js')
+      await expect(teardown()).rejects.toThrow('stack failed')
+      expect(await readFile(sentinel, 'utf8')).toBe('keep')
+    } finally {
+      vi.doUnmock('../e2e/playwrightStack.js')
+      vi.unstubAllEnvs()
+    }
+  })
 })
 
 describe('Playwright stack leases', () => {
@@ -404,6 +460,21 @@ describe('Playwright Vite supervision', () => {
       exit: exited.resolve,
     }
   }
+
+  it('consumes only the current Windows crash request once, using the owned child handle', async () => {
+    const directory = await temporaryLifecycleDirectory()
+    const kill = vi.fn(() => true)
+    const vite = fakeVite(11)
+    vite.child.kill = kill
+    await mkdir(join(directory, `crash-${process.pid + 1}-11`))
+    await mkdir(join(directory, `crash-${process.pid}-12`))
+    await consumeViteCrashForTest(directory, vite)
+    expect(kill).not.toHaveBeenCalled()
+    await mkdir(join(directory, `crash-${process.pid}-11`))
+    await consumeViteCrashForTest(directory, vite)
+    await consumeViteCrashForTest(directory, vite)
+    expect(kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
+  })
 
   it('a restartable web server respawns Vite after a SIGKILL and records its new PID', async () => {
     const vites = [fakeVite(11), fakeVite(22)]

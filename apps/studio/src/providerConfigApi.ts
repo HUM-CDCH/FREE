@@ -103,6 +103,8 @@ export type ProviderConfigCapabilities = {
   extractionModelCopy?: ProviderConfigExtractionModelCopy
   /** Optional wording customization for Step 1 (Reading documents). */
   ingestionSourceCopy?: string
+  /** The ingestion listing reports installed device models instead of a server's serving status. */
+  localIngestion?: boolean
   /** Optional render slot for host-managed provider runtimes (e.g. Codex CLI / Claude Code CLI status). */
   renderProviderRuntime?: (
     provider: ProviderKind,

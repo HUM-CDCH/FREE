@@ -5,10 +5,11 @@ import type { LiveProgress, PlannedUnitProgress } from './durable.ts'
 import type { Job, Packet, Queue } from './queue.ts'
 import { hasIncompletePages, type Source } from './library.ts'
 import { readReviewChecks, type ReviewModels } from './review-signals.ts'
+import { parseExtractionJson } from './field-stream.ts'
 import { PreviewRound, type PreviewScreen } from './field-preview.ts'
 import { DESKTOP_PROVIDERS } from './connections.ts'
 
-import { isUnbilledFailure, type Request, type TokenCount, type TokenizeRequest } from './transport.ts'
+import { isUnbilledFailure, isWhitespaceLoop, type Reply, type Request, type TokenCount, type TokenizeRequest } from './transport.ts'
 type PendingCall = Request & {
   key: string
   role?: 'fields' | 'reasoning'
@@ -19,7 +20,7 @@ type PendingCall = Request & {
   guidanceOmissions?: unknown[]
   budget?: Record<string, unknown>
 }
-type Ask = (request: PendingCall, signal: AbortSignal) => Promise<Packet['answers'][string]>
+type Ask = (request: PendingCall, signal: AbortSignal) => Promise<Reply>
 type Frame = {
   snapshot: Packet['snapshot']
   pending: PendingCall[]
@@ -86,6 +87,11 @@ function frame(decoded: ReturnType<typeof JSON.parse>, answers: Packet['answers'
         (p.guidanceExamples !== undefined && !Array.isArray(p.guidanceExamples)) ||
         (p.guidanceOmissions !== undefined && !Array.isArray(p.guidanceOmissions)) ||
         (p.budget !== undefined && (!p.budget || typeof p.budget !== 'object' || Array.isArray(p.budget)))) throw Error('reader_failed')
+    const loop = answers['whitespace:' + p.key]
+    if ((p.whitespaceGrammar !== undefined) !== !!loop || loop && (
+      !loop.whitespaceLoop || typeof p.whitespaceGrammar !== 'string' || !['entry', 'record'].includes(p.stage) ||
+      p.role === 'reasoning' || p.stage !== loop.stage || !loop.promptDigest || loop.promptDigest !== p.promptDigest
+    )) throw Error('reader_failed')
     keys.add(p.key)
   }
   if (rejected.some(key => !keys.has(key))) throw Error('reader_failed')
@@ -381,18 +387,20 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
       const readerComplete = snapshot.coverage.processingComplete
       const complete = done && readerComplete && command === 'RUN' && !failure
       if (done || answered.size) {
+        let truncatedLeaves: Packet['truncatedLeaves']
         if (!complete) {
           snapshot.coverage.processingComplete = false
           snapshot.coverage.incomplete = true
           delete snapshot.coverage.finalizedAttempt
-          if (done && !readerComplete && command === 'RUN') {
-            // Drop only reader-identified unrecovered truncated leaves so Retry re-asks them
-            // without wiping subdivided parents or anything on Pause.
+          if (done && !readerComplete && command === 'RUN' && truncated.length) {
+            // Retry may ask for these leaves again. Retain their usage, never replay them as answers.
+            truncatedLeaves = Object.fromEntries(truncated.map(key => [key, answers[key]]))
             for (const key of truncated) delete answers[key]
           }
         }
         const elapsed = complete && job.epoch === 1 && job.version === 0 ? q.runningMs(id) : undefined
-        const packet: Packet = { snapshot, answers, ...(elapsed !== undefined && { workerMs: Math.max(1, Math.round(elapsed)) }) }
+        const packet: Packet = { snapshot, answers, ...(truncatedLeaves && { truncatedLeaves }),
+          ...(elapsed !== undefined && { workerMs: Math.max(1, Math.round(elapsed)) }) }
         validate(cursor, packet)
         const ack = save(() => q.publish(cursor, ++sequence, packet, complete, [...answered.values()]))
         cursor = { ...cursor, version: ack.version }
@@ -434,6 +442,8 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
         let timedOut = false
         try {
           if (unsaved || abort.signal.aborted || intent() !== 'RUN') return
+          // A grammar compilation error is reported only after publishing this round and its peers.
+          if (request.whitespaceGrammar === '') throw Error('incompatible_schema')
           const ask = await authorize(request.role ?? 'fields')
           if (unsaved || abort.signal.aborted || intent() !== 'RUN') return
           save(() => q.calling(cursor, call))
@@ -445,11 +455,12 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
           const timeout = new AbortController()
           const timer = setTimeout(() => timeout.abort(), inferenceTimeoutMs)
           timer.unref()
-          let response: Packet['answers'][string]
+          let response: Reply | 'whitespace_loop'
           try {
             const signal = AbortSignal.any([abort.signal, timeout.signal])
             response = await ask({
               ...request,
+              bufferedFields: inputs.replayKeyVersion !== 3,
               timeoutMs: inferenceTimeoutMs,
               onProviderData: () => { if (!signal.aborted) timer.refresh() },
               ...(listener && { onFieldText: listener.onFieldText }),
@@ -457,18 +468,10 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
             signal.throwIfAborted()
           } catch (error) {
             timedOut = timeout.signal.aborted && !abort.signal.aborted
-            throw error
+            if (timedOut || abort.signal.aborted || !isWhitespaceLoop(error)) throw error
+            response = 'whitespace_loop'
           } finally {
             clearTimeout(timer)
-          }
-          const { text, inputTokens, outputTokens, finish } = response
-          if (!Number.isSafeInteger(inputTokens) || inputTokens < 0 ||
-              !Number.isSafeInteger(outputTokens) || outputTokens < 0 || outputTokens > request.max_tokens)
-            throw Error('invalid_answer')
-          if (request.budget?.source === 'vllm:/tokenize' && inputTokens !== request.budget.counted) {
-            // The provider did answer. Its usage cannot verify this plan, so do not publish its values.
-            save(() => q.answered(cursor, call))
-            throw Error('invalid_budget')
           }
           const auditMeta = request.promptDigest
             ? {
@@ -487,11 +490,32 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
                   : {}),
               }
             : undefined
+          // The stream guard can close the response before usage arrives. Missing usage is never zero.
+          if (response === 'whitespace_loop') {
+            if (!auditMeta || request.whitespaceGrammar) throw Error('invalid_answer')
+            replies[request.key] = { text: '', inputTokens: null, outputTokens: null, finish: 'length',
+              whitespaceLoop: 'stream', ...auditMeta,
+              ...(request.guidanceExamples?.length ? { guidedSystem: request.system } : {}) }
+            answered.set(request.key, call)
+            return
+          }
+          const { text, inputTokens, outputTokens, finish, whitespaceLoop, terminalWhitespace } = response
+          if (!Number.isSafeInteger(inputTokens) || inputTokens < 0 ||
+              !Number.isSafeInteger(outputTokens) || outputTokens < 0 || outputTokens > request.max_tokens)
+            throw Error('invalid_answer')
+          if (request.budget?.source === 'vllm:/tokenize' && inputTokens !== request.budget.counted) {
+            // The provider did answer. Its usage cannot verify this plan, so do not publish its values.
+            save(() => q.answered(cursor, call))
+            throw Error('invalid_budget')
+          }
           if (finish === 'length') {
-            if (text !== '') throw Error('invalid_answer')
-            replies[request.key] = { text: '', inputTokens, outputTokens, finish: 'length', ...auditMeta }
+            if (text !== '' || (whitespaceLoop && (!auditMeta || request.whitespaceGrammar))) throw Error('invalid_answer')
+            replies[request.key] = { text: '', inputTokens, outputTokens, finish: 'length', ...auditMeta,
+              ...(whitespaceLoop && { whitespaceLoop }),
+              ...(terminalWhitespace && { terminalWhitespace }),
+              ...(whitespaceLoop && request.guidanceExamples?.length ? { guidedSystem: request.system } : {}) }
           } else if (finish === undefined) {
-            const parsed = typeof text === 'string' && JSON.parse(text)
+            const parsed = typeof text === 'string' && parseExtractionJson(text)
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
               throw Error('invalid_answer')
             replies[request.key] = { text, inputTokens, outputTokens, ...auditMeta,
@@ -518,7 +542,11 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
       await previews?.drain()
       const active = intent()
       if (abort.signal.aborted || !answered.size || !active || active === 'STOP') return failure
-      answers = { ...answers, ...replies }
+      // Keep the failed attempt separate from the unit's reusable answer. Mirror reader.py on resume.
+      answers = { ...answers }
+      for (const [key, reply] of Object.entries(replies)) {
+        answers[reply.whitespaceLoop ? 'whitespace:' + key : key] = reply
+      }
       // Never let a guidance refresh error (e.g. keyring_unavailable) abort before checkpointing already-paid
       // provider replies (#10). Skip refresh while draining a PAUSE or exiting on a peer failure; during RUN,
       // catch refresh failures, publish the paid replies first, and fail only if another round would dispatch.

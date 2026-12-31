@@ -93,8 +93,9 @@ class ResearcherPostgresExtractionPersistence implements ExtractionPersistence {
   async listBatches(
     projectContextId: string,
     limit: number,
+    beforeBatchExtractionId?: string,
   ): Promise<readonly BatchExtractionSnapshot[] | null> {
-    const rows = await this.database.transaction(async ({ orm }) => {
+    return this.database.transaction(async ({ orm }) => {
       if (
         !(await orm.public.ProjectContext.select('id').first({
           id: projectContextId,
@@ -102,23 +103,38 @@ class ResearcherPostgresExtractionPersistence implements ExtractionPersistence {
         }))
       )
         return null
-      return orm.public.BatchExtraction.where({
-        projectContextId,
-      })
-        .select('id')
-        .orderBy([
-          (batch) => batch.createdAt.desc(),
-          (batch) => batch.id.desc(),
-        ])
-        .take(limit)
-        .all()
+      const base = orm.public.BatchExtraction.where({ projectContextId })
+      const cursor = beforeBatchExtractionId
+        ? await base.select('createdAt').first({ id: beforeBatchExtractionId })
+        : null
+      if (beforeBatchExtractionId && !cursor) return []
+      // PostgreSQL keeps microseconds. Include the cursor's entire millisecond
+      // and locate its ID in database order instead of comparing rounded dates.
+      const query = cursor
+        ? base.where(batch => batch.createdAt.lt(new Date(cursor.createdAt.getTime() + 1)))
+        : base
+      const page: BatchExtractionSnapshot[] = []
+      let pending = beforeBatchExtractionId
+      let offset = 0
+      while (page.length < limit) {
+        const count = limit - page.length + (pending ? 1 : 0)
+        const rows = await query.select('id')
+          .orderBy([batch => batch.createdAt.desc(), batch => batch.id.desc()])
+          .skip(offset)
+          .take(count)
+          .all()
+        const start = pending ? rows.findIndex(row => row.id === pending) + 1 : 0
+        if (!pending || start > 0) {
+          pending = undefined
+          const ids = rows.slice(start).map(row => row.id)
+          page.push(...(await loadBatches(orm, projectContextId, ids)).map(snapshot))
+        }
+        // Headless legacy batches are omitted by loadBatches and do not end a page.
+        if (rows.length < count) break
+        offset += rows.length
+      }
+      return page
     })
-    if (!rows) return null
-    return (await loadBatches(
-      this.database.orm,
-      projectContextId,
-      rows.map((row) => row.id),
-    )).map(snapshot)
   }
 
   async readBatch(

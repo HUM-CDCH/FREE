@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import { reviewedValue } from 'extraction/value-disagreement'
 import { schemaNodesToZod, type SchemaNode } from 'extraction/schema'
 import type { CellEdit } from 'extraction/table-cell-review'
@@ -259,6 +260,21 @@ export function routeFacts(
   return { corrections, dropped, templateChange, rerun: templateChange === null && reruns.length ? sliceUtf16Safe(reruns.join(' '), 500) : null }
 }
 
+// An unidentified target must never turn the original message into an
+// instruction for the Template model. A clarification needs a nonempty reply.
+const optionalText = z.string().trim().nullish()
+const correctionResponse = z.object({
+  items: z.array(z.object({
+    scope: z.enum(['value', 'field', 'record']),
+    about: optionalText, value: optionalText, field: optionalText, template: optionalText,
+    remove: z.boolean().nullish(), desired: z.unknown().optional(),
+    from: z.enum(['message', 'source']).nullish(), quote: optionalText,
+  }).refine(item => item.scope === 'record'
+    ? Boolean(item.about)
+    : Boolean(item.value || item.field || item.template))),
+  reply: optionalText,
+}).refine(result => result.items.length > 0 || Boolean(result.reply))
+
 /** The proposal a reply makes of a result: its facts (ADR 0043), routed by `routeFacts`. */
 export async function correctionProposalOf(
   response: string,
@@ -267,15 +283,12 @@ export async function correctionProposalOf(
   /** The researcher's message: what the template must hold when a wanted value does not fit its field. */
   message?: string,
 ): Promise<ResultCorrectionProposal> {
-  const parsed = await parseUnknownJson(response, 'Model returned invalid JSON.')
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))
-    throw new ApiError(502, 'invalid_model_output', 'The model returned no corrections.')
-  const { items, reply } = parsed as Record<string, unknown>
-  const facts: CorrectionFact[] = (Array.isArray(items) ? items : []).flatMap((item) => {
-    if (typeof item !== 'object' || item === null) return []
-    const { about, value, field, scope, remove, desired, from, quote, template } = item as Record<string, unknown>
-    return [{ about: text(about), value, field: text(field), scope, remove, desired, from, quote, template: text(template) }]
-  })
+  const parsed = correctionResponse.safeParse(await parseUnknownJson(response, 'Model returned invalid JSON.'))
+  if (!parsed.success)
+    throw new ApiError(502, 'invalid_model_output', 'The model returned an empty or invalid correction proposal.')
+  const { items, reply } = parsed.data
+  const facts: CorrectionFact[] = items.map(({ about, value, field, scope, remove, desired, from, quote, template }) =>
+    ({ about: text(about), value, field: text(field), scope, remove, desired, from, quote, template: text(template) }))
   return {
     extractionId: result.extractionId,
     snapshotVersion: result.snapshotVersion,

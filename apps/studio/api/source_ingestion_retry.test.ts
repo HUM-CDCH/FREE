@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { workflowBoot } from '../server/workflowQuiescence.js'
 import type { WorkflowStatus } from '@dbos-inc/dbos-sdk'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { stageSource, uploadSourcePath } from './_source_inbox.js'
@@ -51,7 +52,7 @@ describe('POST /api/project-contexts/:id/source-ingestions/:workflowId/retry', (
       modelOperationScopeExists: vi.fn(async () => options.owns ?? true),
       findSourceDocumentByContent: vi.fn(async () => null),
     }
-    const POST = createSourceIngestionRetry(store, () => ({ getWorkflow: vi.fn(async () => recorded) }) as never, () => BOOT, {
+    const POST = createSourceIngestionRetry(store, () => ({ getWorkflow: vi.fn(async () => recorded) }) as never, () => workflowBoot(BOOT, []), {
       admission: admission as never, inboxRoot: inbox,
       countPages: async () => 4, ingestionModels: async () => ({ ocr: 'surya', layout: null }),
     })
@@ -67,6 +68,7 @@ describe('POST /api/project-contexts/:id/source-ingestions/:workflowId/retry', (
     const [config, input] = admission.enqueue.mock.calls[0]! as unknown as [{ workflowID: string; deduplicationID: string }, Record<string, unknown>]
     expect((await response.json()).workflowId).toBe(config.workflowID)
     expect(config.workflowID).not.toBe(WORKFLOW)
+    expect(config).toMatchObject({ attributes: { retryOf: WORKFLOW } })
     expect(config.deduplicationID).toBe(`ingest:${PROJECT}:${SHA}`)
     expect(input).toMatchObject({ sourceSha256: SHA, originalName: 'scan.pdf', pageSource: 'ingest', pageCount: 4, models: { ocr: 'surya', layout: null } })
     expect(await staged()).toEqual([`${input.attemptId as string}.pdf`])
@@ -96,6 +98,7 @@ describe('POST /api/project-contexts/:id/source-ingestions/:workflowId/retry', (
       [failedRow({ status: 'PENDING', output: undefined }), 409],
       [failedRow({ output: { ok: true, sourceDocument: { sourceDocumentId: '53000000-0000-4000-8002-000000000001' } } }), 409],
       [failedRow({ status: 'CANCELLED', output: undefined, updatedAt: BOOT + 1 }), 409],
+      [failedRow({ status: 'CANCELLED', output: undefined, updatedAt: BOOT - 1 }), 409],
       [failedRow({ authenticatedUser: 'someone-else' }), 404],
       [failedRow({ attributes: { projectContextId: '53000000-0000-4000-8000-000000000002' } }), 404],
       [undefined, 404],
@@ -111,9 +114,31 @@ describe('POST /api/project-contexts/:id/source-ingestions/:workflowId/retry', (
 })
 
 describe('the retained PDF in the listing and on dismissal', () => {
+  it.each([true, false])('checks the package after a failed replay independently of staged file access (%s)', async retained => {
+    const failed = failedRow({ output: { ...refused, status: 502, code: 'source_artifact_unavailable' } })
+    const document = '53000000-0000-4000-8008-000000000001'
+    const read = vi.fn().mockRejectedValueOnce(new Error('Still unreadable'))
+      .mockResolvedValueOnce({ bytes: new TextEncoder().encode('{"page_count":4}') })
+    const listing = createSourceIngestionListing(
+      { researcherAccountId: ACCOUNT, modelOperationScopeExists: async () => true,
+        findSourceDocumentIdsByContent: async () => new Map([[SHA, document]]),
+        findSourceDocumentByContent: vi.fn().mockResolvedValue({ descriptor: {} }) },
+      () => ({ listWorkflows: async () => [failed] }) as never, () => NOW, undefined,
+      async () => { if (!retained) throw new Error('Inbox unavailable'); return true }, { read },
+    )
+    const request = async () => (await (await listing(new Request(
+      `http://local.test/api/project-contexts/${PROJECT}/source-ingestions?workflowId=${encodeURIComponent(WORKFLOW)}`,
+    ))).json()).ingestions[0]
+    const failure = await request()
+    expect(failure.status).toBe('failed')
+    expect(Boolean(failure.retryable)).toBe(retained)
+    expect(await request()).toMatchObject({ status: 'succeeded', sourceDocumentId: document })
+    expect(read).toHaveBeenCalledTimes(2)
+  })
+
   it('marks a failure retryable only while its PDF is staged', async () => {
     const listing = (exists: boolean) => createSourceIngestionListing(
-      { researcherAccountId: ACCOUNT, modelOperationScopeExists: async () => true, findSourceDocumentIdsByContent: async () => new Map() },
+      { researcherAccountId: ACCOUNT, modelOperationScopeExists: async () => true, findSourceDocumentIdsByContent: async () => new Map(), findSourceDocumentByContent: async () => null },
       () => ({ listWorkflows: async (input: { status?: unknown }) => Array.isArray(input.status) && input.status.includes('ERROR') ? [failedRow()] : [] }) as never,
       () => NOW,
       async () => { throw new Error('no lanes') },
@@ -128,7 +153,7 @@ describe('the retained PDF in the listing and on dismissal', () => {
   it("dismissal removes the chain's retained PDFs along with its history", async () => {
     const client = { getWorkflow: vi.fn(async () => failedRow()), listWorkflows: vi.fn(async () => [failedRow()]), deleteWorkflows: vi.fn(async () => {}) }
     const DELETE = createSourceIngestionDismissal(
-      { researcherAccountId: ACCOUNT, modelOperationScopeExists: async () => true }, () => client as never, () => BOOT, () => inbox)
+      { researcherAccountId: ACCOUNT, modelOperationScopeExists: async () => true }, () => client as never, () => workflowBoot(BOOT, []), () => inbox)
     const response = await DELETE(new Request(
       `http://local.test/api/project-contexts/${PROJECT}/source-ingestions/${encodeURIComponent(WORKFLOW)}`, { method: 'DELETE' }))
     expect(response.status).toBe(204)

@@ -15,6 +15,7 @@ import { ProjectIngestions, ProjectCodebook } from '../../studio/src/projectCont
 import type { SchemaImportTarget } from '../../studio/src/SchemaImport'
 import ProjectTemplates from '../../studio/src/projectContexts/ProjectTemplates'
 import { desktopDurableApi } from './desktopDurableApi.ts'
+import { desktopBatchRecipients } from './desktopBatchApi.ts'
 import { desktopProjectApi } from './desktopProjectApi.ts'
 import { defaultSchemaName, UNTITLED_SCHEMA_NAME } from '../../studio/src/schemaNames'
 import { Button, DeleteSourceDialog } from '../../studio/src/ui'
@@ -26,7 +27,7 @@ import {
   listDesktopExtractionSchemas,
 } from './desktopSchema.ts'
 import { call } from './native.ts'
-import { isCurrentExtraction, phaseOf, summaryForHead, templateMetrics, type TemplateJob } from '../src/template-progress.ts'
+import { phaseOf, summaryForHead, templateMetrics, type TemplateJob } from '../src/template-progress.ts'
 import {
   destination,
   errorCodeOf,
@@ -193,14 +194,15 @@ function jobsForTemplate(
   head: string | null,
 ) {
   const matches = templateFilter(id, data.schemas ?? [], head)
-  const jobs = data.jobs.filter(job => matches(job.inputs.schemaRevisionId, job.extractionSchemaId))
+  const jobs = data.jobs.filter(job => matches(job.resultSchemaRevisionId ?? job.inputs.schemaRevisionId, job.extractionSchemaId))
   const newest = new Map<string, TemplateJob>()
   for (const job of jobs) {
     if (!job.documentId || newest.has(job.documentId)) continue
     newest.set(job.documentId, {
       state: job.state,
       source: job.inputs.sourceRevisionId,
-      schemaId: job.inputs.schemaRevisionId,
+      completed: job.completedSchemaRevisionIds?.includes(job.resultSchemaRevisionId ?? job.inputs.schemaRevisionId),
+      schemaId: job.resultSchemaRevisionId ?? job.inputs.schemaRevisionId,
       mode: job.inputs.mode,
       version: job.version,
       reviewed: Boolean(job.reviewed),
@@ -245,17 +247,12 @@ export function projectSummaryForTemplate(
     (!schemaStabilised && selectedSchema.hasStabilisedRevision)
     || (
       currentSchemaRevisionId
-      && templateJobs.some(
-        job =>
-          job.state === 'complete'
-          && job.version > 0
-          && Boolean(job.reviewed)
-          && job.inputs.schemaRevisionId === currentSchemaRevisionId,
-      )
+      && data.jobs.some(job => job.reviewedSchemaRevisionId === currentSchemaRevisionId)
     ),
   )
+  const covered = coveredBatchSources(data.jobs, currentSchemaRevisionId)
   const metrics = templateMetrics(data.sources.map(source => ({
-    current: source.id, latest: newest.get(source.documentId),
+    current: source.id, covered: covered.has(source.id), latest: newest.get(source.documentId),
   })), currentSchemaRevisionId)
   const phase = phaseOf(
     data.sources.length, Boolean(currentSchemaRevisionId), schemaStabilised, currentSchemaRevisionReviewed, metrics.pending,
@@ -270,7 +267,7 @@ export function projectSummaryForTemplate(
     hasStabilisedSibling: selectedSchema.hasStabilisedRevision,
     exportableSourceDocumentCount: currentSchemaRevisionId === baseSummary.currentSchemaRevisionId
       ? baseSummary.exportableSourceDocumentCount ?? metrics.reviewed
-      : new Set(templateJobs.filter(job => job.reviewed && job.inputs.schemaRevisionId === currentSchemaRevisionId)
+      : new Set(templateJobs.filter(job => job.reviewed && (job.reviewedSchemaRevisionId ?? job.resultSchemaRevisionId ?? job.inputs.schemaRevisionId) === currentSchemaRevisionId)
         .map(job => job.documentId)).size,
     staleSourceDocumentCount: metrics.stale,
     currentSchemaRevisionId,
@@ -314,28 +311,29 @@ export function pendingExtractSource(
 }
 
 /**
- * Returns every project PDF that still needs batch extraction on the approved `schemaRevisionId`
- * by inspecting each PDF's newest
- * extraction belonging to the selected template rather than unrelated templates.
+ * Like the shared batch panel, preselect only current readings without a completed
+ * or reviewed result on this revision. A newer unfinished run cannot hide an older
+ * result. Every PDF remains available for an explicit selection.
  */
+function coveredBatchSources(jobs: DesktopWorkspaceState['jobs'], revision: string | null) {
+  const covered = new Set<string>()
+  if (!revision) return covered
+  for (const job of jobs) {
+    const producer = job.resultSchemaRevisionId ?? job.inputs.schemaRevisionId
+    const completed = job.completedSchemaRevisionIds?.includes(revision) ?? (job.state === 'complete' && producer === revision)
+    if (completed || job.reviewedSchemaRevisionId === revision || (job.reviewed && producer === revision))
+      covered.add(job.inputs.sourceRevisionId)
+  }
+  return covered
+}
+
 export function pendingBatchSources(
-  data: Pick<DesktopWorkspaceState, 'sources' | 'jobs'> & {
-    schemas?: DesktopWorkspaceState['schemas']
-    extractionSchemas?: DesktopWorkspaceState['extractionSchemas']
-  },
+  data: Pick<DesktopWorkspaceState, 'sources' | 'jobs'>,
   schemaRevisionId: string | null,
-  extractionSchemaId?: string | null,
 ) {
   if (!schemaRevisionId) return []
-  const resolvedSchemaId =
-    extractionSchemaId
-    ?? data.schemas?.find(s => s.id === schemaRevisionId)?.extractionSchemaId
-    ?? data.extractionSchemas?.find(s => s.latestRevisionId === schemaRevisionId)?.id
-    ?? null
-  const { newest } = jobsForTemplate(data, resolvedSchemaId, schemaRevisionId)
-  return data.sources.filter(source =>
-    !isCurrentExtraction(newest.get(source.documentId), source.id, schemaRevisionId),
-  )
+  const covered = coveredBatchSources(data.jobs, schemaRevisionId)
+  return data.sources.filter(source => !covered.has(source.id))
 }
 
 function fallbackSchemaSummaries(
@@ -492,7 +490,7 @@ export default function Project({
   )
   const effectiveSummary = projectSummaryForTemplate(project.summary, data, activeSchema)
   const approvedRevisionId = effectiveSummary.schemaStabilised ? effectiveSummary.currentSchemaRevisionId : null
-  const batchSources = pendingBatchSources(data, approvedRevisionId, activeSchema?.id ?? null)
+  const batchSources = pendingBatchSources(data, approvedRevisionId)
   const activeBatchId = effectiveSummary.runningBatch?.batchId
   const activeBatchJobs = activeBatchId ? stoppableActiveBatchJobs(data.jobs, activeBatchId) : []
 
@@ -501,7 +499,7 @@ export default function Project({
     setStoppingBatch(true)
     setBatchError(null)
     try {
-      await stopActiveBatchJobs(activeBatchJobs, onStopJob ?? (id => call('control', { id, intent: 'STOP' })))
+      await stopActiveBatchJobs(data.jobs, onStopJob ?? (id => call('control', { id, intent: 'STOP' })), activeBatchId)
     } catch (reason) {
       setBatchError(explainDesktopError(reason))
     } finally {
@@ -685,7 +683,6 @@ export default function Project({
             }}
             durableApi={durableApi ?? desktopDurableApi}
             syncVersion={schemaVersion}
-            historyLimit={50}
             activeId={activeSchema?.id}
             onSelect={schemas.length > 1 ? selectSchemaByUser : undefined}
             onOpen={data.sources.length ? onOpenTemplate : undefined}
@@ -793,6 +790,7 @@ export default function Project({
       )}
       <BatchExtractionsPanel
         key={projectId}
+        extractionRecipients={desktopBatchRecipients(data)}
         projectContextId={projectId}
         sourceDocuments={data.sources.map(source => ({
           sourceDocumentId: source.documentId,
@@ -899,7 +897,7 @@ export default function Project({
           {activeBatchJobs.length > 0 && (
             <div key={activeBatchId} className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-line bg-canvas px-3 py-2 text-compact text-ink-muted">
               <span>
-                {activeSchema?.name} · Batch {activeBatchId?.slice(0, 8)} · Batch extraction active ({activeBatchJobs.length} {activeBatchJobs.length === 1 ? 'document' : 'documents'} running or queued)
+                {activeSchema?.name} · Batch {activeBatchId?.slice(0, 8)} · Batch extraction active ({activeBatchJobs.length} {activeBatchJobs.length === 1 ? 'document' : 'documents'} running, queued or paused)
               </span>
               <Button
                 variant="outline-danger"

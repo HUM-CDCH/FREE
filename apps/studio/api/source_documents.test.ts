@@ -236,7 +236,7 @@ describe('POST /api/project-contexts/:id/source-documents', () => {
       deduplicationID: `ingest:${ids.project}:${PDF_SHA256}`,
       duplicationPolicy: 'return-existing',
       authenticatedUser: ids.owner,
-      attributes: { projectContextId: ids.project },
+      attributes: { projectContextId: ids.project, studioStartedAt: performance.timeOrigin, submittedAfterMs: expect.any(Number) },
     })
     expect(input).toEqual({
       projectContextId: ids.project,

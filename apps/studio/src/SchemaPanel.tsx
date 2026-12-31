@@ -18,6 +18,7 @@ import {
   type RecordScope,
   type SchemaNode,
   enumerateFieldPaths,
+  indexFieldPaths,
   mkId,
   parseSchemaDefinition,
   schemaDefinitionToTemplate,
@@ -30,6 +31,7 @@ import SchemaNameEditor from './SchemaNameEditor'
 import { SchemaSaveStatus } from './SchemaSaveStatus'
 import { defaultSchemaName } from './schemaNames'
 import SchemaRevisionDiffView from './SchemaRevisionDiffView'
+import { useTemplateHistory } from './useTemplateHistory'
 import type { SchemaProposalReview } from './useSchemaProposalReview'
 
 const EMPTY_NODES: SchemaNode[] = []
@@ -109,6 +111,7 @@ function SchemaPanel({
   previewWorkbook,
 }: SchemaPanelProps) {
   const snap = useSyncExternalStore(schema.subscribe, schema.snapshot)
+  const { revisions, more } = useTemplateHistory(snap.history, schema.listOlderRevisions)
   const inputHandle = schema.inputHandle()
   const descriptionInputId = useId()
   const codeInputId = useId()
@@ -237,16 +240,7 @@ function SchemaPanel({
     const base = schema.snapshot().draft
     if (!base) return
     const baseFields = enumerateFieldPaths(base.schemaNodes)
-    const pathCounts = new Map<string, number>()
-    const baseIdByPath = new Map<string, string>()
-    for (const entry of baseFields) {
-      const key = JSON.stringify(entry.path)
-      pathCounts.set(key, (pathCounts.get(key) ?? 0) + 1)
-      baseIdByPath.set(key, entry.id)
-    }
-    for (const [key, count] of pathCounts) {
-      if (count !== 1) baseIdByPath.delete(key)
-    }
+    const byPath = indexFieldPaths(baseFields)
     begin('json', JSON.stringify(base, null, 2), value => {
       const parsed = JSON.parse(value)
       const explicitIds = new Set<string>()
@@ -261,10 +255,9 @@ function SchemaPanel({
       const withIds = (nodes: Array<Record<string, unknown>>, parentPath: readonly string[] = []): Array<Record<string, unknown>> => nodes.map(node => {
         const name = typeof node.name === 'string' ? node.name : ''
         const path = [...parentPath, name]
-        const pathKey = JSON.stringify(path)
         let id = typeof node.id === 'string' && node.id ? node.id : undefined
         if (!id) {
-          const matched = name ? baseIdByPath.get(pathKey) : undefined
+          const matched = name ? byPath.unique(path)?.id : undefined
           id = matched && !explicitIds.has(matched) && !usedIds.has(matched) ? matched : mkId()
         }
         usedIds.add(id)
@@ -618,7 +611,7 @@ function SchemaPanel({
             )}
           </div>
           <div className="scrollbar-subtle mt-2 max-h-80 divide-y divide-line overflow-y-auto">
-            {snap.history.map((revision) => {
+            {revisions.map((revision) => {
               const isCurrent = revision.revisionNumber === snap.currentRevisionNumber
               const currentId = snap.extractableSchemaRevisionId ?? snap.history[0]?.schemaRevisionId
               return (
@@ -649,6 +642,7 @@ function SchemaPanel({
                 </div>
               )
             })}
+            {more}
           </div>
         </ModalDialog>
       )}
@@ -656,7 +650,7 @@ function SchemaPanel({
         <SchemaRevisionDiffView
           projectContextId={schema.operationScope()?.projectContextId}
           extractionSchemaId={snap.extractionSchemaId}
-          revisions={snap.history}
+          revisions={revisions}
           initialFromRevisionId={comparingRevisions.from}
           initialToRevisionId={comparingRevisions.to}
           currentRevision={

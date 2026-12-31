@@ -761,6 +761,89 @@ describe('generation lifecycle', () => {
     expect(group.children![2]!.description).toBe('Printed year.')
   })
 
+  it.each(['discard', 'accept', 'conflict'] as const)('handles two rewritten notes when the first decision is %s', async decision => {
+    const initial = revision(1, 'title')
+    initial.schemaNodes = [
+      { ...node('title'), description: 'Original' },
+      { ...node('year'), description: 'Date rule' },
+    ]
+    const setup = setupDurable({ initial })
+    const { controller } = setup
+    const discardRewrites = vi.fn(async () => {})
+    await controller.generate(async (_signal, _coverage, declareNotes) => {
+      declareNotes([{ path: ['title'], description: 'Rewrite' }, { path: ['year'], description: 'New date' }])
+      return { _description: initial.recordDescription, title: 'string', year: 'string' }
+    }, { discardRewrites })
+    const [title, year] = controller.snapshot().noteRewrites
+    expect(title?.proposed).toBe('Rewrite')
+    expect(year?.proposed).toBe('New date')
+    expect(setup.appends).toHaveLength(0)
+    if (decision === 'conflict') setup.failNextAppendWith(new SchemaRevisionConflictError(revision(2, 'other')))
+    controller.resolveNoteRewrite(title!, decision === 'discard' ? 'discard' : 'accept')
+    expect(discardRewrites).not.toHaveBeenCalled()
+    controller.resolveNoteRewrite(year!, 'discard')
+    if (decision === 'discard') {
+      expect(discardRewrites).toHaveBeenCalledExactlyOnceWith('rev-1')
+      expect(setup.appends).toHaveLength(0)
+    } else {
+      if (decision === 'conflict') await expect(controller.flush()).rejects.toThrow()
+      else await controller.flush()
+      expect(controller.snapshot().draft!.schemaNodes.map(n => n.description)).toEqual(['Rewrite', 'Date rule'])
+      expect(discardRewrites).not.toHaveBeenCalled()
+    }
+  })
+
+  it('does not remove a generation after a revision change and reports failure on an unchanged base', async () => {
+    const initial = revision(1, 'title')
+    initial.schemaNodes[0]!.description = 'Original'
+    const { controller } = setupDurable({ initial })
+    const discard = vi.fn(async () => { throw new Error('offline') })
+    const notes = [{ path: ['title'], description: 'Rewrite' }]
+    for (const description of [initial.recordDescription, 'Another record.']) {
+      const current = controller.snapshot().extractableSchemaRevisionId
+      await controller.restoreGeneration({ _description: description, title: 'string' }, current, null, notes, 'document', discard)
+      controller.resolveNoteRewrite(controller.snapshot().noteRewrites[0]!, 'discard')
+      await vi.advanceTimersByTimeAsync(0)
+      if (description === initial.recordDescription) expect(controller.snapshot().cancellationError).toContain('may return')
+      expect(discard).toHaveBeenCalledTimes(1)
+      expect(controller.snapshot().draft!.schemaNodes[0]!.description).toBe('Original')
+    }
+  })
+
+  it('recovers only undecided notes in the same tab, without storing any note or field name', async () => {
+    const local = new Map<string, string>()
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => local.get(key), setItem: (key: string, value: string) => local.set(key, value),
+      removeItem: (key: string) => local.delete(key),
+    })
+    try {
+      const initial = revision(1, 'title')
+      initial.schemaNodes = [{ ...node('title'), description: 'Original' }, { ...node('year'), description: 'Date rule' }]
+      const template = { _description: initial.recordDescription, title: 'string', year: 'string' }
+      const notes = [{ path: ['title'], description: 'Rewrite' }, { path: ['year'], description: 'New date' }]
+      const discardRewrites = vi.fn(async () => {})
+      const workflowId = 'suggestion:one'
+      const first = setupDurable({ initial }).controller
+      await first.generate(async (_signal, _coverage, declareNotes) => {
+        declareNotes(notes)
+        return template
+      }, { discardRewrites, workflowId })
+      first.resolveNoteRewrite(first.snapshot().noteRewrites[0]!, 'discard')
+      expect([...local.values()]).toEqual(['[0]'])
+      expect(discardRewrites).not.toHaveBeenCalled()
+      first.dispose()
+      const next = setupDurable({ initial }).controller
+      await next.restoreGeneration(template, 'rev-1', null, notes, null, discardRewrites, workflowId)
+      expect(next.snapshot().noteRewrites.map(note => note.path)).toEqual([['year']])
+      next.resolveNoteRewrite(next.snapshot().noteRewrites[0]!, 'discard')
+      await Promise.resolve()
+      expect(discardRewrites).toHaveBeenCalledExactlyOnceWith('rev-1')
+      expect(local.size).toBe(0)
+      expect(next.snapshot().draft!.schemaNodes.map(node => node.description)).toEqual(['Original', 'Date rule'])
+      next.dispose()
+    } finally { vi.unstubAllGlobals() }
+  })
+
   it('does not replace an omitted note or apply a stale rewrite after manual editing', async () => {
     const initial = revision(1, 'title')
     initial.schemaNodes = [
@@ -836,6 +919,30 @@ describe('generation lifecycle', () => {
     expect(setup.controller.snapshot().generationError).toBeNull()
     expect(setup.controller.snapshot().draft).toEqual(definition('elsewhere'))
     expect(setup.controller.snapshot().extractableSchemaRevisionId).toBe('rev-7')
+    expect(setup.saveState()).toBe('saved')
+  })
+
+  it('keeps a note saved during recovery visible for conflict resolution', async () => {
+    const initial = revision(1, 'title')
+    const setup = setupDurable({ initial, debounceMs: 0 })
+    const { controller } = setup
+    const release = setup.holdNextAppend()
+    const restoring = controller.restoreGeneration({ _description: initial.recordDescription, title: 'string', year: 'string' }, 'rev-1')
+    expect(setup.saveState()).toBe('saving')
+    const edit = controller.beginInput('field', '', description => ({
+      ...definition('title'), schemaNodes: [{ ...node('title'), description }],
+    }))
+    edit.update('My rule')
+    expect(edit.save()).toBe(true)
+    const winner = revision(2, 'other')
+    setup.failNextAppendWith(new SchemaRevisionConflictError(winner))
+    release()
+
+    await expect(restoring).resolves.toBe(false)
+    expect(controller.snapshot().draft?.schemaNodes).toEqual([{ ...node('title'), description: 'My rule' }])
+    expect(controller.snapshot().save).toMatchObject({ status: 'conflict', currentRevision: winner })
+    expect(controller.snapshot().extractableSchemaRevisionId).toBeNull()
+    expect(controller.reloadCurrent()).toEqual(winner)
     expect(setup.saveState()).toBe('saved')
   })
 

@@ -5,6 +5,11 @@ function retired(value: { readonly lineage?: unknown }): boolean {
   return Array.isArray(value.lineage) && value.lineage.includes('native-empty-reconciled')
 }
 
+/** History can open a result for decisions, including missing values, when at least one row remains visible. */
+export function hasReviewValues(values: unknown): boolean {
+  return Array.isArray(values) && values.some(value => value && !retired(value))
+}
+
 /** A pilot proves one revision only when it has saved values and they all used that revision. */
 export function savedRevision(values: unknown): string | null {
   if (!Array.isArray(values)) return null

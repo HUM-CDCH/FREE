@@ -41,9 +41,12 @@ describe('useSchemaProposalReview and the proposal workflow', () => {
       initialDraft: { recordDescription: 'One record.', schemaNodes: original },
     })
     const remove = vi.fn(async () => {})
-    const hook = renderHook(() => useSchemaProposalReview(schema, vi.fn(), remove))
+    const nextSource = vi.fn(async () => {})
+    const hook = renderHook(({ store }) => useSchemaProposalReview(schema, vi.fn(), store), { initialProps: { store: remove } })
     act(() => hook.result.current.start(rename, original, schema.snapshot().draftVersion, null, WORKFLOW))
+    hook.rerender({ store: nextSource })
     act(() => hook.result.current.discard())
+    expect(nextSource).not.toHaveBeenCalled()
     expect(remove).toHaveBeenCalledExactlyOnceWith(WORKFLOW)
     expect(deleteModelOperation).not.toHaveBeenCalled()
   })

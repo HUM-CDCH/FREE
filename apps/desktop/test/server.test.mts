@@ -99,6 +99,19 @@ test('replyRpc forwards extraction failures without exposing provider diagnostic
   assert.deepEqual(readReplies(output).map(item => item.error), [...codes, 'operation_failed'])
 })
 
+test('replyRpc explains a filename-only spreadsheet without forwarding workbook contents', async () => {
+  const output = new PassThrough()
+  const method = 'createSpreadsheetBatchSchemaSuggestion'
+  await replyRpc(async () => { throw Error('spreadsheet_no_fields') }, output, 1, method, {})
+  await replyRpc(async () => { throw Error('spreadsheet_no_fields: private header') }, output, 2, method, {})
+  const replies = readReplies(output)
+  assert.deepEqual(replies, [
+    { id: 1, error: 'spreadsheet_no_fields' },
+    { id: 2, error: 'operation_failed' },
+  ])
+  assert.match(explainDesktopError(replies[0]!.error), /besides filename/i)
+})
+
 test('replyRpc forwards schema_too_large and request_too_large while masking unknown errors', async () => {
   assert.equal(IPC_ERROR_CODES.has('schema_too_large'), true)
   assert.equal(IPC_ERROR_CODES.has('request_too_large'), true)

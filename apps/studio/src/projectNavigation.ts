@@ -103,7 +103,11 @@ const sourceArtifactUnavailable: Failure = {
   message: 'The retained Source Document artifact is unavailable.',
 }
 
-type Deps = { push(route: NavigableRoute): void; replace(route: NavigableRoute): void }
+type Deps = {
+  push(route: NavigableRoute): void
+  replace(route: NavigableRoute): void
+  acceptTraversal?(canLeave: () => boolean): boolean
+}
 type Context = {
   deps: Deps
   route: Route
@@ -435,8 +439,8 @@ function assertDocumentRoute(route: Route): DocumentRoute {
 
 /** What the routed document is read by, when it opens and when it refreshes. */
 function reopenInput({ context }: { context: Context }) {
-  const { projectContextId, sourceDocumentId, extractionId } = assertDocumentRoute(context.route)
-  return { projectContextId, sourceDocumentId, extractionId }
+  const { projectContextId, sourceDocumentId, extractionId, reviewCut } = assertDocumentRoute(context.route)
+  return { projectContextId, sourceDocumentId, extractionId, snapshotVersion: reviewCut?.snapshotVersion }
 }
 
 // @xstate/react stops the actor on React's StrictMode remount, then rehydrates
@@ -462,7 +466,7 @@ export const navigationMachine = setup({
   actors: {
     reopenDocument: fromPromise<
       DocumentSnapshot,
-      { projectContextId: string; sourceDocumentId: string; extractionId?: string }
+      { projectContextId: string; sourceDocumentId: string; extractionId?: string; snapshotVersion?: number }
     >(({ input, signal }) =>
       settleUnlessAborted(
         getDocumentReopenSnapshot(
@@ -470,6 +474,7 @@ export const navigationMachine = setup({
           input.sourceDocumentId,
           signal,
           input.extractionId,
+          ...(input.snapshotVersion === undefined ? [] : [input.snapshotVersion]),
         ),
         signal,
       ),
@@ -646,10 +651,46 @@ export const navigationMachine = setup({
 })
 
 export function browserNavigationDeps(): Deps {
+  // popstate fires after Back or Forward. Number our own entries so a blocked
+  // traversal can return to the editor without truncating the forward history.
+  function position(): number | null {
+    const index = history.state?.studioIndex
+    return Number.isSafeInteger(index) && index >= 0 ? index : null
+  }
+  let index = position() ?? 0
+  let current = location.href
+  let restoring = false
   return {
-    push: (route) =>
-      history.pushState(null, '', browserStudioPath(href(route))),
-    replace: (route) =>
-      history.replaceState(null, '', browserStudioPath(href(route))),
+    push(route) {
+      if (position() === null) history.replaceState({ ...history.state, studioIndex: index }, '')
+      history.pushState({ studioIndex: index + 1 }, '', browserStudioPath(href(route)))
+      index += 1
+      current = location.href
+    },
+    replace(route) {
+      history.replaceState({ ...history.state, studioIndex: index }, '', browserStudioPath(href(route)))
+      current = location.href
+    },
+    acceptTraversal(canLeave) {
+      const next = position()
+      if (restoring && next === index) {
+        restoring = false
+        return false
+      }
+      if (!canLeave()) {
+        if (next !== null && next !== index && Math.abs(index - next) < history.length) {
+          restoring = true
+          history.go(index - next)
+        } else {
+          // A legacy entry has no position. Keep the editor at its existing URL.
+          history.replaceState({ ...history.state, studioIndex: index }, '', current)
+        }
+        return false
+      }
+      restoring = false
+      index = next ?? 0
+      current = location.href
+      return true
+    },
   }
 }

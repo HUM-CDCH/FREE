@@ -43,6 +43,7 @@ let server: ScriptedModelServer
 const keys = createModelKeyCache()
 /** How many key waits began: a replayed step must start none. */
 let waits = 0
+let finishedAttempts = 0
 const originalWait = keys.wait.bind(keys)
 keys.wait = (...args) => {
   waits += 1
@@ -53,8 +54,13 @@ const worker = createInternalProjectWorkerStore(db, { packages })
 const ports: SchemaGenerationPorts = {
   steps: dbosSteps,
   readSource: (id) => worker.readRevisionSchemaSource(id),
-  generate: (caller, input) =>
-    generateSchemaWithModel(caller, input, undefined, { keys, keyWaitMs, deployment: deploymentModels({}) }),
+  generate: async (caller, input) => {
+    try {
+      return await generateSchemaWithModel(caller, input, undefined, { keys, keyWaitMs, deployment: deploymentModels({}) })
+    } finally {
+      finishedAttempts += 1
+    }
+  },
 }
 
 function post(scope: InteractiveScope, operationId: string, fields: Record<string, string> = {}) {
@@ -84,9 +90,9 @@ async function statusOf(workflowId: string) {
 }
 
 async function until(predicate: () => Promise<boolean> | boolean, timeoutMs: number, what: string) {
-  const deadline = Date.now() + timeoutMs
+  const deadline = performance.now() + timeoutMs
   while (!(await predicate())) {
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}.`)
+    if (performance.now() > deadline) throw new Error(`Timed out waiting for ${what}.`)
     await new Promise((resolve) => setTimeout(resolve, 50))
   }
 }
@@ -225,32 +231,32 @@ describe('suggestSchema on PostgreSQL', () => {
     })
   })
 
-  it('a cancel during the key wait never reaches the provider', async () => {
+  it.each(['immediate', 'after abort'])('a cancel during the key wait never reaches the provider (key %s)', async delivery => {
     // A wait far longer than the test: only the cancel can end it.
     keyWaitMs = 60_000
     const { scope, putKey } = await seed({ hasKey: true })
     const operationId = randomUUID()
     const workflowId = `suggestion:${operationId}`
     const before = waits
+    const finishedBefore = finishedAttempts
     const callsBefore = server.calls().length
     const response = post(scope, operationId)
 
     await until(() => waits > before, 10_000, 'the key wait to begin')
-    const cancelledAt = Date.now()
+    const cancelledAt = performance.now()
     await studioDbos().admission.cancelWorkflow(workflowId)
+    // Commit precedes the SDK's cancellation poll. A page may resend its key in between.
+    if (delivery === 'immediate') putKey('sk-test-late')
     await until(async () => (await statusOf(workflowId)) === 'CANCELLED', 3_000, 'the workflow to be cancelled')
 
     expect((await response).status).toBe(409)
     await expect((await response).clone().json()).resolves.toMatchObject({ error: { code: 'operation_cancelled' } })
-    // The step's cancel signal ends the wait about 1 s after the cancel (spec): the workflow's step finishes long
-    // before the 60 s wait would, and a key that arrives after it is never used.
-    await until(async () => (await studioDbos().admission.getWorkflow(workflowId))?.recoveryAttempts !== undefined
-      && Date.now() - cancelledAt > 1_500, 5_000, 'the cancel signal to fire')
-    putKey('sk-test-late')
-    await new Promise((resolve) => setTimeout(resolve, 600))
+    // Observe the actual attempt settling. Wall time alone cannot establish that the waiter is gone.
+    await until(() => finishedAttempts > finishedBefore, 5_000, 'the cancelled model attempt to finish')
+    if (delivery === 'after abort') putKey('sk-test-late')
     expect(server.calls().length).toBe(callsBefore)
     expect(await statusOf(workflowId)).toBe('CANCELLED')
-    expect(Date.now() - cancelledAt).toBeLessThan(10_000)
+    expect(performance.now() - cancelledAt).toBeLessThan(10_000)
   })
 
   it('a cancel during a provider call stops it about 1 s later', async () => {

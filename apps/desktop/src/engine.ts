@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { BATCH_EXTRACTION_SELECTION_LIMIT, PILOT_BATCH_SELECTION_LIMIT } from 'extraction/batch'
-import { isRecord, parseSavedSchemaDefinition, strategyOf } from 'extraction/schema'
+import { hasCalculation, isRecord, parseSavedSchemaDefinition, strategyOf, type SchemaDefinition } from 'extraction/schema'
 import {
   activeSettings,
   articleSettingsIssues,
@@ -10,10 +10,13 @@ import {
   canonicalUnified,
   REFERENCE_ARTICLE,
   sourceBatchReading,
+  supportsDeclaredCalculations,
   UNIFIED_CATALOG_DEFAULTS,
   UNIFIED_CATALOG_DEFAULTS_VERSION,
   unifiedCatalogSettingsSchema,
 } from 'extraction/extraction-method'
+import { usesNuextractProtocol } from '../../studio/shared/modelConfig.contract.ts'
+import { providerDescriptors } from '../../studio/shared/providerCatalog.ts'
 import { supportsDesktopArticlePins } from './article-pins.ts'
 import { validateExecutableDefinition } from './definition.ts'
 import type { LiveProgress } from './durable.ts'
@@ -54,6 +57,7 @@ export type Request = {
   request: string; projectId: string; sourceIds: string[]; schemaId: string
   mode: 'sample' | 'single' | 'batch'; target: Target; reasoningTarget?: Target; catalogConcurrency?: number; startPage?: number | null
   methodSettings?: unknown
+  restart?: { extractionId: string; expectedVersion: number }
 }
 
 const request = z.strictObject({
@@ -62,9 +66,21 @@ const request = z.strictObject({
   catalogConcurrency: z.int().min(1).max(4).default(1),
   startPage: z.int().positive().nullish(),
   methodSettings: z.unknown().optional(),
+  restart: z.strictObject({ extractionId: z.uuid(), expectedVersion: z.int().nonnegative() }).optional(),
 })
+// Bind the field protocol to the selection, separately from the public destination and batch identity.
+// Earlier NuExtract jobs used generic JSON. A Reasoning-only edit must not re-buy their Fields.
+function fieldSelection<T extends { target: Target }>(selection: T, previous?: Job['inputs']) {
+  const { target } = selection
+  const next: T & { nuExtractVersion?: 1 } = { ...selection }
+  const legacy = previous && !previous.nuExtractVersion && isDeepStrictEqual(normalizeLegacyTarget(previous.target), target)
+  if (!legacy && usesNuextractProtocol(providerDescriptors[target.provider], target.model)) next.nuExtractVersion = 1
+  else delete next.nuExtractVersion
+  return next
+}
+
 const preflightErrors = new Set([
-  'source_incomplete',
+  'source_incomplete', 'reasoning_model_required',
   'credential_rejected', 'model_not_found', 'incompatible_schema', 'context_exceeded', 'credential_missing', 'keyring_unavailable', 'provider_unavailable', 'connection_changed', 'connection_missing',
   'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target', 'codex_unsafe_path', 'codex_platform_blocked',
   'claude_not_installed',
@@ -135,6 +151,12 @@ function effectiveTargetBounds(
   return {
     contextTokens: Math.min(fieldsTarget.contextTokens, reasoningTarget.contextTokens),
     maxTokens: Math.min(fieldsTarget.maxTokens, reasoningTarget.maxTokens),
+  }
+}
+
+export function checkCalculationReader(schema: SchemaDefinition, options: Record<string, unknown>) {
+  if (schema.schemaNodes.some(hasCalculation) && !supportsDeclaredCalculations(options.article)) {
+    throw Error('invalid_extraction_method')
   }
 }
 
@@ -216,7 +238,9 @@ export function buildValidatedOptions(
         document_overflow: nextOverflow,
         batches_version: reading ? pins.batches_version : undefined,
         row_blocks: reading ? pins.row_blocks : undefined,
-        object_batches: pins.object_batches,
+        // Splitting object fields belongs to the document budget policy.
+        // Changing the source reader alone leaves that historical choice intact.
+        object_batches: prior ? prior.object_batches : REFERENCE_ARTICLE.object_batches,
       })
       const prevCanonical = prior && canonicalArticle(prior)
       if (prevArticle && prevCanonical && isDeepStrictEqual(nextCanonical, prevCanonical)) {
@@ -389,6 +413,8 @@ export class Engine {
     if (!checked.success) throw Error('invalid_request')
     const { request: id, projectId, sourceIds, schemaId, target, reasoningTarget: rawReasoning, mode } = checked.data
     const distinctReasoning = rawReasoning && !isDeepStrictEqual(rawReasoning, target) ? rawReasoning : undefined
+    const restart = checked.data.restart
+    if (restart && mode !== 'single') throw Error('invalid_request')
     const digest = fingerprint(checked.data)
     // The first job owns the request ID. Its fingerprint survives explicit selection changes.
     const keys = sourceIds.map((_, i) => i ? id + '/' + i : id)
@@ -422,6 +448,7 @@ export class Engine {
       checked.data.methodSettings !== undefined
         ? buildValidatedOptions(strategy, undefined, checked.data.methodSettings, startPage, bounds)
         : options(strategy, startPage)
+    checkCalculationReader(schema, batchOptions)
     const batchConcurrency = strategy === 'CATALOG' ? checked.data.catalogConcurrency : 1
     // Always stamp replayKeyVersion 3 on all new selections (shared and dual) so switching
     // between shared and distinct role targets never invalidates the untouched role (P4-16).
@@ -430,7 +457,7 @@ export class Engine {
       const source = current.get(sourceRevisionId)
       if (!source) throw Error('source_missing')
       if (hasIncompletePages(source.info.incompletePages)) throw Error('source_incomplete')
-      return {
+      return fieldSelection({
         projectId, sourceRevisionId, documentId: source.documentId, sourceName: source.name,
         sourceSha256: source.sha256, sourceDigest: source.digest, generation: source.generation,
         incompletePages: source.info.incompletePages ?? [], schemaRevisionId: schemaId, schema,
@@ -441,9 +468,19 @@ export class Engine {
         replayKeyVersion,
         ...(startPage !== null ? { startPage } : {}),
         ...(batchId && { batchId }),
-      }
+      })
     })
     const jobs = this.q.write(() => {
+      if (restart) {
+        const previous = this.q.get(restart.extractionId)
+        if (previous.inputs.projectId !== projectId || previous.inputs.sourceRevisionId !== sourceIds[0] ||
+            previous.controlVersion !== restart.expectedVersion || previous.pendingResume || previous.intent === 'STOP' ||
+            !['paused', 'interrupted', 'failed'].includes(previous.state)) throw Error('control_conflict')
+        if (previous.pendingSelection) throw Error('selection_pending')
+        // One SQLite write. A newer open job, failed insert or any other
+        // admission refusal rolls back the Stop and its receipt as well.
+        this.q.durableCommand(previous.id, { id, action: 'stop', expectedVersion: restart.expectedVersion })
+      }
       const created = inputs.map((selection, i) => this.q.admit(keys[i]!, selection))
       if (
         batchId &&
@@ -535,7 +572,7 @@ export class Engine {
     const jobs = this.q.write(() => {
       const created = input.members.map((member, i) => {
         const key = i ? `${input.batchId}/${i}` : input.batchId
-        return this.q.admit(key, {
+        return this.q.admit(key, fieldSelection({
           projectId: input.projectId,
           sourceRevisionId: member.sourceRevisionId,
           documentId: member.sourceDocumentId,
@@ -558,7 +595,7 @@ export class Engine {
           replayKeyVersion,
           batchId: input.batchId,
           ...(input.startPage !== null ? { startPage: input.startPage } : {}),
-        })
+        }))
       })
       this.q.db.prepare(`
         INSERT INTO batch_extraction(id,projectId,schemaRevisionId,strategy,trial,selectionDigest,createdAt)
@@ -660,13 +697,13 @@ export class Engine {
       ) {
         throw Error('selection_invalid')
       }
-      const nextInputs = {
+      const nextInputs = fieldSelection({
         ...existing.inputs,
         target: nextFields,
         model: nextFields.model,
         selectionId: randomUUID(),
         replayKeyVersion: 3,
-      } as typeof existing.inputs
+      }, cleanRestart ? undefined : existing.inputs) as typeof existing.inputs
       if (distinctReasoning) nextInputs.reasoningTarget = distinctReasoning
       else delete nextInputs.reasoningTarget
       if (cleanRestart) {
@@ -729,6 +766,10 @@ export class Engine {
     const outcome = this.q.durableCommand(id, cmd, {
       clearUnknown: opts?.confirmedUnknown === true,
       hasUnknown: () => this.q.unknown(id).length > 0,
+      beforeResume: inputs => {
+        const reasoning = normalizeLegacyTarget(inputs.reasoningTarget ?? inputs.target)
+        if (reasoning) assertReasoningTarget(reasoning)
+      },
     })
     if (!outcome.replayed) {
       if (outcome.signalWorker && this.active?.id === id) {
@@ -833,7 +874,8 @@ export class Engine {
       nextStartPage,
       effectiveTargetBounds(effectiveTarget, distinctReasoning),
     )
-    const nextInputs = {
+    checkCalculationReader(schema, nextOptions)
+    const nextInputs = fieldSelection({
       ...existing.inputs,
       schemaRevisionId: revision.id,
       schema,
@@ -845,7 +887,7 @@ export class Engine {
       // Always retain replayKeyVersion 3 across all Change inputs edits (P4-9, P4-16).
       replayKeyVersion: 3,
       ...(nextStartPage !== null ? { startPage: nextStartPage } : {}),
-    } as typeof existing.inputs
+    }, baseInputs) as typeof existing.inputs
     if (distinctReasoning) nextInputs.reasoningTarget = distinctReasoning
     else delete nextInputs.reasoningTarget
     if (nextStartPage === null) delete nextInputs.startPage

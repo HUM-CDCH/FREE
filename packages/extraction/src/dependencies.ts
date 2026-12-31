@@ -24,7 +24,7 @@ export interface ExtractionPersistence {
   stabiliseSchemaRevision(
     input: StabiliseSchemaRevisionInput,
   ): Promise<StabiliseSchemaRevisionResult | 'not-found' | 'not-ready'>
-  listBatches(projectContextId: string, limit: number): Promise<readonly BatchExtractionSnapshot[] | null>
+  listBatches(projectContextId: string, limit: number, beforeBatchExtractionId?: string): Promise<readonly BatchExtractionSnapshot[] | null>
   readBatch(input: ReadBatchInput): Promise<BatchExtractionSnapshot | null>
 }
 

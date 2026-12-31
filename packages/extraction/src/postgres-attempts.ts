@@ -38,6 +38,9 @@ export type DerivedAttempt = Readonly<{
   head: DurableHead
   /** The latest named finalization of any of its cuts; the cut it names stays openable beside later work. */
   finalizedReview: FinalizedReview | null
+  /** A publication belongs to its snapshot's selection, even after another adoption. */
+  resultSchemaRevisionId?: string
+  resultReviewed: boolean
   /** Completion survives Stop and adopting revised inputs. */
   completed: boolean
   /** Whether its current result cut holds saved values to review. */
@@ -66,7 +69,7 @@ const summaryValuesSchema = z.array(z.object({
  * producing schema. Historical or mixed-schema reviews never unlock an
  * adopted revision. */
 export async function readDurableSummaries(orm: DatabaseOrm, heads: ReadonlyMap<string, DurableHead>) {
-  const summaries = new Map<string, { reviewable: boolean; missing: number; review: DerivedAttempt['currentReview']; finalizedReview: FinalizedReview | null }>()
+  const summaries = new Map<string, { resultSchemaRevisionId?: string; resultReviewed: boolean; reviewable: boolean; missing: number; review: DerivedAttempt['currentReview']; finalizedReview: FinalizedReview | null }>()
   if (heads.size === 0) return summaries
   const finalizations = await orm.extraction_runtime.Finalization.where(row => row.extractionId.in([...heads.keys()]))
     .select('extractionId', 'snapshotVersion', 'feedbackVersion', 'createdAt').orderBy(row => row.createdAt.desc()).all()
@@ -79,7 +82,7 @@ export async function readDurableSummaries(orm: DatabaseOrm, heads: ReadonlyMap<
   // Pair each version with its own IDs, otherwise an older cut of another member can leak in.
   const groups = new Map<number, string[]>()
   for (const head of heads.values()) {
-    summaries.set(head.id, { reviewable: false, missing: 0, review: null, finalizedReview: latest.get(head.id) ?? null })
+    summaries.set(head.id, { resultReviewed: current.has(head.id), reviewable: false, missing: 0, review: null, finalizedReview: latest.get(head.id) ?? null })
     if (head.snapshotVersion === 0) continue
     const group = groups.get(head.snapshotVersion) ?? []
     group.push(head.id)
@@ -88,11 +91,18 @@ export async function readDurableSummaries(orm: DatabaseOrm, heads: ReadonlyMap<
   if (groups.size) {
     const snapshots = await orm.extraction_runtime.Snapshot.where(row => or(
       ...Array.from(groups, ([version, ids]) => and(row.version.eq(version), row.extractionId.in(ids))),
-    )).select('extractionId', 'values').all()
+    )).select('extractionId', 'selectionId', 'values').all()
+    // Only adopted members can have a different producer. Read its pin once
+    // per publication without loading any historical snapshots or input trees.
+    const revised = snapshots.filter(snapshot => heads.get(snapshot.extractionId)!.generation > 1)
+    const producers = new Map(revised.length ? (await orm.extraction_runtime.Selection
+      .where(selection => selection.id.in(revised.map(snapshot => snapshot.selectionId)))
+      .select('id', 'schemaRevisionId').all()).map(selection => [selection.id, selection.schemaRevisionId] as const) : [])
     for (const snapshot of snapshots) {
       const all = summaryValuesSchema.parse(snapshot.values).filter(value => !isRetiredNativePlaceholder(value))
       const values = all.filter(value => value.processing === 'saved')
       const summary = summaries.get(snapshot.extractionId)!
+      summary.resultSchemaRevisionId = producers.get(snapshot.selectionId)
       summary.reviewable = values.length > 0
       summary.missing = all.filter(value => value.processing === 'absent').length
       const schemaRevisionId = savedRevision(values), finalized = current.get(snapshot.extractionId)
@@ -119,6 +129,8 @@ export async function deriveAttempts(
     if (!head) continue
     derived.set(row.id, {
       row, head,
+      resultSchemaRevisionId: head.snapshotVersion ? summaries.get(row.id)?.resultSchemaRevisionId ?? row.schemaRevisionId : undefined,
+      resultReviewed: summaries.get(row.id)?.resultReviewed ?? false,
       finalizedReview: summaries.get(row.id)?.finalizedReview ?? null,
       completed: head.acknowledgement === 'COMPLETED' || completed.has(row.id),
       reviewable: summaries.get(row.id)?.reviewable ?? false,
@@ -217,10 +229,10 @@ export async function loadDocumentExtractions(
     .filter((id): id is string => !!id))
   const attempts = ids.size ? await deriveAttempts(orm, await readAttemptRows(orm, [...ids])) : new Map<string, DerivedAttempt>()
   const snapshots = new Map<string, Promise<ExtractionAttemptSnapshot>>()
-  const resolve = (id?: string, cut?: FinalizedReview) => {
+  const resolve = (id?: string, cut?: FinalizedReview, version = cut?.snapshotVersion) => {
     const attempt = id && attempts.get(id)
     if (!attempt) return null
-    const schemaRevisionId = revisionFor(attempt.row, cut?.snapshotVersion)
+    const schemaRevisionId = revisionFor(attempt.row, version)
     const key = `${attempt.row.id}:${schemaRevisionId}`
     let pending = snapshots.get(key)
     if (!pending) {
@@ -230,7 +242,8 @@ export async function loadDocumentExtractions(
     return cut ? pending.then(snapshot => ({ ...snapshot, finalizedReview: cut })) : pending
   }
   const [latestAttempt, newestAttempt, latestReviewed] = await Promise.all([
-    resolve(selected?.id), input.extractionSchemaId ? resolve(newest?.id) : null,
+    resolve(selected?.id, undefined, input.extractionId ? input.snapshotVersion : undefined),
+    input.extractionSchemaId ? resolve(newest?.id) : null,
     reviewed ? resolve(reviewed.extractionId, {
       snapshotVersion: reviewed.snapshotVersion, feedbackVersion: reviewed.feedbackVersion, createdAt: reviewed.createdAt,
     }) : null,

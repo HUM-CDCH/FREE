@@ -25,9 +25,11 @@ import { AdvancedTab } from './AdvancedTab'
 import { ConnectionsTab } from './ConnectionsTab'
 import { ModelsTab } from './ModelsTab'
 import { probesDiffer, useProbeLifecycle } from './useProbeLifecycle'
-import { useProviderConfigDraft } from './useProviderConfigDraft'
+import { draftConnection, useProviderConfigDraft } from './useProviderConfigDraft'
 
 type PageProps = {
+  /** A direct setup shortcut opens this provider, with an unsaved draft only for an empty account. */
+  initialProvider?: ProviderKind
   onClose: () => void
   initialFocusRef?: RefObject<HTMLButtonElement | null>
   /** Notifies host modals while Apply is in flight so Escape/backdrop dismissal is disabled until Apply settles. */
@@ -122,7 +124,7 @@ function ProviderConfigPage(props: PageProps) {
   return <ModelConfigurationEditor key={apiInstanceKey(api)} api={api} {...props} />
 }
 
-function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange }: PageProps & { api: ProviderConfigApi }) {
+function ModelConfigurationEditor({ api, initialProvider, onClose, initialFocusRef, onBusyChange }: PageProps & { api: ProviderConfigApi }) {
   const accountId = api.scopeId()
   const capabilities = api.capabilities
   const [providers, setProviders] = useState<ProviderDescriptor[]>([])
@@ -143,7 +145,7 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
   const [keyStates, setKeyStates] = useState<Record<string, ProviderConfigKeyState>>({})
   const [keychainAvailable, setKeychainAvailable] = useState(true)
   const [configRevision, setConfigRevision] = useState<number | undefined>(undefined)
-  const [tab, setTab] = useState<Tab>('models')
+  const [tab, setTab] = useState<Tab>(initialProvider ? 'connections' : 'models')
   const [selected, setSelected] = useState<string | null>(null)
   // Connections whose saved key is being replaced: their key input shows instead of the saved-key line.
   const [replacing, setReplacing] = useState<ReadonlySet<string>>(new Set())
@@ -204,7 +206,14 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
     setKeyStates(state.keyStates)
     setKeychainAvailable(state.keychainAvailable !== false)
     setConfigRevision(state.configRevision)
-    editor.initialize(normalizedConfig, state.extractionRoutes, state.pendingKeyRemovals)
+    const connections = [...state.deployment.connections, ...normalizedConfig.connections]
+    const requested = filteredProviders.find(
+      ({ kind, transport }) => kind === initialProvider && (transport !== 'cli' || capabilities?.allowCliConnections),
+    )
+    const fresh = requested && !connections.length ? draftConnection(requested) : undefined
+    if (fresh) connections.push(fresh)
+    if (requested) setSelected(connections.find(({ provider }) => provider === requested.kind)?.id ?? null)
+    editor.initialize(normalizedConfig, state.extractionRoutes, state.pendingKeyRemovals, fresh)
     if (state.pendingKeyRemovals && state.pendingKeyRemovals.length > 0) {
       setError('This browser still could not remove an API key from browser storage. Clear site storage or click Apply again to retry.')
     }
@@ -213,7 +222,7 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
     // A host that lists its models apart from `load` returns null here; a listing that already arrived stays.
     if (state.extractionListing) setExtractionListingState({ api, listing: state.extractionListing })
     if (state.ingestionListing) setIngestionListingState({ api, listing: state.ingestionListing })
-    setProbeRequest({ ids: new Set([...state.deployment.connections, ...normalizedConfig.connections].map(({ id }) => id)) })
+    setProbeRequest({ ids: new Set(connections.map(({ id }) => id)) })
   }
 
   useEffect(() => {
@@ -487,6 +496,7 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
             setIngestionModel={editor.setIngestionModel}
             extractionModelCopy={capabilities?.extractionModelCopy}
             ingestionSourceCopy={capabilities?.ingestionSourceCopy}
+            localIngestion={capabilities?.localIngestion}
             extractionRouteMode={capabilities?.extractionRouteMode}
             extractionRoutes={editor.extractionRoutes}
             setExtractionRoute={editor.setExtractionRoute}

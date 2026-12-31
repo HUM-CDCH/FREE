@@ -68,6 +68,8 @@ export const providerDescriptors = {
   },
 } as const satisfies { [K in ProviderKind]: ProviderDescriptor & { kind: K } }
 
+export const VLLM_RECOVERY_NOTICE = 'If vLLM repeats only whitespace, FREE can retry once. Both calls may incur charges.'
+
 /** A template extractor cannot choose evidence or arbitrate between candidates. */
 export function supportsReasoning(provider: ProviderKind, modelId: string): boolean {
   return !usesNuextractProtocol(providerDescriptors[provider], modelId)

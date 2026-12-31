@@ -32,13 +32,14 @@ test('admission commits only durable work, replays it, rolls back a failed enque
   await admin.query('INSERT INTO public."researcherAccount" (id,"tenantId","objectId","displayName","updatedAt") VALUES ($1,$2,$3,\'Admission test\',now())', [owner, randomUUID(), randomUUID()])
   await admin.query('INSERT INTO public."projectContext" (id,name,"researcherAccountId") VALUES ($1,\'Admission test\',$2)', [projectId, owner])
   const documents: { id: string; revisionId: string }[] = []
-  for (let index = 0; index < 3; index++) {
+  for (let index = 0; index < 4; index++) {
     const id = randomUUID(), sourceRevisionId = randomUUID(), hash = randomBytes(32).toString('hex')
     await admin.query('INSERT INTO public."sourceDocument" (id,"projectContextId","contentSha256","mediaType","originalName") VALUES ($1,$2,$3,\'application/pdf\',$4)', [id, projectId, hash, `source-${index}.pdf`])
     await admin.query('INSERT INTO public."sourceRepresentationRevision" (id,"sourceDocumentId","revisionNumber","artifactReference","artifactSha256","contractVersion","preprocessId","parserName","parserVersion") VALUES ($1,$2,1,$3,$3,\'parsed_document.v2\',$4,\'fixture\',\'1\')', [sourceRevisionId, id, hash, `kei-exp:admission-${index}:g1`])
     documents.push({ id, revisionId: sourceRevisionId })
   }
   // In no batch below, so a single run on it waits for no unfinished Extraction (ADR 0020) until this test makes one.
+  const restartSource = documents.pop()!
   const spare = documents.pop()!
   await admin.query('INSERT INTO public."extractionSchema" (id,"projectContextId",name) VALUES ($1,$2,\'Admission test\')', [schemaId, projectId])
   await admin.query('INSERT INTO public."schemaRevision" (id,"extractionSchemaId","revisionNumber",origin,"schemaTree","recordScope") VALUES ($1,$2,1,\'RESEARCHER_EDIT\',$3,\'document\')', [revisionId, schemaId, { recordDescription: 'One document.', schemaNodes: [{ id: 'title', name: 'title', type: 'string' }] }])
@@ -196,6 +197,18 @@ test('admission commits only durable work, replays it, rolls back a failed enque
   assert.equal(reopened?.batch.batchExtractionId,repeat?.batch.batchExtractionId)
   assert.deepEqual(await counts(),afterRepeat)
   assert.equal((await persistence.scheduleBatch(equalSelection))?.batch.batchExtractionId,nativeBatch?.batch.batchExtractionId)
+  // A headless row within one millisecond must neither hide its older neighbour nor advance the public cursor.
+  const ordered = [repeat!.batch.batchExtractionId, legacyBatchId, changedBatch!.batch.batchExtractionId, nativeBatch!.batch.batchExtractionId]
+  for (const [index, id] of ordered.entries()) {
+    await admin.query('UPDATE public."batchExtraction" SET "createdAt"=$1 WHERE id=$2',
+      [`2026-01-01T00:00:00.00100${9 - index}Z`, id])
+  }
+  const page = async (before?: string) => (await persistence.listBatches(projectId, 1, before))?.map(row => row.batchExtractionId)
+  assert.deepEqual(await page(), [ordered[0]])
+  assert.deepEqual(await page(ordered[0]), [ordered[2]])
+  assert.deepEqual(await page(ordered[2]), [ordered[3]])
+  assert.deepEqual(await page(ordered[3]), [])
+  assert.deepEqual(await page(randomUUID()), [])
   // A page loaded before Studio recorded Article's service defaults submits `article: REFERENCE_ARTICLE`: stale once the account
   // has saved Article settings (admitted while it has none, at the end).
   const stale={models:null,settings:{article: REFERENCE_ARTICLE}}
@@ -221,10 +234,34 @@ test('admission commits only durable work, replays it, rolls back a failed enque
   await assert.rejects(persistence.scheduleExtraction({...spareRun,extractionId:randomUUID()}),{code:'extraction_in_progress',extractionId:member})
   assert.equal((await persistence.scheduleExtraction(first))?.disposition,'replayed')
 
-  // Both runs wait on the document lock before either reads, so the one admitted is the newest the other is refused for.
-  await settle(member,'STOP','STOPPED')
   const waiting=async()=>(await admin.query(`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname=current_database()
     AND wait_event_type='Lock' AND query ILIKE '%UPDATE%"sourceDocument"%'`)).rows[0].n as number
+  // A Run again with a new method can be the first admission for that selection.
+  // Let an ordinary request reach the same document lock before the random-ID run commits.
+  const beforeConcurrent = await counts()
+  const runAgain = { ...batch, method: changedMethod, sourceDocumentIds: [documents[1].id] }
+  let ordinary: ReturnType<typeof persistence.scheduleBatch> | undefined
+  const pauseBeforeCommit = createResearcherExtractionPersistence(owner, {
+    ...execution,
+    enqueue: async (client, workflow, input) => {
+      await execution.enqueue(client, workflow, input)
+      ordinary = persistence.scheduleBatch({ ...runAgain, repetition: 'reuse-equal-selection' })
+      void ordinary.catch(() => {})
+      for (const deadline = Date.now() + 10_000; await waiting() === 0;) {
+        if (Date.now() >= deadline) throw new Error('The ordinary request did not reach the document lock.')
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+    },
+  }, { database: db })
+  const explicit = await pauseBeforeCommit.scheduleBatch(runAgain)
+  const concurrent = await ordinary
+  assert.equal(explicit?.disposition, 'created')
+  assert.equal(concurrent?.disposition, 'replayed')
+  assert.equal(concurrent?.batch.batchExtractionId, explicit?.batch.batchExtractionId)
+  assert.equal((await counts()).queued, beforeConcurrent.queued + 1)
+
+  // Both runs wait on the document lock before either reads, so the one admitted is the newest the other is refused for.
+  await settle(member,'STOP','STOPPED')
   const raced=await withHeldSourceDocumentLock(target.url,spare.id,
     ()=>Promise.allSettled([randomUUID(),randomUUID()].map(extractionId=>persistence.scheduleExtraction({...spareRun,extractionId}))),
     async()=>{for(const deadline=Date.now()+10_000;await waiting()<2 && Date.now()<deadline;) await new Promise(resolve=>setTimeout(resolve,10))})
@@ -240,8 +277,88 @@ test('admission commits only durable work, replays it, rolls back a failed enque
   await settle(last!.extraction.extractionId,'RUN','COMPLETED')
   await admin.query('UPDATE public."modelConfiguration" SET document=$2 WHERE "researcherAccountId"=$1',
     [owner,{...savedConfiguration,extractionSettings:{}}])
-  const admittedStale=await persistence.scheduleExtraction({...spareRun,extractionId:randomUUID(),method:stale})
+  const admittedRequest={...spareRun,extractionId:randomUUID(),method:stale}
+  const admittedStale=await persistence.scheduleExtraction(admittedRequest)
   assert.equal(admittedStale?.disposition,'created')
   assert.deepEqual((await admin.query('SELECT "requestedSettings" FROM public.extraction WHERE id=$1',
     [admittedStale!.extraction.extractionId])).rows[0].requestedSettings,{article: REFERENCE_ARTICLE})
+
+  await t.test('restart and dispatch commit together, preserving the original on conflicts or a failed enqueue', async () => {
+    const archivedSchema = randomUUID(), archivedRevision = randomUUID()
+    await admin.query(`INSERT INTO public."extractionSchema" (id,"projectContextId",name) VALUES ($1,$2,'Old template')`,
+      [archivedSchema, projectId])
+    await admin.query(`INSERT INTO public."schemaRevision" (id,"extractionSchemaId","revisionNumber",origin,"schemaTree","recordScope")
+      SELECT $1,$2,1,origin,"schemaTree","recordScope" FROM public."schemaRevision" WHERE id=$3`,
+      [archivedRevision, archivedSchema, revisionId])
+    const original = { ...admittedRequest, schemaRevisionId: archivedRevision,
+      sourceRepresentationRevisionId: restartSource.revisionId, extractionId: randomUUID() }
+    assert.equal((await persistence.scheduleExtraction(original))?.disposition, 'created')
+    await settle(original.extractionId, 'PAUSE', 'PAUSED')
+    const state = async () => (await admin.query(`SELECT "controlVersion",acknowledgement,"pendingSelectionId"
+      FROM extraction_runtime.head WHERE id=$1`, [original.extractionId])).rows[0]
+    const before = await state()
+    const beforeCounts = await counts()
+    const restart = { extractionId: original.extractionId, expectedVersion: before.controlVersion }
+    const replacement = { ...original, schemaRevisionId: revisionId, extractionId: randomUUID(), restart }
+    await assert.rejects(failing.scheduleExtraction(replacement), /Queue commit refused/)
+    assert.deepEqual(await state(), before)
+    assert.deepEqual(await counts(), beforeCounts)
+    await assert.rejects(persistence.scheduleExtraction({ ...replacement, method: changedMethod }), { code: 'method_changed' })
+    await assert.rejects(persistence.scheduleExtraction({ ...replacement, restart: { ...restart, expectedVersion: restart.expectedVersion + 1 } }),
+      { code: 'invalid_extraction_pins' })
+    await assert.rejects(withHeldSourceDocumentLock(target.url, restartSource.id,
+      () => persistence.scheduleExtraction(replacement),
+      run => run('UPDATE extraction_runtime.head SET "pendingSelectionId"="selectionId" WHERE id=$1', [original.extractionId])),
+    { code: 'invalid_extraction_pins' })
+    assert.ok((await state()).pendingSelectionId)
+    await admin.query('UPDATE extraction_runtime.head SET "pendingSelectionId"=NULL WHERE id=$1', [original.extractionId])
+    assert.deepEqual(await state(), before)
+    assert.deepEqual(await counts(), beforeCounts)
+
+    const batchRequest = { ...batch, method: stale, sourceDocumentIds: [restartSource.id] }
+    const concurrent = (await persistence.scheduleBatch(batchRequest))!.batch.members[0]!.extractionId
+    await admin.query('UPDATE public.extraction SET "createdAt"=$2 WHERE id=$1', [original.extractionId, '2010-01-01'])
+    await assert.rejects(persistence.scheduleExtraction(replacement), { code: 'extraction_in_progress', extractionId: concurrent })
+    assert.deepEqual(await state(), before)
+    await settle(concurrent, 'STOP', 'STOPPED')
+
+    const accepted = await Promise.all([persistence.scheduleExtraction(replacement), persistence.scheduleExtraction(replacement)])
+    assert.deepEqual(accepted.map(result => result?.disposition).sort(), ['created', 'replayed'])
+    assert.deepEqual(await state(), { ...before, controlVersion: before.controlVersion + 1, acknowledgement: 'STOPPED' })
+    assert.equal((await counts()).queued, beforeCounts.queued + 2)
+    assert.equal((await persistence.scheduleBatch(batchRequest))?.disposition, 'created', 'a later batch can still overlap')
+    await assert.rejects(persistence.scheduleExtraction({ ...replacement, restart: undefined }), { code: 'extraction_id_conflict' })
+    await assert.rejects(persistence.scheduleExtraction({ ...replacement, restart: { ...restart, extractionId: concurrent } }),
+      { code: 'extraction_id_conflict' })
+    await assert.rejects(persistence.scheduleExtraction({ ...original, restart }), { code: 'extraction_id_conflict' })
+    assert.equal((await persistence.scheduleExtraction(replacement))?.disposition, 'replayed')
+
+    // Removing the original template and collecting its runtime head must not
+    // change the idempotency key of the replacement on a surviving template.
+    await admin.query('DELETE FROM public.extraction WHERE id=$1', [original.extractionId])
+    await admin.query('DELETE FROM public."extractionSchema" WHERE id=$1', [archivedSchema])
+    assert.equal((await admin.query('DELETE FROM extraction_runtime.head WHERE id=$1', [original.extractionId])).rowCount, 1)
+    const surviving = await counts()
+    assert.equal((await persistence.scheduleExtraction(replacement))?.disposition, 'replayed')
+    await assert.rejects(persistence.scheduleExtraction({ ...replacement, restart: undefined }), { code: 'extraction_id_conflict' })
+    await assert.rejects(persistence.scheduleExtraction({ ...replacement, restart: { ...restart, expectedVersion: restart.expectedVersion + 1 } }),
+      { code: 'extraction_id_conflict' })
+    assert.deepEqual(await counts(), surviving)
+  })
+
+  // Another tab saves the template while a new batch waits on a document.
+  // Neither that batch nor a fresh single can start on the old revision.
+  await settle(admittedRequest.extractionId,'RUN','COMPLETED')
+  const beforeRevision=await counts()
+  const nextRevision=randomUUID()
+  await assert.rejects(withHeldSourceDocumentLock(target.url,spare.id,
+    ()=>persistence.scheduleBatch({...batch,sourceDocumentIds:[spare.id],method:stale}),
+    async run=>{await run(`INSERT INTO public."schemaRevision" (id,"extractionSchemaId","revisionNumber",origin,"schemaTree","recordScope")
+      SELECT $1,"extractionSchemaId",2,origin,"schemaTree","recordScope" FROM public."schemaRevision" WHERE id=$2`,
+      [nextRevision,revisionId])}),{code:'invalid_extraction_pins'})
+  await assert.rejects(persistence.scheduleExtraction({...admittedRequest,extractionId:randomUUID()}),{code:'invalid_extraction_pins'})
+  assert.equal((await persistence.scheduleExtraction(admittedRequest))?.disposition,'replayed')
+  assert.equal((await persistence.scheduleBatch(equalSelection))?.disposition,'replayed')
+  assert.deepEqual(await counts(),beforeRevision)
+  assert.equal((await persistence.scheduleExtraction({...admittedRequest,extractionId:randomUUID(),schemaRevisionId:nextRevision}))?.disposition,'created')
 })

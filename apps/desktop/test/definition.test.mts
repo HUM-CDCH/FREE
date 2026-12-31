@@ -6,6 +6,7 @@ import { fixture, definition } from './archive.mts'
 import { DefinitionStore, MAX_SCHEMA_DEFINITION_BYTES, parseDraft, validateExecutableDefinition } from '../src/definition.ts'
 import { directory } from '../src/directory.ts'
 import { Reviews } from '../src/reviews.ts'
+import { DurableStore } from '../src/durable.ts'
 
 const first = {
   id: 'a',
@@ -315,6 +316,9 @@ test('DefinitionStore CRUD: multi-template list, revisions, idempotent init, opt
   const revisions = store.listSchemaRevisions(fixedSchemaId)
   assert.deepEqual(revisions.map((r) => r.revisionNumber), [3, 2, 1])
   assert.deepEqual(store.listSchemaRevisions(fixedSchemaId, 2).map((r) => r.revisionNumber), [3, 2])
+  assert.deepEqual(store.listSchemaRevisions(fixedSchemaId, 2, 2).map((r) => r.revisionNumber), [1])
+  assert.deepEqual(store.listSchemaRevisions(fixedSchemaId, 2, 1), [])
+  assert.throws(() => store.listSchemaRevisions(fixedSchemaId, 2, 0), /invalid_request/)
   assert.deepEqual(store.getSchemaRevision(rev2.id), rev2)
 
   // Second template in the same project.
@@ -436,12 +440,52 @@ test('a finalized empty result is not a pilot, while a stopped and reviewed resu
   const empty = runExtraction()
   reviews.finalize(empty.id, 1, 0)
   assert.equal(summary().currentSchemaRevisionReviewed, false)
+  assert.equal(directory(db, project.id).reviewedJobs.get(empty.id), null)
   assert.throws(() => store.stabiliseSchemaRevision(rev.id), /schema_not_ready_to_stabilise/)
   const kept = runExtraction({ withValue: true, final: false })
   db.prepare("UPDATE job SET state='stopped',intent='STOP' WHERE id=?").run(kept.id)
   reviews.decide(kept.id, 1, 0, 'val-1', { action: 'APPROVED' })
   reviews.finalize(kept.id, 1, 1)
   assert.equal(summary().currentSchemaRevisionReviewed, true)
+  assert.equal(store.stabiliseSchemaRevision(rev.id).approved, true)
+})
+
+for (const state of ['paused', 'interrupted', 'failed', 'stopped'] as const) {
+  test('a current reviewed pilot with saved values permits approval while ' + state, async t => {
+    const { db, q, lib, file, store, reviews, rev, runExtraction, project } = setupTemplate(t)
+    const source = await lib.importPDF(project.id, file)
+    const job = runExtraction({ sourceRevisionId: source.id, withValue: true, final: false })
+    if (state === 'stopped') q.command(job.id, 'STOP')
+    if (state === 'paused') q.command(job.id, 'PAUSE')
+    if (state === 'interrupted') q.recover()
+    else q.finish(job)
+    assert.equal(q.get(job.id).state, state)
+    const durable = new DurableStore(q)
+    const { feedbackVersion } = durable.saveCorrection(job.id, 'val-1', {
+      expectedRevision: 0, snapshotVersion: 1, action: 'APPROVED', evidence: [], included: true,
+    })
+    durable.finalize(job.id, { snapshotVersion: 1, feedbackVersion })
+    assert.equal(reviews.finalize(job.id, 1, feedbackVersion).finalized, true)
+    assert.equal(directory(db, project.id).reviewedJobs.get(job.id), rev.id)
+    assert.equal(store.stabiliseSchemaRevision(rev.id).approved, true)
+    const summary = directory(db, project.id).projects.find(p => p.id === project.id)!.summary
+    assert.equal(summary.pendingExtractionSourceDocumentCount, 0)
+    assert.equal(summary.phase, 'review')
+  })
+}
+
+test('first approval follows the published selection when another template is adopted without new output', t => {
+  const { db, store, q, reviews, rev, runExtraction, project } = setupTemplate(t)
+  const job = runExtraction({ withValue: true })
+  reviews.decide(job.id, 1, 0, 'val-1', { action: 'APPROVED' })
+  reviews.finalize(job.id, 1, 1)
+  const other = store.initializeSchemaRevision({ projectId: project.id, definition: catalog })
+  const edit = q.stageSelection(job.id, q.get(job.id).controlVersion, {
+    ...job.inputs, selectionId: randomUUID(), schemaRevisionId: other.id,
+  })
+  q.adoptSelection(job.id, edit.controlVersion, edit.selectionId, [])
+  assert.equal(directory(db, project.id).reviewedJobs.get(job.id), rev.id)
+  assert.throws(() => store.stabiliseSchemaRevision(other.id), /schema_not_ready_to_stabilise/)
   assert.equal(store.stabiliseSchemaRevision(rev.id).approved, true)
 })
 
@@ -826,6 +870,33 @@ test('schema definition size cap rejects definitions over 4 MiB with schema_too_
     (err: Error) => err.message === 'schema_too_large',
   )
   assert.equal(store.listSchemaRevisions(initial.extractionSchemaId).length, 1)
+})
+
+test('appending without a scope counts the exact inherited UTF-8 bytes at 4 MiB', (t) => {
+  const { q, lib } = fixture(t)
+  const store = new DefinitionStore(q)
+  const projectId = lib.create('Template size').id
+  for (const recordScope of [null, 'records', 'document'] as const) {
+    const base = {
+      recordDescription: 'One place record.',
+      schemaNodes: [{ id: 'node-place', name: 'place', type: 'string' as const }],
+    }
+    const initial = store.initializeSchemaRevision({
+      projectId, name: recordScope ?? 'Undeclared', definition: { ...base, recordScope },
+    })
+    const room = MAX_SCHEMA_DEFINITION_BYTES - Buffer.byteLength(JSON.stringify({ ...base, recordScope }))
+    const append = (extra: string) => store.appendSchemaRevision({
+      projectId,
+      extractionSchemaId: initial.extractionSchemaId,
+      baseRevisionId: initial.id,
+      definition: {
+        ...base,
+        schemaNodes: [{ ...base.schemaNodes[0], name: 'placeé' + 'x'.repeat(room - 2) + extra }],
+      },
+    })
+    assert.throws(() => append('x'), /schema_too_large/)
+    assert.equal(append('').recordScope, recordScope)
+  }
 })
 
 function reviewArticleText(reviews: Reviews, jobId: string) {

@@ -49,6 +49,7 @@ const keiReads: typeof fetch = async (input, init) => {
 }
 
 beforeAll(async () => {
+  vi.stubEnv('FREE_SOURCE_INBOX', inbox)
   // kei first: its DBOS migrates the kei schema Studio's kei client enqueues into.
   standIn = await spawnKeiStandIn({ databaseUrl: url, schema: schemas.keiSchema })
   kei = await DBOSClient.create({ systemDatabaseUrl: url, systemDatabaseSchemaName: schemas.keiSchema, applicationName: KEI_APPLICATION })
@@ -88,6 +89,7 @@ afterAll(async () => {
     } finally {
       await db.close()
       await pool.end()
+      vi.unstubAllEnvs()
       rmSync(scratch, { recursive: true, force: true })
     }
   }
@@ -465,7 +467,9 @@ describe('Source Ingestions on PostgreSQL', () => {
     await settled(newest)
     expect((await list(store, projectContextId)).body!.ingestions.map((row) => row.workflowId)).toEqual([newest])
 
+    expect(await staged(projectContextId)).toHaveLength(2)
     expect((await dismiss(store, projectContextId, newest)).status).toBe(204)
+    expect(await staged(projectContextId)).toEqual([])
 
     const after = await list(store, projectContextId, [older, newest])
     expect(after.body).toEqual({ ingestions: [], absent: [older, newest] })

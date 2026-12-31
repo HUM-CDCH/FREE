@@ -1,12 +1,14 @@
 import { ExtractionError } from './errors.js'
-import { sourceBatchReading, type ExtractionMethodIntent } from './extraction-method.js'
-import { hasCalculation, schemaDefinitionSchema } from './schema.js'
+import { supportsDeclaredCalculations, type ExtractionMethodIntent } from './extraction-method.js'
+import { executableSchemaIssue, hasCalculation, schemaDefinitionSchema } from './schema.js'
 
-/** A declared arithmetic operation needs the Article reader that verifies its two source operands. */
-export function refuseUnsupportedCalculations(method: ExtractionMethodIntent, schemaTree: unknown): void {
-  if ('article' in method.settings && method.settings.article.reading && sourceBatchReading(method.settings.article)) return
+/** Saving a draft need not make it executable. Validate only the selection being admitted. */
+export function refuseUnusableTemplate(method: ExtractionMethodIntent, schemaTree: unknown): void {
   const schema = schemaDefinitionSchema.safeParse(schemaTree)
-  if (!schema.success) throw new ExtractionError('invalid_extraction_pins', 'The selected Schema Revision is invalid.')
-  if (schema.data.schemaNodes.some(hasCalculation)) throw new ExtractionError('invalid_extraction_method',
-    'Declared calculations require full-source Article with plain rendering and semantic verification.')
+  if (!schema.success) throw new ExtractionError('invalid_schema_revision', 'The selected Schema Revision is invalid.')
+  const issue = executableSchemaIssue(schema.data.schemaNodes, 'unified' in method.settings ? 'records' : 'document')
+  if (issue) throw new ExtractionError('invalid_schema_revision', issue.message)
+  if (schema.data.schemaNodes.some(hasCalculation)
+    && !('article' in method.settings && supportsDeclaredCalculations(method.settings.article))) throw new ExtractionError('invalid_extraction_method',
+    'Calculated fields need one record per document. In Advanced, choose Full source, Plain text and Source labels, or use a template without calculations.')
 }

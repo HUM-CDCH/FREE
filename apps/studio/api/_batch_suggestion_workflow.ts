@@ -19,6 +19,8 @@ export type SuggestionAttemptInput = Readonly<{
   attempt: number
   projectContextId: string
   members: readonly SuggestionMember[]
+  /** Absent on attempts admitted before the destinations were recorded. */
+  expectedModels?: string
 }>
 /** Either phase declares, per Source Document, what its suggestion read of the source and whether the merge read the
  *  suggestion. */
@@ -99,6 +101,13 @@ function durableFailure(error: unknown): SuggestionFailure {
   return { code, message: message.slice(0, 512) }
 }
 
+/** Run inside a model step so recovery reuses its checkpoints and refuses any new unbound call. */
+function attemptCaller(input: SuggestionAttemptInput, researcherAccountId: string) {
+  if (!input.expectedModels || !/^[a-f0-9]{64}$/.test(input.expectedModels))
+    throw new ApiError(409, 'model_changed', 'Check the Template destination and try again.')
+  return { researcherAccountId, expectedModels: input.expectedModels }
+}
+
 type SourceResult =
   | { kind: 'definition'; sourceDocumentId: string; definition: SchemaDefinition }
   | { kind: 'failure'; sourceDocumentId: string; failure: SuggestionFailure }
@@ -130,7 +139,7 @@ async function suggestMemberFromWindows(
   const { sourceDocumentId } = member
   const modelStep = async <T>(
     name: string,
-    call: (caller: { researcherAccountId: string }, markdown: string | null, signal: AbortSignal) => Promise<T>,
+    call: (caller: ReturnType<typeof attemptCaller>, markdown: string | null, signal: AbortSignal) => Promise<T>,
     readsSource: boolean,
   ): Promise<T> => {
     const result = await steps.step(name, async (): Promise<{ kind: 'value'; value: T } | Exclude<SourceResult, { kind: 'definition' }>> => {
@@ -139,7 +148,7 @@ async function suggestMemberFromWindows(
       const source = owner === null || !readsSource ? null : await store.readSource(member.sourceRepresentationRevisionId)
       if (owner === null || (readsSource && source === null)) return { kind: 'stopped' }
       try {
-        return { kind: 'value', value: await call({ researcherAccountId: owner }, source?.markdown ?? null, modelSignal(steps.cancelSignal())) }
+        return { kind: 'value', value: await call(attemptCaller(input, owner), source?.markdown ?? null, modelSignal(steps.cancelSignal())) }
       } catch (error) {
         return { kind: 'failure', sourceDocumentId, failure: durableFailure(error) }
       }
@@ -186,7 +195,7 @@ async function mergeLevels(
           if (owner === null) return { kind: 'stopped' }
           try {
             return { kind: 'value', value: await combineBatchSchemas(
-              { researcherAccountId: owner }, 'intersection', text, modelSignal(steps.cancelSignal()), generate) }
+              attemptCaller(input, owner), 'intersection', text, modelSignal(steps.cancelSignal()), generate) }
           } catch (error) {
             return { kind: 'failure', failure: durableFailure(error) }
           }
@@ -245,8 +254,9 @@ export async function suggestSchemaBatchWorkflow(input: SuggestionAttemptInput, 
     if (result.kind === 'failure') {
       // The first failure ends the attempt (controller ruling): failures block the merge, and a retry reruns every
       // surviving source, so later sources would only spend calls (and, without a key, a 60 s key wait each).
-      // A missing key is its own outcome, so the page resends keys and the researcher retries.
-      const failure = result.failure.code === 'model_key_required' ? result.failure : SOURCES_FAILED
+      // Keep actionable failures so the researcher can check the destinations or resend a missing key.
+      const failure = result.failure.code === 'model_key_required' || result.failure.code === 'model_changed'
+        ? result.failure : SOURCES_FAILED
       await steps.step('publishFailure', () => store.fail(id, attempt, failure), STORE_STEP_RETRY)
       return
     }

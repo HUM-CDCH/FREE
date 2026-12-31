@@ -23,9 +23,11 @@ Service parses it; Studio translates the result into a strict
 `parsed_document.v2` document and its canonical Markdown, kept as the Source
 Representation. The Project page lists the upload as a Source Ingestion
 (queued, parsing or failed) across reloads, tabs and Studio restarts until it
-becomes a Source Document. A failure can be dismissed or uploaded again. Files
-the browser has not sent yet are still only in the tab. A PDF the project
-already holds returns its Source Document without a new parse.
+becomes a Source Document. Choose **Retry** while Studio still has the failed
+upload, dismiss it, or upload it again. Files the browser has yet to send
+remain in the tab. For a PDF the project already holds, Studio checks the
+stored package before returning its Source Document without a new parse.
+An unreadable package is reported as a failure.
 
 The rail's **Evidence** tab is a developer view, shown only when
 `VITE_SHOW_DEVELOPER_UI=true` (the root `pnpm dev` stack sets it; production
@@ -44,8 +46,9 @@ source revision. Opening the document without an Extraction selects its current
 revision; opening a historical Extraction uses its original source. A new
 Extraction runs only on the current revision: the historical view offers no
 run, and the server refuses a superseded one with 409
-`source_representation_superseded`. Runs started from a Schema Suggestion are
-the one exception: they keep the revisions saved with the suggestion.
+`source_representation_superseded`. A new Batch Extraction also uses the
+current source revisions, even when its template came from a Schema Suggestion.
+Retrying a Schema Suggestion keeps the revisions used for its first attempt.
 
 ## Project spreadsheets
 
@@ -64,9 +67,18 @@ headers and skips `filename`.
 - Generated paths may nest up to 60 levels. A template definition, including
   its record scope, may use up to 4 MiB of UTF-8 JSON. Use **Visible fields**
   to move through long templates in groups of 200. Parent fields stay visible
-  for context. The **Code** view shows the complete definition.
+  for context. **Code** shows all fields in a compact format. Choose
+  **Edit as code** to see field IDs and edit the full definition.
 
 Codebook preview has separate limits of 5,000 data rows and 200 columns.
+
+Studio allows 64 KiB of request overhead for a project workbook or a
+template definition. When an authenticated request exceeds its HTTP limit,
+Studio tries to deliver the size error even if the client is still sending
+the body. It can discard an unread body with a declared size of at most
+64 MiB for up to 500 ms, without parsing or storing it. A larger, slower
+or interrupted upload may end with a connection error. The file and
+template limits above still apply.
 
 ## Schema Suggestion and editing
 
@@ -82,13 +94,16 @@ provider's error, body or headers. A suggestion too large to combine in one
 request fails with `merge_input_too_large` rather than being left out; one
 stopped for length fails with `model_output_truncated`. A Batch Schema
 Suggestion keeps the first code only for its merge: a failed source fails it
-with `source_suggestion_failed` (a missing key with `model_key_required`), and
-a merge stopped for length with `unexpected_failure`. Ollama connections get
+with `source_suggestion_failed`, except for a missing key (`model_key_required`)
+or a changed or unconfirmed destination (`model_changed`). A merge stopped
+for length fails with `unexpected_failure`. Ollama connections get
 `truncate: false`, so an over-long prompt fails instead of being cut. Schema
 editing proposals come from the Schema Suggestion Route (ADR 0022) and never
 change the pinned Schema Revision. The schema chat answers questions about the
 source instead of proposing or recording them (ADR 0023), on the Interaction
-Route when Schema Suggestion is NuExtract.
+Route. The same Assistant handles result corrections. The Template model
+generates and edits templates, including suggestions for a batch. If either
+destination changes, a new request requires confirmation of the displayed choices.
 Field notes in an edit, a group's too, travel beside the compact `template` in
 the same model response, as `fieldDescriptions` entries with exact revised
 field-name paths and either a description or `clear: true`. The edit's template

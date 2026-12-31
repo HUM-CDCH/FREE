@@ -79,6 +79,7 @@ export function createResearcherApiHandlers(
       strategy: parsed.data.strategy,
       method: parsed.data.method,
       startPage: parsed.data.startPage ?? null,
+      ...(parsed.data.restart && { restart: parsed.data.restart }),
     }
     const completed = await module.runSingle(input).catch(unavailableUnlessDomain)
     return json(extractionAttemptDto(completed.extraction), {

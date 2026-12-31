@@ -295,6 +295,62 @@ describe('Microsoft Entra authentication routes', () => {
   })
 })
 
+describe('oversized HTTP requests', () => {
+  const size = 1024 * 1024 + 1
+  const post = (context: Fixture, cookie: string, body: ReadableStream<Uint8Array>, length: number) => {
+    const init: RequestInit & { duplex: 'half' } = {
+      method: 'POST', body, duplex: 'half',
+      headers: { cookie, origin: ORIGIN, 'content-length': String(length) },
+    }
+    return context.app.fetch(new Request(`${ORIGIN}/api/example`, init))
+  }
+
+  it('discards a declared excess in chunks before responding, without dispatching', async () => {
+    const context = await fixture()
+    const { sessionCookie } = await signIn(context)
+    let sent = 0
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const bytes = Math.min(16 * 1024, size - sent)
+        controller.enqueue(new Uint8Array(bytes))
+        sent += bytes
+        if (sent === size) controller.close()
+      },
+    }, { highWaterMark: 0 })
+    const response = await post(context, sessionCookie!, body, size)
+    expect(response.status).toBe(413)
+    expect(sent).toBe(size)
+    expect(body.locked).toBe(false)
+    expect(context.dispatcher).not.toHaveBeenCalled()
+  })
+
+  it('does not pull an untrusted or excessively large declared body', async () => {
+    const context = await fixture()
+    const { sessionCookie } = await signIn(context)
+    const pull = vi.fn((controller: ReadableStreamDefaultController<Uint8Array>) => controller.close())
+    const body = () => new ReadableStream<Uint8Array>({ pull }, { highWaterMark: 0 })
+    expect((await post(context, '', body(), size)).status).toBe(401)
+    expect((await post(context, sessionCookie!, body(), 64 * 1024 * 1024 + 1)).status).toBe(413)
+    expect(pull).not.toHaveBeenCalled()
+    expect(context.dispatcher).not.toHaveBeenCalled()
+  })
+
+  it.each(['stalled', 'broken'])('keeps the rejection and releases a %s stream without cancelling the socket', async kind => {
+    const context = await fixture()
+    const { sessionCookie } = await signIn(context)
+    const cancel = vi.fn()
+    const pull = vi.fn((controller: ReadableStreamDefaultController<Uint8Array>) => {
+      if (kind === 'broken') controller.error(new Error('Client disconnected'))
+    })
+    const body = new ReadableStream<Uint8Array>({ pull, cancel }, { highWaterMark: 0 })
+    expect((await post(context, sessionCookie!, body, size)).status).toBe(413)
+    expect(pull).toHaveBeenCalledOnce()
+    expect(cancel).not.toHaveBeenCalled()
+    expect(body.locked).toBe(false)
+    expect(context.dispatcher).not.toHaveBeenCalled()
+  })
+})
+
 describe('authentication gate and route contract', () => {
   it.each(['', '/free'])('keeps schema import behind authentication/origin checks with its bounded body at %s', async (basePath) => {
     const test = await fixture({ basePath: basePath || '/' })

@@ -33,8 +33,9 @@ returns.
 
 One worker per slot: it holds `KEI_RUNS/.worker-<slot>.lock` for its lifetime
 (a second one on the same slot exits at once), reads the database clock as its
-boot timestamp, then launches DBOS, which migrates `kei_dbos` and recovers the
-slot's pending work (executor `kei-<slot>`). The lock is the fence: a stopped
+boot timestamp and records the stopped workflows before launching DBOS.
+DBOS migrates `kei_dbos` and recovers the slot's pending work (executor
+`kei-<slot>`). The lock is the fence: a stopped
 worker that resumes after its work was taken over overwrites published files,
 so a replacement starts only once the previous process has exited, and a
 stopped worker is the supervisor's to kill. A crash re-executes the step that
@@ -47,6 +48,10 @@ Studio's `collectGarbage` names the conversions and other kei history that may
 go; `deleteRuns` (`gc.py`, `boot.py`) deletes a conversion's run only once the
 conversion can no longer write (not live, not stopped since this worker booted)
 and nothing in the run was written for 24 h, then the conversion's history.
+A stopped workflow must have the same ID, status and update time recorded
+at boot, with the update strictly before boot. This protects running native
+steps even if the database clock moves backwards. The same check applies
+to conversion staging directories and durable Extraction history.
 kei never reads Studio's schemas; the rules are in the spec's
 [Deletion and garbage collection](../../docs/design/unified-durable-execution.md#deletion-and-garbage-collection).
 
@@ -73,8 +78,9 @@ between JSON tokens. A first call streaming for field preview is closed at 256
 consecutive whitespace characters between JSON tokens instead of letting the
 loop run to the served context; that cut is read as the same loop (ADR 0017).
 The recovery keeps the original source, guidance and token budget;
-both attempts stay in History. A failed bounded reply still halts the attempt;
-Retry/Resume continues the bounded recovery and never repeats the original.
+both attempts stay in History. A second loop halts the attempt. An ordinary
+length cutoff can still split the input when the Article method supports it.
+Retry/Resume continues the bounded recovery without repeating the original.
 
 `KEI_RUNS` holds the runs' sources, canonical parse results; durable Extraction results live in the coordination schema. It is
 durable service data: later Extractions need the original parse generation.
@@ -119,7 +125,7 @@ run would lose its result.
 | `KEI_EXTRACT_URL`, `KEI_EXTRACT_MODEL` | Extraction's instruction model server and the model it serves |
 | `KEI_NUEXTRACT_URL`, `KEI_NUEXTRACT_MODEL` | NuExtract template extractor server and model; unset, every call goes to the instruction model |
 | `KEI_GLIFORMER_URL` | Optional native GLiFormer service base URL; fields only, never selected by default. [Capabilities and deployment](model_servers/gliformer/README.md) |
-| `KEI_EXTRACT_TIMEOUT` | Timeout of one extraction model call, seconds; default 1800 |
+| `KEI_EXTRACT_TIMEOUT` | Maximum seconds without response data for instruction and NuExtract calls (default 1800). Codex and Claude Code renew the timer on nonempty model output, including reasoning, independently of field previews. Native GLiFormer structure requests use a separate 1800-second timeout. |
 | `KEI_CATALOG_CHUNKS` | Worker only: how many Catalog entries a durable attempt runs at once, how many unified Catalog discovery windows it asks at once, and how many calls of each role (Catalog and Article) it runs at once, 1 to 64; unset means 1 (the GPU overlay sets NuExtract's `--max-num-seqs`); a bad value stops the worker at boot |
 | `KEI_MAX_INFLIGHT_TOKENS` | Worker and local scheduler budget per endpoint. Each call reserves its prompt (estimated without a counter) plus the full output allowance. Queue hints affect ordering only. An idle endpoint admits one oversized request. Set `0` to disable the token limit. |
 | `KEI_MAX_ENDPOINT_INFLIGHT` | Worker / local scheduler: max concurrent requests per endpoint URL (`0` = default `CATALOG_CHUNKS` / `chunks`, 1 to 64) |

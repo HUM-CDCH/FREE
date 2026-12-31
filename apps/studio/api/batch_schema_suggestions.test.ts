@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { describe, expect, expectTypeOf, it, vi } from 'vitest'
 import type {
   BatchSchemaSuggestionRecord,
@@ -19,6 +20,8 @@ vi.mock('db', async (importOriginal) => {
   }
 })
 
+const expectedModels = 'displayed routes'
+const digest = createHash('sha256').update(expectedModels).digest('hex')
 const researcherAccountId = '51000000-0000-4000-8009-000000000001'
 const projectContextId = '51000000-0000-4000-8000-000000000001'
 const sourceDocumentId = '51000000-0000-4000-8001-000000000001'
@@ -132,6 +135,18 @@ describe('Batch Schema Suggestion APIs', () => {
     expect((await handlerFor({ getBatchSchemaSuggestion, applyBatchSchemaSuggestion: vi.fn(async () => null) })(applyRequest())).status).toBe(404)
   })
 
+  it('requires the displayed destinations before admitting a document suggestion', async () => {
+    const createBatchSchemaSuggestion = vi.fn()
+    for (const expectedModels of [undefined, '', '   ']) {
+      const response = await handlerFor({ createBatchSchemaSuggestion })(new Request('http://test/api/batch-schema-suggestions', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ projectContextId, sourceDocumentIds: [sourceDocumentId], expectedModels }),
+      }))
+      expect(response.status).toBe(422)
+    }
+    expect(createBatchSchemaSuggestion).not.toHaveBeenCalled()
+  })
+
   it('creation answers 202 with the admitted attempt', async () => {
     const createBatchSchemaSuggestion = vi.fn(async () => ({
       status: 'created' as const,
@@ -141,12 +156,12 @@ describe('Batch Schema Suggestion APIs', () => {
       new Request('http://test/api/batch-schema-suggestions', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ projectContextId, sourceDocumentIds: [sourceDocumentId] }),
+        body: JSON.stringify({ projectContextId, sourceDocumentIds: [sourceDocumentId], expectedModels }),
       }),
     )
 
     expect(response.status).toBe(202)
-    expect(createBatchSchemaSuggestion).toHaveBeenCalledWith(projectContextId, [sourceDocumentId])
+    expect(createBatchSchemaSuggestion).toHaveBeenCalledWith(projectContextId, [sourceDocumentId], digest)
     expect(await response.json()).toEqual({
       batchSchemaSuggestion: {
         batchSchemaSuggestionId: suggestionId,
@@ -193,11 +208,11 @@ describe('Batch Schema Suggestion APIs', () => {
         await POST(new Request('http://test/api/batch-schema-suggestions', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ projectContextId, sourceDocumentIds: [sourceDocumentId] }),
+          body: JSON.stringify({ projectContextId, sourceDocumentIds: [sourceDocumentId], expectedModels }),
         })),
         await GET(new Request(`http://test/api/batch-schema-suggestions?projectContextId=${projectContextId}`)),
         await GET(new Request(`http://test/api/batch-schema-suggestions/${suggestionId}?projectContextId=${projectContextId}`)),
-        await POST(retryRequest({ expectedAttempt: 1 })),
+        await POST(retryRequest({ expectedAttempt: 1, expectedModels })),
       ]
       expect(answers.map((answer) => answer.status)).toEqual([202, 200, 200, 202])
       expect(worker.created).not.toHaveBeenCalled()
@@ -288,27 +303,28 @@ describe('Batch Schema Suggestion APIs', () => {
     const handler = handlerFor({ retryBatchSchemaSuggestion })
     vi.spyOn(console, 'error').mockImplementation(() => {})
 
-    const retried = await handler(retryRequest({ expectedAttempt: 1 }))
+    const retried = await handler(retryRequest({ expectedAttempt: 1, expectedModels }))
     expect(retried.status).toBe(202)
     expect((await retried.json()).batchSchemaSuggestion).toMatchObject({ attempt: 2, executionStatus: 'QUEUED' })
-    expect(retryBatchSchemaSuggestion).toHaveBeenLastCalledWith(projectContextId, suggestionId, 1)
+    expect(retryBatchSchemaSuggestion).toHaveBeenLastCalledWith(projectContextId, suggestionId, 1, digest)
 
-    const replayed = await handler(retryRequest({ expectedAttempt: 1 }))
+    const replayed = await handler(retryRequest({ expectedAttempt: 1, expectedModels }))
     expect(replayed.status).toBe(202)
     expect((await replayed.json()).batchSchemaSuggestion).toMatchObject({ attempt: 2, executionStatus: 'COMPLETED' })
 
-    const conflict = await handler(retryRequest({ expectedAttempt: 1 }))
+    const conflict = await handler(retryRequest({ expectedAttempt: 1, expectedModels }))
     expect(conflict.status).toBe(409)
     expect((await conflict.json()).error.code).toBe('attempt_conflict')
 
-    const running = await handler(retryRequest({ expectedAttempt: 2 }))
+    const running = await handler(retryRequest({ expectedAttempt: 2, expectedModels }))
     expect(running.status).toBe(409)
     expect((await running.json()).error.code).toBe('operation_not_ready')
 
-    const unavailable = await handler(retryRequest({ expectedAttempt: 2 }))
+    const unavailable = await handler(retryRequest({ expectedAttempt: 2, expectedModels }))
     expect(unavailable.status).toBe(503)
 
-    for (const body of [{}, { expectedAttempt: 0 }, { expectedAttempt: 1.5 }, { expectedAttempt: 1, extra: true }]) {
+    for (const body of [{}, { expectedAttempt: 1 }, { expectedAttempt: 1, expectedModels: '' },
+      { expectedAttempt: 0, expectedModels }, { expectedAttempt: 1.5, expectedModels }, { expectedAttempt: 1, expectedModels, extra: true }]) {
       const invalid = await handler(retryRequest(body))
       expect(invalid.status).toBe(422)
     }
@@ -317,10 +333,10 @@ describe('Batch Schema Suggestion APIs', () => {
 
   it('returns not found for an inaccessible suggestion\'s retry', async () => {
     const retryBatchSchemaSuggestion = vi.fn(async () => null)
-    const response = await handlerFor({ retryBatchSchemaSuggestion })(retryRequest({ expectedAttempt: 1 }))
+    const response = await handlerFor({ retryBatchSchemaSuggestion })(retryRequest({ expectedAttempt: 1, expectedModels }))
 
     expect(response.status).toBe(404)
-    expect(retryBatchSchemaSuggestion).toHaveBeenCalledWith(projectContextId, suggestionId, 1)
+    expect(retryBatchSchemaSuggestion).toHaveBeenCalledWith(projectContextId, suggestionId, 1, digest)
   })
 })
 
@@ -388,7 +404,8 @@ describe('POST /api/batch-schema-suggestions/from-spreadsheet (M8)', () => {
       }),
     )
     expect(response.status).toBe(409)
-    expect(await response.json()).toMatchObject({ error: { code: 'spreadsheet_changed' } })
+    const failure = batchSchemaSuggestionErrorResponseSchema.parse(await response.json())
+    expect(failure.error.code).toBe('spreadsheet_changed')
     expect(createSpreadsheetSchemaSuggestion).not.toHaveBeenCalled()
   })
 
@@ -412,6 +429,23 @@ describe('POST /api/batch-schema-suggestions/from-spreadsheet (M8)', () => {
     expect(response.status).toBe(422)
     expect(await response.text()).toContain(message)
     expect(createSpreadsheetSchemaSuggestion).not.toHaveBeenCalled()
+  })
+
+  it('returns the same conflict if an upload commits while the template is being built', async () => {
+    const { POST } = createResearcherApiHandlers({
+      researcherAccountId,
+      getCurrentProjectSpreadsheet: async () => ({
+        projectSpreadsheetVersionId: version1, projectContextId, columns: [{ columnName: 'species' }],
+      }),
+      createSpreadsheetSchemaSuggestion: async () => ({ status: 'spreadsheet-changed' }),
+    } as unknown as ResearcherProjectStore)
+    const response = await POST(new Request('http://test/api/batch-schema-suggestions/from-spreadsheet', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ projectContextId, projectSpreadsheetVersionId: version1 }),
+    }))
+    expect(response.status).toBe(409)
+    const failure = batchSchemaSuggestionErrorResponseSchema.parse(await response.json())
+    expect(failure.error.code).toBe('spreadsheet_changed')
   })
 
   it('M8: accepts when projectSpreadsheetVersionId matches the current stored version', async () => {

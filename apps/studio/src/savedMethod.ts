@@ -1,8 +1,8 @@
-import { useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { activeMethod, type ExtractionMethodIntent } from 'extraction/extraction-method'
 import type { ExtractionStrategy } from '../shared/extraction.contract'
 import type { DeploymentModels, ModelConfig } from '../shared/modelConfig.contract'
-import { assertDefaultBatchApiAllowed, BatchApiContext } from './batchApi'
+import { assertDefaultBatchApiAllowed, BatchApiContext, type BatchExtractionRecipients } from './batchApi'
 import { apiErrorText, getModelConfig, onModelConfigSaved } from './providerConfig/providerConfig.data'
 
 /** The account's saved configuration used by a start view. */
@@ -18,6 +18,27 @@ export type SavedMethodState =
   | { status: 'loading' }
   | ({ status: 'ready' } & SavedMethodSource)
   | { status: 'error'; message: string }
+
+/** Hold the displayed recipients through saves and confirmation. A host may also have
+ * fresher assignments than the last render when an IPC request is about to leave. */
+export function useBatchDestinations(saved: SavedMethodState, displayed?: BatchExtractionRecipients) {
+  const api = useContext(BatchApiContext)
+  const recipients = displayed ?? api?.getExtractionRecipients?.()
+  const models = saved.status === 'ready' ? saved.config.extractionModels : null
+  const binding = recipients?.binding ?? (models ? JSON.stringify([models.fields, models.reasoning]) : null)
+  const generation = useRef(0)
+  useLayoutEffect(() => {
+    return () => { generation.current += 1 }
+  }, [binding])
+  function pin() {
+    const atClick = generation.current
+    return () => {
+      if (atClick !== generation.current || (api?.getExtractionRecipients && api.getExtractionRecipients().binding !== binding))
+        throw new Error('The extraction models changed. Review the destinations and start again.')
+    }
+  }
+  return { label: recipients?.label, unavailableReason: recipients?.unavailableReason, pin }
+}
 
 /** The signed-in account's saved configuration for a start view, read on mount and on `refresh()`. Keys are never
  *  part of it. */

@@ -554,10 +554,10 @@ export function createDesktopDurableApi(
       return fieldsLimits ?? reasoningLimits
     },
 
-    async listSchemaRevisions(_projectContextId, extractionSchemaId, limit, signal) {
+    async listSchemaRevisions(_projectContextId, extractionSchemaId, limit, signal, beforeRevisionNumber) {
       checkAborted(signal)
       try {
-        const list = await listDesktopSchemaRevisions(extractionSchemaId, invoke, limit)
+        const list = await listDesktopSchemaRevisions(extractionSchemaId, invoke, limit, beforeRevisionNumber)
         checkAborted(signal)
         return list
       } catch (reason) {

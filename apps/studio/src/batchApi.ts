@@ -9,7 +9,7 @@ import type {
 } from '../shared/batchExtraction.contract'
 import type { BatchSchemaSuggestion } from '../shared/batchSchemaSuggestion.contract'
 import type { ExtractionStrategy } from '../shared/extraction.contract'
-import type { ModelConfig } from '../shared/modelConfig.contract'
+import type { chatRecipients, ModelConfig } from '../shared/modelConfig.contract'
 import type { SchemaRevision } from '../shared/schemaRevision.contract'
 import type { BatchComparisonResult } from './batchComparison'
 import type { CompareExportFormat } from './compareExport'
@@ -62,6 +62,9 @@ export type BatchActionConfirmation = {
   batch?: BatchExtraction
 }
 
+/** A host can resolve connection names and credential changes that are absent from model keys. */
+export type BatchExtractionRecipients = { binding: string; label: string; unavailableReason: string | null }
+
 export type BatchCompareExportOptions = {
   result: BatchComparisonResult
   rows: readonly BatchCompareRow[]
@@ -100,6 +103,7 @@ export type BatchApi = {
     projectContextId: string,
     signal?: AbortSignal,
   ) => Promise<ProjectExtractionsResponse>
+  readBatchHistory: typeof batchExtractionsHttp.readBatchHistory
   openBatchExtraction: (
     request: OpenBatchExtractionRequest,
     signal?: AbortSignal,
@@ -125,9 +129,13 @@ export type BatchApi = {
     signal?: AbortSignal,
     documentsOnly?: boolean,
   ) => Promise<BatchSchemaSuggestion[]>
+  /** Desktop resolves labels and credential generations from its live workspace. */
+  getChatRecipients?: () => ReturnType<typeof chatRecipients>
+  getExtractionRecipients?: () => BatchExtractionRecipients
   createSchemaSuggestion: (
     projectContextId: string,
     sourceDocumentIds: readonly string[],
+    expectedModels: string,
     signal?: AbortSignal,
   ) => Promise<BatchSchemaSuggestion>
   applySchemaSuggestion: (
@@ -144,6 +152,7 @@ export type BatchApi = {
     projectContextId: string,
     batchSchemaSuggestionId: string,
     expectedAttempt: number,
+    expectedModels: string,
     signal?: AbortSignal,
   ) => Promise<BatchSchemaSuggestion>
   exportBatch: (
@@ -161,7 +170,7 @@ export type BatchApi = {
     initial: SchemaRevision,
   ) => SchemaEditorPersistence
   /** Optional chat transport override for BatchPreparation's embedded schema chat (Desktop IPC). */
-  schemaChatTransport?: SchemaChatTransport
+  schemaChatTransport?: (expectedModels: string) => SchemaChatTransport
   capabilities?: BatchApiCapabilities
 }
 
@@ -218,6 +227,10 @@ export const defaultHttpBatchApi: BatchApi = {
       ? batchExtractionsHttp.listProjectExtractions(projectContextId)
       : batchExtractionsHttp.listProjectExtractions(projectContextId, signal)
   },
+  readBatchHistory(projectContextId, request, signal) {
+    assertDefaultBatchApiAllowed()
+    return batchExtractionsHttp.readBatchHistory(projectContextId, request, signal)
+  },
   openBatchExtraction(request, signal) {
     assertDefaultBatchApiAllowed()
     return signal === undefined
@@ -262,11 +275,9 @@ export const defaultHttpBatchApi: BatchApi = {
     assertDefaultBatchApiAllowed()
     return batchExtractionsHttp.listBatchSchemaSuggestions(projectContextId, signal, documentsOnly)
   },
-  createSchemaSuggestion(projectContextId, sourceDocumentIds, signal) {
+  createSchemaSuggestion(projectContextId, sourceDocumentIds, expectedModels, signal) {
     assertDefaultBatchApiAllowed()
-    return signal === undefined
-      ? batchExtractionsHttp.createBatchSchemaSuggestion(projectContextId, sourceDocumentIds)
-      : batchExtractionsHttp.createBatchSchemaSuggestion(projectContextId, sourceDocumentIds, signal)
+    return batchExtractionsHttp.createBatchSchemaSuggestion(projectContextId, sourceDocumentIds, expectedModels, signal)
   },
   applySchemaSuggestion(projectContextId, batchSchemaSuggestionId, signal) {
     assertDefaultBatchApiAllowed()
@@ -288,20 +299,11 @@ export const defaultHttpBatchApi: BatchApi = {
           signal,
         )
   },
-  retrySchemaSuggestion(projectContextId, batchSchemaSuggestionId, expectedAttempt, signal) {
+  retrySchemaSuggestion(projectContextId, batchSchemaSuggestionId, expectedAttempt, expectedModels, signal) {
     assertDefaultBatchApiAllowed()
-    return signal === undefined
-      ? batchExtractionsHttp.retryBatchSchemaSuggestion(
-          projectContextId,
-          batchSchemaSuggestionId,
-          expectedAttempt,
-        )
-      : batchExtractionsHttp.retryBatchSchemaSuggestion(
-          projectContextId,
-          batchSchemaSuggestionId,
-          expectedAttempt,
-          signal,
-        )
+    return batchExtractionsHttp.retryBatchSchemaSuggestion(
+      projectContextId, batchSchemaSuggestionId, expectedAttempt, expectedModels, signal,
+    )
   },
   async exportBatch(batch, members, format, choices, signal, durableApi) {
     assertDefaultBatchApiAllowed()
