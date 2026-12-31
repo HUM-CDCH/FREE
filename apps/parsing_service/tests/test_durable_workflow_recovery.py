@@ -147,18 +147,20 @@ def test_checkpoint_recovery_across_native_process_death(tmp_path,index):
         with psycopg.connect(**fields) as admin:
             saved=admin.execute('SELECT count(*) FROM extraction_runtime.checkpoint WHERE id IN (SELECT id FROM extraction_runtime.capture WHERE "extractionId"=%s)',[case['id']]).fetchone()[0]
             # Exercise a real restart while the crashed process's lease still
-            # owns the committed-output/DBOS-ack gap. Other fault cases shorten
-            # the lease only to keep the rest of the matrix fast.
+            # owns the committed-output/DBOS-ack gap. Shorten only an existing
+            # lease for the other cases. Acknowledge already cleared its lease
+            # and replay reads that outcome without acquiring another one.
             if case['fault']!='commit_output':
-                admin.execute('UPDATE extraction_runtime.head SET "leaseUntil"=clock_timestamp()-interval \'1 second\' WHERE id=%s',[case['id']])
+                admin.execute('UPDATE extraction_runtime.head SET "leaseUntil"=clock_timestamp()-interval \'1 second\' WHERE id=%s AND "leaseUntil" IS NOT NULL',[case['id']])
         start('')
         status=until(lambda:(s:=client.retrieve_workflow(case['workflow']).get_status()).status in {'SUCCESS','ERROR'} and s)
         assert status.status=='SUCCESS',status.error
         with psycopg.connect(**fields) as admin:
-            head=admin.execute('SELECT acknowledgement,"leaseEpoch","snapshotVersion" FROM extraction_runtime.head WHERE id=%s',[case['id']]).fetchone()
+            head=admin.execute('SELECT acknowledgement,"leaseEpoch","snapshotVersion","leaseOwner","leaseUntil" FROM extraction_runtime.head WHERE id=%s',[case['id']]).fetchone()
             captures=admin.execute('SELECT count(*),count(o.id) FROM extraction_runtime.capture c LEFT JOIN extraction_runtime.checkpoint o ON o.id=c.id WHERE c."extractionId"=%s',[case['id']]).fetchone()
             snapshot=admin.execute('SELECT values FROM extraction_runtime.snapshot WHERE "extractionId"=%s ORDER BY version DESC LIMIT 1',[case['id']]).fetchone()[0]
         assert head[0]=='COMPLETED' and head[1]>=(1 if case['fault']=='acknowledge' else 2) and head[2]>0
+        assert head[3:]==(None,None), "A completed attempt must have released its lease"
         assert captures[0]==captures[1]==len(requests)
         assert saved<=before and sorted(value['modelValue'] for value in snapshot)==['Hill','Valley']
         if index==4:

@@ -69,8 +69,10 @@ and no pooled connection or transaction spans a model call. After a crash,
 recovery waits up to 40 s for the previous process's 30-second lease to expire:
 a live owner keeps its epoch, stale attempts and other refusals fail at once,
 and operators never edit lease timestamps. `deleteDurableHistoryV1` deletes a
-deleted graph's history only once every linked attempt and call is quiescent by
-this worker's boot clock; cancellation alone never proves that.
+deleted graph's history only when its fence still matches, the extraction and
+review leases have expired or been released, and every linked attempt, call
+and review workflow is quiescent by this worker's boot boundary. Cancellation
+alone never proves that.
 
 A schema-constrained instruction-model record reply that loops on whitespace
 gets one separate durable recovery call with at most 16 whitespace characters

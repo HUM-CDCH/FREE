@@ -920,11 +920,17 @@ export async function requestViteCrashForTest(wrapperPid: number, vitePid: numbe
   await mkdir(crashRequest(testStorage(parseLifecycleId()).dataDirectory, wrapperPid, vitePid))
 }
 
-export async function consumeViteCrashForTest(directory: string, vite: RunningVite): Promise<void> {
+export async function consumeViteCrashForTest(
+  directory: string,
+  vite: RunningVite,
+  removeRequest: (path: string) => Promise<void> = rmdir,
+): Promise<void> {
   try {
-    await rmdir(crashRequest(directory, process.pid, vite.pid))
+    await removeRequest(crashRequest(directory, process.pid, vite.pid))
   } catch (error) {
-    if (hasErrorCode(error, 'ENOENT')) return
+    // The Windows worker may still hold the marker open. The next 50 ms poll
+    // retries the claim. Only a successful removal authorizes a crash.
+    if (hasErrorCode(error, 'ENOENT', 'EBUSY')) return
     throw error
   }
   if (!childExited(vite.child) && !vite.child.kill('SIGKILL'))

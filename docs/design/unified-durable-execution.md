@@ -525,11 +525,14 @@ the scope unreadable immediately; execution and file cleanup can finish later.
     native step may still write files or checkpoints, and no elapsed age
     proves otherwise.
   - **Durable Extraction graphs.** Attempts only read runs. For a tombstoned
-    graph the reconciler cancels its queued attempts and calls, waits until
-    none is live, then enqueues `deleteDurableHistoryV1` on `kei-gc`. kei
-    deletes the graph's history (attempts and their `kei-call` children) only
-    when every one of those workflows is quiescent by the kei boot boundary;
-    Studio then deletes the coordination graph.
+    graph the reconciler waits for the extraction and review leases to expire
+    or be released. It cancels queued attempts, calls and reviews, then waits
+    until none is live before it enqueues `deleteDurableHistoryV1` on `kei-gc`.
+    kei checks the deletion fence and leases again. It deletes history only
+    when every linked attempt, `kei-call` child and `kei-review` workflow is
+    quiescent by the kei boot boundary. Studio rechecks the fence and leases
+    before deleting the coordination graph. A refusal leaves the graph and its
+    source references for the next reconciliation.
 - **Staged uploads:** remove attempt files older than 24 h only if their
   project/attempt workflow is absent or terminal. This includes crashes after
   staging but before enqueue and losing dedup candidates. Protect active

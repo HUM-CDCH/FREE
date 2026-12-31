@@ -461,6 +461,23 @@ describe('Playwright Vite supervision', () => {
     }
   }
 
+  it('retries a busy Windows crash marker on the next poll and never signals before claiming it', async () => {
+    const directory = await temporaryLifecycleDirectory()
+    const kill = vi.fn(() => true)
+    const vite = fakeVite(11)
+    vite.child.kill = kill
+    await mkdir(join(directory, `crash-${process.pid}-11`))
+    const busy = Object.assign(new Error('marker still open'), { code: 'EBUSY' })
+    await consumeViteCrashForTest(directory, vite, async () => { throw busy })
+    expect(kill).not.toHaveBeenCalled()
+    const unexpected = Object.assign(new Error('unexpected contents'), { code: 'ENOTEMPTY' })
+    await expect(consumeViteCrashForTest(directory, vite, async () => { throw unexpected })).rejects.toBe(unexpected)
+    expect(kill).not.toHaveBeenCalled()
+    await consumeViteCrashForTest(directory, vite)
+    await consumeViteCrashForTest(directory, vite)
+    expect(kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
+  })
+
   it('consumes only the current Windows crash request once, using the owned child handle', async () => {
     const directory = await temporaryLifecycleDirectory()
     const kill = vi.fn(() => true)
