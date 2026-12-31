@@ -60,7 +60,7 @@ test('sequentially planned migrations store each contract once, and still recomp
   // Read-only subcommands preserve pending files and pass paths as literal arguments to the pinned CLI.
   const config = join(scratch.packageDirectory, 'config with spaces & symbols.ts')
   copyFileSync(join(scratch.packageDirectory, 'prisma-next.config.ts'), config)
-  assert.equal(JSON.parse(scratch.run(join(packageRoot, 'node_modules/.bin/tsx'),
+  assert.equal(JSON.parse(scratch.run('tsx',
     [join(packageRoot, 'src/migration-command.ts'), 'check', '--json', '--config', config])).ok, true)
   assert.deepEqual(startContractCopies(migrations), [[third.directory, second.directory]])
   assert.deepEqual(shareStartContracts(migrations), [third.directory])
@@ -69,12 +69,12 @@ test('sequentially planned migrations store each contract once, and still recomp
   // Recompiling the authored migration reproduces the planned operations and identity byte for byte.
   for (const { directory } of [first, second]) {
     const planned = ['ops.json', 'migration.json'].map((file) => readFileSync(join(migrations, directory, file)))
-    scratch.run(process.execPath, [join(migrations, directory, 'migration.ts')])
+    scratch.run('node', [join(migrations, directory, 'migration.ts')])
     assert.deepEqual(['ops.json', 'migration.json'].map((file) => readFileSync(join(migrations, directory, file))), planned)
   }
-  assert.equal(JSON.parse(scratch.run(join(packageRoot, 'node_modules/.bin/prisma-next'), ['migration', 'check', '--json'])).ok, true)
+  assert.equal(JSON.parse(scratch.run('prisma-next', ['migration', 'check', '--json'])).ok, true)
   // The shared type imports resolve: Node strips `import type` when recompiling, so only tsc sees them.
-  scratch.run(join(packageRoot, 'node_modules/.bin/tsc'), ['--ignoreConfig', '--noEmit', '--strict', '--skipLibCheck',
+  scratch.run('tsc', ['--ignoreConfig', '--noEmit', '--strict', '--skipLibCheck',
     '--target', 'ES2024', '--module', 'preserve', '--moduleResolution', 'bundler', '--resolveJsonModule', '--types', 'node',
     ...[first, second].map(({ directory }) => join(migrations, directory, 'migration.ts'))])
 })

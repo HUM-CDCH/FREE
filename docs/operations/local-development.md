@@ -312,6 +312,11 @@ scan via `PARSING_FIXTURE_DIR`, its optional CPU layout tests need model
 weights. Run the other checks according to their infrastructure and
 mutation boundaries.
 
+Studio's Vitest coordinator creates a private directory for the run. Each
+test file gets its own data home inside it. The coordinator removes the
+directory at teardown, including when a worker exits without running its
+own cleanup. Killing the coordinator can leave temporary test files.
+
 The Playwright server creates a private directory for each run. Its Vite
 process, browser fixtures and conversion worker share that run's package
 store or source inbox as needed. Reloads and server restarts keep them.

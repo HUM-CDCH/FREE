@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { readFileSync, readdirSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -296,6 +297,33 @@ describe('Playwright listener ports', () => {
     }
     assert.ok(ports.length > 0)
     assert.equal(new Set(ports).size, ports.length, 'Playwright stacks must not share listener ports')
+  })
+})
+
+describe('Studio test storage', () => {
+  it('removes private data homes when Vitest closes its workers', async () => {
+    const studio = fileURLToPath(new URL('../apps/studio/', import.meta.url))
+    const temp = mkdtempSync(join(tmpdir(), 'free-vitest-storage-'))
+    try {
+      const inbox = join(temp, 'caller')
+      mkdirSync(inbox)
+      writeFileSync(join(inbox, 'marker'), 'untouched')
+      await promisify(execFile)(process.execPath, [
+        join(studio, 'node_modules/vitest/vitest.mjs'), 'run', 'api/_source_inbox.test.ts', 'api/_provider.test.ts',
+      ], {
+        cwd: studio,
+        env: {
+          ...process.env, CI: 'true', TMPDIR: temp, TMP: temp, TEMP: temp,
+          FREE_SOURCE_INBOX: inbox,
+        },
+      })
+      assert.equal(readFileSync(join(inbox, 'marker'), 'utf8'), 'untouched')
+      const remaining = readdirSync(temp)
+      assert.deepEqual(remaining.filter((name) => name.startsWith('free-studio-test-')), [])
+      assert.deepEqual(remaining.filter((name) => name.startsWith('free-codex-sandbox-')), [])
+    } finally {
+      rmSync(temp, { recursive: true, force: true, maxRetries: 3 })
+    }
   })
 })
 

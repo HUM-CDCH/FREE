@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { studioDataRoot } from 'db'
 import { studioFixtureDirectory } from 'db/test-data-home'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest'
 import {
   listStagedSources,
   removeStagedSource,
@@ -19,7 +19,8 @@ it('keeps the default package store and inbox under the disposable data home', (
   const prefix = join(tmpdir(), 'free-studio-test-')
   const homeKey = process.platform === 'win32' ? 'LOCALAPPDATA' : process.platform === 'darwin' ? 'HOME' : 'XDG_DATA_HOME'
   const root = process.env[homeKey]!
-  expect(root.startsWith(prefix)).toBe(true)
+  expect(dirname(root)).toBe(inject('studioTestRoot'))
+  expect(dirname(root).startsWith(prefix)).toBe(true)
   expect(studioDataRoot()).toBe(studioFixtureDirectory(root))
   expect(sourceInboxRoot()).toBe(join(studioDataRoot(), 'source-inbox'))
 })

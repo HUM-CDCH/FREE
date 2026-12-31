@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { generateText, NoObjectGeneratedError, Output } from 'ai'
 import { MockLanguageModelV4 } from 'ai/test'
 import { z } from 'zod'
@@ -8,6 +8,7 @@ import { DEPLOYMENT_CONNECTION_IDS, type ModelConfig, type ModelConnection } fro
 import {
   PROVIDERS,
   appendProviderResource,
+  closeProviderRuntime,
   createRestrictedCodexProvider,
   freshPerCall,
   keyedModel,
@@ -49,6 +50,9 @@ const connection: ModelConnection = {
 }
 const ACCOUNT = '11111111-1111-4111-8111-1111111111a1'
 const OTHER_ACCOUNT = '11111111-1111-4111-8111-1111111111a2'
+
+// Resolving a real Codex target creates the provider's private working directory.
+afterAll(closeProviderRuntime)
 
 afterEach(() => {
   vi.unstubAllGlobals()

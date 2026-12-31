@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { Worker } from 'node:worker_threads'
 import { strToU8, zipSync } from 'fflate'
-import { studioTestHome } from './test-data-home.js'
+import { studioFixtureDirectory, studioTestHome } from './test-data-home.js'
 import {
   createCanonicalPackageStore,
   createWorkerLane,
@@ -261,7 +261,9 @@ const STORE_MODULE = new URL('./artifact-store.ts', import.meta.url).href
  */
 function storeProcess(root: string, descriptor: object, body: string, { evaluated = false } = {}) {
   const source = `
-    const { createCanonicalPackageStore } = await import(${JSON.stringify(STORE_MODULE)})
+    const { createCanonicalPackageStore, studioDataRoot } = await import(${JSON.stringify(STORE_MODULE)})
+    if (studioDataRoot() !== ${JSON.stringify(studioFixtureDirectory(root))})
+      throw new Error('The child must use the temporary directory owned by this test')
     const root = ${JSON.stringify(root)}
     const descriptor = ${JSON.stringify(descriptor)}
     const store = createCanonicalPackageStore(root)
@@ -269,9 +271,14 @@ function storeProcess(root: string, descriptor: object, body: string, { evaluate
   `
   const script = join(tmpdir(), `free-store-process-${randomUUID()}.mts`)
   if (!evaluated) writeFileSync(script, source)
+  // A crash fixture can be killed before an exit handler runs. Keep its
+  // data under withRoot and prevent the inherited test preload allocating a second home.
+  const env = { ...process.env, ...studioTestHome(root) }
+  delete env.NODE_TEST_CONTEXT
+  delete env.FREE_SOURCE_INBOX
   const child = spawn(process.execPath,
     [...process.execArgv, ...(evaluated ? ['--input-type=module', '-e', source] : [script])],
-    { stdio: ['ignore', 'pipe', 'inherit'] })
+    { stdio: ['ignore', 'pipe', 'inherit'], env })
   child.once('exit', () => rmSync(script, { force: true }))
   let output = ''
   const line = (expected: string) => new Promise<void>((resolve, reject) => {
