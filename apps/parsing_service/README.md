@@ -427,7 +427,15 @@ uv run --no-sync python -m kei_exp.kie.extract.run path/to/run schema.json --str
   Retry reuses those calls and does not increase the limit. Change inputs
   can select a different model. A missing value on an incomplete page stays
   unprocessed. A malformed complete reply fails its durable call.
-- The service uses PDFium geometry and fits embedded OCR against ink.
+- The service checks each painted glyph for visibility, isolating adjacent
+  slanted characters. A graphic that leaves only narrow edges of printed
+  digits invalidates the word. It checks each embedded OCR glyph for contrast,
+  including light text on dark paper, and excludes words altered by
+  artwork over the scan. A covered sign or decimal separator also
+  excludes the word. The index omits text objects
+  under `/ActualText` marks. Numbered lines, word Evidence and ordinary
+  import Markdown share this filter. Redact sensitive material at source.
+  The filter leaves PDF bytes, page images and past revisions unchanged.
   Its fallback is RapidOCR on CPU with the locked PP-OCRv6 small weights.
   The isolated worker checks the three model digests before inference.
   A timeout or failed OCR prevents the durable reader from caching or

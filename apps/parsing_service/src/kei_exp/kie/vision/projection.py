@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from kei_exp.workflows.cancel import CancelCheck
 
 # Independent of the advanced transcribers' TEXT_RULES. Bump for changes to indexing or projection.
-PAGE_INDEX_RULES = 8
+PAGE_INDEX_RULES = 9
 
 
 def _recipe(sha256: str) -> dict:

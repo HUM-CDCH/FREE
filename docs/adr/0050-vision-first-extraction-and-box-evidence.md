@@ -37,14 +37,29 @@ and can read a page even when its transcription lacks text.
 
 PDFium supplies displayed page geometry and bounded renders. Compare the
 final rendering with one without each group of non-overlapping text objects.
-Keep native words only when every glyph contributes visible pixels. Check
-up to four overlapping groups, then abstain. Check embedded OCR against
-visible ink even with the fallback disabled. On registered layers look for
-variation across each half of a multi-character alphanumeric word. A
-uniform bar with a contrasting margin does not establish a reading.
-These checks cannot authenticate a font's Unicode mapping or the
-transcription in an embedded OCR layer.
-They do not sanitize the original PDF. Where the layer is unusable,
+Keep native words only when every glyph contributes visible pixels. For
+slanted text, exclude neighbouring ink outside each glyph's advance. When
+graphics follow a letter or digit, require visible ink in at least half the
+pixel rows and columns of its tight box. A bar may leave a thin edge of
+every digit visible. Disconnected punctuation such as a colon needs only
+the individual glyph check. Limit the comparison to four overlapping
+groups, then abstain. Exclude text objects marked
+with `/ActualText`, including marks on enclosing Forms. PDFium can attach
+the replacement string to the painted glyphs' positions. Check embedded OCR
+against visible ink even with the fallback disabled. On registered layers
+check contrast in both directions for every glyph, including signs and
+decimal separators. When later artwork overlays a scan, compare the
+displayed glyphs to the scan without that artwork. Only the displayed
+render can reach OCR or the model. A covered character invalidates the
+entire word, even if both ends are legible.
+Light text on a dark background passes the same check. Use the filtered
+words for numbered lines, Evidence and canonical Markdown. Page index
+rule 9 prevents a new import from reusing an earlier projection.
+These checks can discard visible text with imprecise glyph bounds. They
+cannot authenticate a font's Unicode mapping or the transcription in an
+embedded OCR layer. They do not sanitize the original PDF.
+
+Where the layer is unusable,
 including on hybrid pages with no usable words, the service runs the CPU
 version of RapidOCR with the PP-OCRv6 small detector and recognizer and
 the mobile orientation classifier from the locked wheel. The page render

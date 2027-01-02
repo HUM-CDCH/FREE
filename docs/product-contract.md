@@ -261,8 +261,14 @@ FREE's normative product and safety contract is:
    it is never exported as an unmarked blank or as a reading nobody chose.
    New Extractions follow [ADR 0050](adr/0050-vision-first-extraction-and-box-evidence.md).
    Read the pinned PDF in independent windows of up to four rendered pages
-   with untrusted numbered lines. Keep visible PDF words and check embedded
-   OCR against ink. The service can recover missing words with local RapidOCR
+   with untrusted numbered lines. Exclude `/ActualText` substitutions and
+   words with covered glyphs from the index, prompts and canonical Markdown.
+   A bar that leaves only thin edges of printed digits does not establish
+   a visible number.
+   Check embedded OCR against visible ink at each glyph, including signs
+   and decimal separators. Reject words altered by later graphic overlays.
+   These checks cannot redact the PDF or authenticate its text layer.
+   The service can recover missing words with local RapidOCR
    PP-OCRv6 small. The service enables this fallback when `FREE_SCAN_MARKS`
    is unset or set to `1`, `on`, `true` or `yes`. An empty string, `0` or
    any other value disables it. Without word positions the model can still
