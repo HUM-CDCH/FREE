@@ -2346,3 +2346,144 @@ def test_registered_ocr_does_not_reveal_words_under_a_solid_redaction(fallback):
     for surface in (p.line_index_text(), p.reading_order_text, project_page(p, "test").markdown):
         assert all(word not in surface for word in ("Masked", "Partial", "314"))
     assert not ground_document(doc, {"x": "Masked"}, [["x", 1]])[0].boxes_pt
+
+
+def _check_filtered_pdf(pdf, *, fallback, kept, rejected):
+    from kei_exp.kie.extract.schema import Schema
+    from kei_exp.kie.vision.projection import project_page
+    from kei_exp.kie.vision.prompt import build_extract_prompt
+
+    schema = Schema.model_validate({"recordDescription": "Test", "schemaNodes": [
+        {"id": "x", "name": "x", "type": "string"},
+    ]})
+    with patch.object(page_index_mod, "read_page_words", side_effect=AssertionError("unexpected OCR")):
+        doc = index_pdf(pdf, ocr_words=fallback)
+    page = doc.get_page(1)
+    assert page.word_source == "pdf"
+    _, prompt = build_extract_prompt(schema, doc, [1])
+    for surface in (page.reading_order_text, page.line_index_text(), prompt, project_page(page, "test").markdown):
+        assert all(token in surface for token in kept), surface
+        assert not any(token in surface for token in rejected), surface
+    for token in rejected:
+        link = ground_document(doc, {"x": token}, [["x", 1]])[0]
+        assert not link.boxes_pt and not link.text
+
+
+def _registered_scan(visible, embedded, overlays):
+    # Render a synthetic scan first so no painted text can supply the indexed words.
+    import pypdfium2 as pdfium
+
+    rows = b"".join(_text_cmd(40, 570 - i*15, f"SampleRow{i}") for i in range(24))
+    with pdfium.PdfDocument(_pdf_with_ops(400, 600, (rows + visible).decode())) as source:
+        bitmap = source[0].render(scale=3)
+        scan = bitmap.to_pil().convert("RGB")
+        bitmap.close()
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=400, height=600)
+    _add_font(writer, page)
+    content = _add_rgb_image(writer, page, scan, w=400, h=600)
+    content += (rows + embedded).replace(b"0 Tr", b"3 Tr") + overlays
+    stream = StreamObject()
+    stream.set_data(content)
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("mask", [0, 1])
+def test_middle_of_registered_word_covered_on_scan(mask, fallback):
+    text = _text_cmd(40, 150, "MASKEDWORD", size=16) + _text_cmd(40, 110, "123456789", size=16)
+    reverse = _text_cmd(40, 60, "BRIGHT", size=16)
+    # Both ends remain readable on either side of the solid bar.
+    pdf = _registered_scan(text + b"0 g 37 52 110 30 re f 1 g " + reverse, text + reverse,
+                           f"{mask} g 70 145 38 24 re f 66 105 27 24 re f".encode())
+    _check_filtered_pdf(pdf, fallback=fallback, kept=["SampleRow21", "BRIGHT"],
+                        rejected=["MASKEDWORD", "123456789"])
+
+
+@pytest.mark.parametrize("mask", [0, 1])
+def test_mask_edges_do_not_supply_a_shifted_ocr_digit_or_punctuation(mask):
+    # The invisible layer is one point to the right of the printed digits.
+    digits = _text_cmd(40, 150, "123456789", size=16)
+    signs = (_text_cmd(40, 120, "-100", size=16) + _text_cmd(40, 90, "12.34", size=16)
+             + _text_cmd(40, 60, "$1234", size=16))
+    overlays = f"{mask} g 75.4 145 9.3 24 re f 39 115 6.4 24 re f 57.8 85 4.5 24 re f 39 55 10 24 re f".encode()
+    pdf = _registered_scan(digits + signs, _text_cmd(41, 150, "123456789", size=16) + signs, overlays)
+    _check_filtered_pdf(pdf, fallback=False, kept=["SampleRow21"], rejected=["123456789", "-100", "12.34", "$1234"])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_registered_ocr_keeps_narrow_printed_stems_and_visible_signs(reverse):
+    text = _text_cmd(40, 135, "Invoice Illinois", size=6) + _text_cmd(40, 75, "-100 12.34 $1234", size=16)
+    background = b"0 g 32 60 180 95 re f 1 g " if reverse else b""
+    pdf = _registered_scan(background + text, text, b"")
+    _check_filtered_pdf(pdf, fallback=True, kept=["Invoice", "Illinois", "-100", "12.34", "$1234"], rejected=[])
+
+
+def test_graphics_painted_over_a_scan_cannot_supply_replacement_ink():
+    digits = _text_cmd(40, 150, "123456789", size=16)
+    # The patch and its white stripe have contrast along both axes.
+    overlay = b"0 g 75 145 10 20 re f 1 g 77 153 6 3 re f"
+    pdf = _registered_scan(digits, digits, overlay)
+    _check_filtered_pdf(pdf, fallback=True, kept=["SampleRow21"], rejected=["123456789"])
+    # The comparison render must never escape into the image supplied for inference.
+    clean = _registered_scan(digits.replace(b"(123456789) Tj", b"[(1234) -556 (6789)] TJ"), b"", overlay)
+    assert index_pdf(pdf, ocr_words=False).render_page(1)[3] == index_pdf(clean, ocr_words=False).render_page(1)[3]
+
+
+@pytest.mark.parametrize("matrix", ["0.8660254 0.5 -0.5 0.8660254", "1 0 0.65 1"])
+def test_neighbouring_ink_does_not_prove_a_covered_digit_in_slanted_text(matrix):
+    ops = f"q {matrix} 50 55 cm BT /F1 16 Tf 0 0 Td (123456789) Tj ET 35.4 -4 9.3 20 re f Q "
+    ops += f"q {matrix} 50 135 cm BT /F1 16 Tf 0 0 Td (987654321) Tj ET Q"
+    _check_filtered_pdf(_pdf_with_ops(300, 240, ops), fallback=True, kept=["987654321"], rejected=["123456789"])
+
+
+@pytest.mark.parametrize("mask", [0, 1])
+def test_native_digit_edges_left_by_a_partial_mask_do_not_reveal_the_number(mask):
+    # A thin band of every digit remains visible above and below the bar.
+    ops = ("BT /F1 16 Tf 40 100 Td (123456789) Tj ET "
+           f"{mask} g 35 101 95 9 re f "
+           "0 g 35 140 160 50 re f 1 g BT /F1 16 Tf 40 145 Td (Invoice: 98765) Tj ET "
+           "BT /F1 5 Tf 40.4 170.4 Td (ABCDEFGHIJKLMNOPQRSTUVWXYZ) Tj ET")
+    _check_filtered_pdf(_pdf_with_ops(240, 200, ops), fallback=False,
+                        kept=["Invoice:", "98765", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"], rejected=["123456789"])
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_actual_text_never_supplies_printed_words(fallback):
+    pdf = _pdf_with_ops(320, 200, """
+        BT /F1 14 Tf 40 170 Td /Span << /ActualText (HIDDEN) >> BDC (PUBLIC) Tj EMC
+        0 -30 Td /Span << /Actual#54ext (SUBSTITUTE) >> BDC /Other BMC (INK) Tj EMC EMC
+        0 -30 Td /Span << /MCID 7 >> BDC (Ordinary) Tj EMC ET
+        0 g 38 45 150 25 re f 1 g BT /F1 14 Tf 40 50 Td (Reverse) Tj ET
+    """)
+    _check_filtered_pdf(pdf, fallback=fallback, kept=["Ordinary", "Reverse"],
+                        rejected=["HIDDEN", "SUBSTITUTE", "PUBLIC", "INK"])
+
+
+def test_actual_text_on_named_property_and_enclosing_form():
+    from pypdf.generic import TextStringObject
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=320, height=200)
+    _add_font(writer, page)
+    resources = page["/Resources"]
+    resources[NameObject("/Properties")] = DictionaryObject({
+        NameObject("/Alias"): DictionaryObject({NameObject("/ActualText"): TextStringObject("INJECTED")}),
+    })
+    form = StreamObject()
+    form[NameObject("/Subtype")] = NameObject("/Form")
+    form[NameObject("/BBox")] = RectangleObject((0, 0, 320, 200))
+    form[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): resources["/Font"]})
+    form.set_data(_text_cmd(40, 100, "Enclosed"))
+    resources[NameObject("/XObject")] = DictionaryObject({NameObject("/Fm"): writer._add_object(form)})
+    stream = StreamObject()
+    stream.set_data(b"/Span /Alias BDC " + _text_cmd(40, 140, "Original") +
+                    b"EMC /Span /Alias BDC /Fm Do EMC\n" + _text_cmd(40, 60, "Unmarked"))
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    out = io.BytesIO()
+    writer.write(out)
+    _check_filtered_pdf(out.getvalue(), fallback=False, kept=["Unmarked"],
+                        rejected=["INJECTED", "Original", "Enclosed"])

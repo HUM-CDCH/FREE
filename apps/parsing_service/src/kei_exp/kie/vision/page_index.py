@@ -22,7 +22,7 @@ from contextlib import closing
 from ctypes import c_float, c_uint
 from dataclasses import dataclass
 from functools import cached_property
-from itertools import pairwise
+from itertools import islice, pairwise
 from pathlib import Path
 from typing import Any, Literal
 
@@ -49,6 +49,10 @@ _MAX_RENDER_EDGE = 16_384
 _OCR_CACHE_MAX_PAGES = 128
 _OCR_PAGE_CACHE: OrderedDict[tuple[Any, ...], tuple[WordSpan, ...]] = OrderedDict()
 _OCR_CACHE_LOCK = threading.Lock()
+
+_LayerInk = dict[int, list[tuple[BBox, BBox]]]
+_Strip = tuple[float, float, float]
+_Painted = dict[int, list[tuple[int, BBox, _Strip | None, bool]]]
 
 
 def _merge_bboxes(boxes: list[BBox]) -> BBox:
@@ -199,19 +203,37 @@ def _is_char_type3(
     return False
 
 
-def _paint_object(textpage: Any, index: int) -> int | None:
+def _has_replacement_text(obj: Any) -> bool:
+    # PDFium can assign /ActualText characters the boxes of unrelated painted
+    # glyphs. Inspect the resolved marks, including marks enclosing a Form.
+    while obj is not None:
+        count = raw.FPDFPageObj_CountMarks(obj.raw)
+        if count < 0:
+            return True
+        for i in range(count):
+            mark = raw.FPDFPageObj_GetMark(obj.raw, i)
+            if not mark or raw.FPDFPageObjMark_GetParamValueType(mark, b"ActualText") != raw.FPDF_OBJECT_UNKNOWN:
+                return True
+        obj = obj.container
+    return False
+
+
+def _paint_object(textpage: Any, index: int, objects: dict[int, Any]) -> int | None:
     """Page-local object identity, 0 for an OCR layer, None for unusable glyphs."""
     glyph = raw.FPDFText_GetTextObject(textpage, index)
     if not glyph:
+        return None
+    address = ctypes.addressof(glyph.contents)
+    if address not in objects:
         return None
     mode = raw.FPDFTextObj_GetTextRenderMode(glyph)
     if mode == 3:
         return 0
     r, g, b, alpha = c_uint(), c_uint(), c_uint(), c_uint()
     if mode in (0, 2, 4, 6) and raw.FPDFText_GetFillColor(textpage, index, r, g, b, alpha) and alpha.value:
-        return ctypes.addressof(glyph.contents)
+        return address
     if mode in (1, 2, 5, 6) and raw.FPDFText_GetStrokeColor(textpage, index, r, g, b, alpha) and alpha.value:
-        return ctypes.addressof(glyph.contents)
+        return address
     return None
 
 
@@ -320,26 +342,41 @@ def _snap_cardinal_angle(angle_rad: float) -> float:
     return angle_rad
 
 
-def _pixel_box(gray_image: np.ndarray, norm_box: BBox) -> np.ndarray:
+def _pixel_bounds(gray_image: np.ndarray, norm_box: BBox) -> tuple[int, int, int, int]:
     img_h, img_w = gray_image.shape[:2]
     px0 = max(0, min(img_w - 1, int(math.floor(norm_box[0] * img_w))))
     py0 = max(0, min(img_h - 1, int(math.floor(norm_box[1] * img_h))))
     px1 = max(px0 + 1, min(img_w, int(math.ceil((norm_box[0] + norm_box[2]) * img_w))))
     py1 = max(py0 + 1, min(img_h, int(math.ceil((norm_box[1] + norm_box[3]) * img_h))))
-    return gray_image[py0:py1, px0:px1]
+    return px0, py0, px1, py1
 
 
-def _layer_word_visible(gray: np.ndarray, word: WordSpan) -> bool:
-    # Loose font boxes keep drifted punctuation such as minus signs. For
-    # invisible OCR text a solid mask and the surrounding white margin would
-    # pass this test too. Require variation along the printed word itself.
-    if word.painted or not any(c.isalnum() for c in word.text):
+def _pixel_box(gray_image: np.ndarray, norm_box: BBox) -> np.ndarray:
+    x0, y0, x1, y1 = _pixel_bounds(gray_image, norm_box)
+    return gray_image[y0:y1, x0:x1]
+
+
+def _layer_word_visible(gray: np.ndarray, word: WordSpan, glyphs: list[tuple[BBox, BBox]]) -> bool:
+    if not glyphs:
         return np.ptp(_pixel_box(gray, word.bbox)) >= local_ocr.MIN_CONTRAST
-    ink = _pixel_box(gray, word.ink_bbox)
-    if not word.upright and ink.shape[0] > ink.shape[1]:
-        ink = ink.T
-    halves = np.array_split(ink, 2, axis=1) if len(word.text) > 1 else [ink]
-    return all(part.size and np.ptp(part, axis=1).max() >= local_ocr.MIN_CONTRAST for part in halves)
+    vertical = not word.upright and word.ink_bbox[3] * gray.shape[0] > word.ink_bbox[2] * gray.shape[1]
+    for ink, loose in glyphs:
+        # A mask edge is not a stroke. Check across the baseline near
+        # the middle of the glyph and along it within the character cell.
+        # A narrow stem or sign can fill its tight box completely. Only
+        # then include the font height to see the ends of the stroke.
+        x, y, w, h = ink
+        short = min(w * gray.shape[1], h * gray.shape[0])
+        em = loose[2] * gray.shape[1] if vertical else loose[3] * gray.shape[0]
+        span = loose if short < em / 4 else ink
+        box = (span[0], y + h / 4, span[2], h / 2) if vertical else (x + w / 4, span[1], w / 2, span[3])
+        strip, cell = _pixel_box(gray, box), _pixel_box(gray, loose)
+        if vertical:
+            strip, cell = strip.T, cell.T
+        if (np.ptp(strip, axis=0).max() < local_ocr.MIN_CONTRAST
+                or np.ptp(cell, axis=1).max() < local_ocr.MIN_CONTRAST):
+            return False
+    return True
 
 
 def _proj_box_along(box: BBox, page_w: float, page_h: float, ux: float, uy: float) -> tuple[float, float, float, float]:
@@ -402,6 +439,18 @@ class _Glyph:
     advance: float | None = None
     height: float | None = None
     em: float | None = None
+    across: tuple[float, float] | None = None
+
+    def paint_strip(self, left, top, width, height, quarters) -> _Strip | None:
+        """Map normalized display coordinates to a fraction of a slanted glyph's advance."""
+        if not self.across or not self.origin or not self.advance:
+            return None
+        u, v = self.across
+        a, b = u * width / self.advance, -v * height / self.advance
+        c = (u * (left - self.origin[0]) + v * (top - self.origin[1])) / self.advance
+        for _ in range(quarters):
+            a, b, c = -b, a, c + b
+        return a, b, c
 
     def follows(self, prev: _Glyph, width: float, height: float) -> bool:
         """Test the gap in unrotated PDF points before grouping this glyph with its predecessor."""
@@ -485,10 +534,14 @@ def _glyph_metrics(
         if not (0 < scale_y < math.inf):
             return
         vx, vy = c / scale_y, d / scale_y
-        sine = abs(ux * vy - uy * vx)
+        det = ux * vy - uy * vx
+        sine = abs(det)
         if sine <= 1e-6:
             return
         glyph.shear = min(2.0, abs(ux * vx + uy * vy) / sine)
+        if abs(ux * uy) > 1e-6 or glyph.shear > 1e-6:
+            # First row of the inverse glyph transform, in PDF points.
+            glyph.across = (vy / det, -vx / det)
         if bounds is not None and glyph.origin:
             glyph.advance, glyph.height = _solve_affine_advance_height(ux, uy, vx, vy, sine, bounds, glyph.origin)
         if _is_char_type3(text, index, has_type3, type3_fonts):
@@ -553,8 +606,86 @@ def _gray(page: Any, scale: float) -> np.ndarray:
         bitmap.close()
 
 
-def _occluded_words(page: Any, objects: dict[int, list[tuple[int, BBox]]]) -> set[int]:
-    """Withhold a whole word when a glyph contributes no ink to the final composition.
+def _scan_overprints(page: Any, visible: np.ndarray, layer: _LayerInk) -> set[int]:
+    """Reject OCR words where later artwork altered the scanned glyphs.
+
+    A patterned patch or a new label over a mask can supply apparent ink.
+    Compare against the underlying scan on a disposable page. Never use
+    the comparison render for recognition, caching or inference.
+    """
+    extent = None
+    overlays = []
+    for obj in page.get_objects():
+        if obj.type == raw.FPDF_PAGEOBJ_FORM:
+            continue  # get_objects visits the children in painting order.
+        if obj.type == raw.FPDF_PAGEOBJ_IMAGE:
+            left, bottom, right, top = obj.get_bounds()
+            if extent is None:
+                extent = left, bottom, right, top
+                continue
+            x0, y0, x1, y1 = extent
+            if not obj.container and (right <= x0 or top <= y0 or left >= x1 or bottom >= y1):
+                # Disjoint image strips are common on scanned pages.
+                extent = min(x0, left), min(y0, bottom), max(x1, right), max(y1, top)
+                continue
+        if extent is None or (obj.type == raw.FPDF_PAGEOBJ_TEXT and raw.FPDFTextObj_GetTextRenderMode(obj.raw) == 3):
+            continue
+        overlays.append(obj.raw)
+    if not overlays:
+        return set()
+    changed = []
+    try:
+        for obj in overlays:
+            active = ctypes.c_int()
+            if not raw.FPDFPageObj_GetIsActive(obj, active):
+                return set(layer)
+            if active.value:
+                if not raw.FPDFPageObj_SetIsActive(obj, False):
+                    return set(layer)
+                changed.append(obj)
+        scan = _gray(page, value_mark.SCALE)
+    finally:
+        for obj in changed:
+            if not raw.FPDFPageObj_SetIsActive(obj, True):
+                raise ValueError("Cannot restore PDF artwork")
+    if scan.shape != visible.shape:
+        return set(layer)
+    # A single patch can replace only the sign or a decimal separator.
+    return {word for word, glyphs in layer.items()
+            if any(not np.array_equal(_pixel_box(scan, ink), _pixel_box(visible, ink)) for ink, _ in glyphs)}
+
+
+def _contributes_ink(ink: np.ndarray, box: BBox, strip: _Strip | None, check_extent: bool) -> bool:
+    # A bar can leave a few pixels of *every* digit. Require ink across
+    # at least half the rows and columns of a letter or digit's tight box.
+    # Disconnected punctuation such as a colon need not span that much.
+    x0, y0, x1, y1 = _pixel_bounds(ink, box)
+    if strip is None:
+        crop = ink[y0:y1, x0:x1]
+        if not check_extent:
+            return crop.max() >= local_ocr.MIN_CONTRAST
+        return (2 * np.count_nonzero(crop.max(axis=1) >= local_ocr.MIN_CONTRAST) >= y1 - y0
+                and 2 * np.count_nonzero(crop.max(axis=0) >= local_ocr.MIN_CONTRAST) >= x1 - x0)
+    # Rotated and sheared neighbours in the same text object can paint
+    # inside this axis-aligned box. Test only this glyph's own advance.
+    a, b, c = strip
+    xs = (np.arange(x0, x1) + 0.5) * (a / ink.shape[1]) + c
+    columns = np.zeros(x1 - x0, dtype=bool)
+    rows = 0
+    for start in range(y0, y1, 128):
+        stop = min(start + 128, y1)
+        ys = (np.arange(start, stop) + 0.5) * (b / ink.shape[0])
+        along = xs + ys[:, None]
+        present = (along >= 0.1) & (along <= 0.9) & (ink[start:stop, x0:x1] >= local_ocr.MIN_CONTRAST)
+        if not check_extent and present.any():
+            return True
+        rows += np.count_nonzero(present.any(axis=1))
+        columns |= present.any(axis=0)
+    return 2 * rows >= y1 - y0 and 2 * np.count_nonzero(columns) >= x1 - x0
+
+
+def _occluded_words(page: Any, text_objects: dict[int, Any], objects: _Painted) -> set[int]:
+    """Withhold a whole word when a glyph contributes too little ink to the final composition.
 
     Render the disposable indexing page with and without text. Disjoint objects can
     be checked together. Separate overlapping objects so a replacement text cannot
@@ -563,17 +694,16 @@ def _occluded_words(page: Any, objects: dict[int, list[tuple[int, BBox]]]) -> se
     if not objects:
         return set()
     visible = _gray(page, 2.0)
-    pending = {ctypes.addressof(obj.raw.contents): obj.raw for obj in page.get_objects(filter=[raw.FPDF_PAGEOBJ_TEXT])}
     hidden: set[int] = set()
     occupied = np.empty(visible.shape, dtype=bool)
     for _ in range(4):
         occupied.fill(False)
         batch = {}
         for key, glyphs in objects.items():
-            obj = pending.get(key)
+            obj = text_objects.get(key)
             if not obj:
                 continue
-            region = _pixel_box(occupied, _merge_bboxes([box for _, box in glyphs]))
+            region = _pixel_box(occupied, _merge_bboxes([box for _, box, _, _ in glyphs]))
             if region.any():
                 continue
             active = ctypes.c_int()
@@ -588,14 +718,14 @@ def _occluded_words(page: Any, objects: dict[int, list[tuple[int, BBox]]]) -> se
         background = _gray(page, 2.0)
         ink = np.maximum(visible, background) - np.minimum(visible, background)
         for key, obj in batch.items():
-            for word, box in objects.pop(key):
-                if _pixel_box(ink, box).max() < local_ocr.MIN_CONTRAST:
+            for word, box, strip, check_extent in objects.pop(key):
+                if word not in hidden and not _contributes_ink(ink, box, strip, check_extent):
                     hidden.add(word)
             if not raw.FPDFPageObj_SetIsActive(obj, True):
                 raise ValueError("Cannot restore PDF text visibility")
         if not objects:
             break
-    hidden.update(word for remaining in objects.values() for word, _ in remaining)
+    hidden.update(word for remaining in objects.values() for word, _, _, _ in remaining)
     return hidden
 
 
@@ -604,7 +734,7 @@ def _extract_pdf_words(
     *,
     page_has_type3: bool = False,
     type3_base_fonts: frozenset[str] = frozenset(),
-) -> tuple[list[WordSpan], set[int], float, float, int]:
+) -> tuple[list[WordSpan], set[int], _LayerInk, float, float, int]:
     """Collect words and mark occlusions before discarding the native page handle."""
     x0, y0, x1, y1 = page.get_bbox()
     width, height = float(x1 - x0), float(y1 - y0)
@@ -612,7 +742,7 @@ def _extract_pdf_words(
     quarters = (rotation % 360) // 90
     disp_w, disp_h = (height, width) if quarters % 2 else (width, height)
     if not (0 < width < math.inf and 0 < height < math.inf):
-        return ([], set(), max(disp_w, 1.0), max(disp_h, 1.0), rotation)
+        return ([], set(), {}, max(disp_w, 1.0), max(disp_h, 1.0), rotation)
 
     def normalize(bounds: BBox) -> BBox | None:
         left, bottom, right, top = bounds
@@ -624,7 +754,19 @@ def _extract_pdf_words(
 
     words: list[WordSpan] = []
     letters: list[_Glyph] = []
-    painted: dict[int, list[tuple[int, BBox]]] = {}
+    painted: _Painted = {}
+    layer_ink: _LayerInk = {}
+    text_objects = {}
+    before_artwork = 0
+    for obj in page.get_objects():
+        if obj.type == raw.FPDF_PAGEOBJ_TEXT:
+            if not _has_replacement_text(obj):
+                text_objects[ctypes.addressof(obj.raw.contents)] = obj.raw
+        elif obj.type != raw.FPDF_PAGEOBJ_FORM:
+            # Only later artwork can mask a glyph. Avoid measuring a
+            # thin stem against a rounded box on a text-only page.
+            before_artwork = len(text_objects)
+    overprinted = set(islice(text_objects, before_artwork))
 
     def finish() -> None:
         if not letters:
@@ -641,8 +783,14 @@ def _extract_pdf_words(
                 upright=math.cos(letters[0].angle + math.radians(rotation)) >= 0.85,
             ))
             for g in letters:
-                if g.owner != 0:  # Mode 3 is checked separately against the raster.
-                    painted.setdefault(g.owner or -1, []).append((len(words), rotate([g.ink]) or box))
+                ink = rotate([g.ink]) or box
+                if g.owner == 0:
+                    layer_ink.setdefault(len(words), []).append((ink, rotate([g.box]) or ink))
+                else:
+                    strip = g.paint_strip(x0, y1, width, height, quarters)
+                    owner = None if g.across and not strip else g.owner
+                    check_extent = owner in overprinted and g.text.isalnum()
+                    painted.setdefault(owner or -1, []).append((len(words), ink, strip, check_extent))
         letters.clear()
 
     textpage = page.get_textpage()
@@ -668,7 +816,7 @@ def _extract_pdf_words(
             if box is None:
                 finish()
                 continue
-            glyph = _Glyph(ch, box, ink or box, _paint_object(textpage.raw, index))
+            glyph = _Glyph(ch, box, ink or box, _paint_object(textpage.raw, index, text_objects))
             _glyph_metrics(textpage.raw, index, glyph, bounds, width, height, page_has_type3, type3_base_fonts)
             if letters and not glyph.follows(letters[-1], width, height):
                 finish()
@@ -676,8 +824,8 @@ def _extract_pdf_words(
         finish()
     finally:
         textpage.close()
-    hidden = _occluded_words(page, painted)
-    return words, hidden, disp_w, disp_h, rotation
+    hidden = _occluded_words(page, text_objects, painted)
+    return words, hidden, layer_ink, disp_w, disp_h, rotation
 
 
 def _is_garbled_text(words: list[WordSpan]) -> bool:
@@ -977,7 +1125,7 @@ class DocumentIndex:
         try:
             with pdfium_lock, closing(doc[index]) as page:
                 raster_cov = _compute_raster_coverage(page, page.get_bbox())
-                pdf_words, hidden, disp_w, disp_h, rotation = _extract_pdf_words(
+                pdf_words, hidden, layer_ink, disp_w, disp_h, rotation = _extract_pdf_words(
                     page, page_has_type3=type3[0], type3_base_fonts=type3[1],
                 )
         except (pdfium.PdfiumError, ValueError) as exc:
@@ -1001,7 +1149,14 @@ class DocumentIndex:
             mode = "ocr_layered"
             gray = self._render_grayscale(doc, index, scale=value_mark.SCALE)
             if gray is not None and _words_registered_on_ink(gray, pdf_words, disp_w, disp_h):
-                final_words = [w for w in pdf_words if w.word_id not in hidden and _layer_word_visible(gray, w)]
+                if layer_ink:
+                    try:
+                        with pdfium_lock, closing(doc[index]) as page:
+                            hidden.update(_scan_overprints(page, gray, layer_ink))
+                    except (ValueError, pdfium.PdfiumError):
+                        hidden.update(layer_ink)
+                final_words = [w for w in pdf_words if w.word_id not in hidden
+                               and _layer_word_visible(gray, w, layer_ink.get(w.word_id, []))]
             elif not self.ocr_words:
                 final_words = [w for w in pdf_words if w.painted and w.word_id not in hidden]
         else:
