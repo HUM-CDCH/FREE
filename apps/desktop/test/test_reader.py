@@ -496,6 +496,21 @@ def test_unrecovered_leaf_after_halving_is_emitted_for_retry(tmp_path: Path):
     assert bad_leaf_key in state["truncated"]
     assert ok_child_key not in state["truncated"]
 
+def test_vision_prefix_carries_only_the_current_reading_warnings(tmp_path):
+    reader = _load_reader()
+    inputs = _make_fixture(tmp_path, ["Document"])
+    inputs.update(replayKeyVersion=4, options={"strategy": "article", "reader": "vision-v1"})
+    publication = reader.Publication(inputs)
+    warning = {"code": "continuation_limit", "pages": [1]}
+    for issues in ([warning], []):
+        publication.call("publish_snapshot", "id", inputs["selectionId"], [], {
+            "diagnostics": {"incomplete_pages": [1], "issues": issues, "calls": [{"text": "private"}]},
+        })
+        snapshot = publication.snapshot(None)
+        assert snapshot["coverage"]["diagnostics"] == {"issues": issues}
+        assert not snapshot["coverage"]["processingComplete"]
+
+
 def test_vision_replay_binds_image_prompt_role_and_budget(tmp_path, monkeypatch):
     from dataclasses import replace
     from kei_exp.kie.extract import captured_provider

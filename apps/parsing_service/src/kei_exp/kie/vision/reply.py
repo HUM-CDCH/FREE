@@ -445,22 +445,32 @@ def _parse_single_ref(entry: Any, num_pages: int | None) -> ParsedRef | None:
     return ParsedRef(path=format_field_path(steps), page=page, line_span=line_span)
 
 
+def effective_ref(refs, key, inherited):
+    """A page-only restatement cannot erase the inherited line on that page."""
+    ref = refs.get(key)
+    if not ref or (inherited and ref.page == inherited.page and not ref.line_span):
+        return inherited
+    return ref
+
+
 def reference_positions(data, refs, path=""):
     """Only citations inherited or given to actual values can distinguish occurrences."""
     positions = {}
 
     def visit(value, key, inherited):
-        ref = refs.get(key)
-        # A less precise citation on the same page cannot establish a new occurrence.
-        if not ref or (inherited and ref.page == inherited.page and not ref.line_span):
-            ref = inherited
+        ref = effective_ref(refs, key, inherited)
         if isinstance(value, (dict, list)):
             for step, child in (value.items() if isinstance(value, dict) else enumerate(value)):
                 visit(child, join_field_path(key, step), ref)
         elif value is not None and ref:
             positions[key] = (ref.page, ref.line_span)
 
-    visit(data, path, None)
+    # A row scope or prefix check can start below a cited list or object.
+    parent, key = None, ""
+    for step in (parse_field_path(path) or [])[:-1]:
+        key = join_field_path(key, step)
+        parent = effective_ref(refs, key, parent)
+    visit(data, path, parent)
     return positions
 
 
@@ -487,6 +497,11 @@ def checkpoint_text(text, finish, stage, schema, page_count, policy=None):
     """Return a replayable reply, an empty split marker, or None for a retryable failure."""
     policy = policy or {}
     independent = stage == "verification" or policy.get("synthesis")
+    # A blind check inherits the continuation's policy. It must still give
+    # whole items and answer unread fields, but need not repeat old metadata.
+    if policy.get("prior") and not policy.get("lineLimits"):
+        return None
+    continuation = stage == "continue" or (stage == "verification" and bool(policy.get("prior")))
     if finish == "length" and page_count > 1 and stage == "extract" and not independent:
         return ""  # Both halves will be read afresh. Never persist discarded text.
     env = parse_model_reply(text, expected_root="object", finish=finish)
@@ -500,7 +515,7 @@ def checkpoint_text(text, finish, stage, schema, page_count, policy=None):
     elif not data and (stage != "continue" or env.more):
         return None
     target = schema["properties"]["data"]
-    if not _valid_data(data, target, partial=env.more or stage == "continue"):
+    if not _valid_data(data, target, partial=env.more or continuation):
         return None
     if catalog and not all(has_value(row) for row in data["records"]):
         return None
@@ -519,8 +534,8 @@ def checkpoint_text(text, finish, stage, schema, page_count, policy=None):
     if not env.more:
         return text if all(map(answered, missing)) else None
     if policy.get("prior"):
-        window = {int(p): count for p, count in policy.get("lineLimits", {}).items()}
-        if continuation_digest(env, window or None, catalog=catalog) in policy["prior"]:
+        window = {int(p): count for p, count in policy["lineLimits"].items()}
+        if continuation_digest(env, window, catalog=catalog) in policy["prior"]:
             return None
 
     def advances(value, spec, path=()):

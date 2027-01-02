@@ -24,6 +24,7 @@ import ResultsMenu, { type MenuItem } from './ResultsMenu'
 import { isProducingValue } from '../shared/extractionResultDiff'
 import { diffSchemaRevisions, type SchemaRevisionDiff } from '../shared/schemaChanges'
 import { ResultSchemaNotice } from './ResultSchemaNotice'
+import { PdfReadingWarnings } from './PdfReadingWarnings'
 import { quietRevision, resultSchemaLabel, type CurrentResultSchema } from './resultSchema'
 import { useSchemaRevisionDiff } from './useSchemaRevisionDiff'
 import type { CompareOpenRequest } from './ExtractionCompareView'
@@ -1551,6 +1552,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       {previews.length>0&&<span>Preview highlights show matching text. Citations are still being checked.</span>}</p>}
     {(!observed||syncMessage||awaitingCellRead||pinnedBehindHead||pageBehindState&&shownError)&&<div className="p-3 text-secondary"><p role="status">{syncMessage??'Decision saved. Synchronizing the displayed result…'}</p>
       <Button onClick={()=>void reloadCells().catch(()=>{})}>Reload saved result</Button></div>}
+    <PdfReadingWarnings issues={page.coverage?.diagnostics?.issues}/>
     <ResultSchemaNotice page={page} state={state} current={currentSchema} controlled={controlled} readOnly={displayedReadOnly} onSchema={onSchema}
       diffRevisionId={noticeDiffRevId}
       schemaDiff={noticeSchemaDiff}

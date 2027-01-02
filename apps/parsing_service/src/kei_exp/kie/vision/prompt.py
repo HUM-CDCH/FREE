@@ -15,7 +15,7 @@ from kei_exp.kie.extract import calculation, derived
 from kei_exp.kie.extract.schema import Node, Schema, json_schema
 from kei_exp.kie.vision import verify
 from kei_exp.kie.vision.page_index import DocumentIndex
-from kei_exp.kie.vision.reply import join_field_path
+from kei_exp.kie.vision.reply import format_field_path, join_field_path
 
 _SECURITY_PREAMBLE = (
     "You are a deterministic structured document extraction engine. "
@@ -192,7 +192,8 @@ def build_extract_prompt(
             "- Give one ref per row using zero-based records[i]. Cite individual fields separately if their lines differ.",
         ])
         if schema.identity_node:
-            system_lines.append(f"- Copy the printed identity {schema.identity_node.name} exactly. Never invent or renumber IDs.")
+            identity = join_field_path("", schema.identity_node.name)
+            system_lines.append(f"- Copy the printed identity {identity} exactly. Never invent or renumber IDs.")
             if len(pages) > 1:
                 # A cross-page list cannot share one row anchor. Join its page-local
                 # occurrences after grounding so each item keeps its own indices.
@@ -210,11 +211,12 @@ def build_extract_prompt(
             "Never use page numbers, image order or a heading in place of the ID beside the relevant text."
         )
     if collect:
-        system_lines.extend(["COLLECT ONLY for " + ", ".join(collect) + ".", derived.SELECT])
+        names = ", ".join(join_field_path("", name) for name in collect)
+        system_lines.extend([f"COLLECT ONLY for {names}.", derived.SELECT])
         checks = {path: node for path, node in checks.items() if path[0] not in collect}
     if checks:
         system_lines.extend([
-            "DERIVED FIELDS: " + ", ".join(".".join(map(str, path)) for path in checks),
+            "DERIVED FIELDS: " + ", ".join(map(format_field_path, checks)),
             "Return null when the displayed lines do not establish the entire answer. Do not extrapolate totals.",
             derived.GENERATE,
         ])

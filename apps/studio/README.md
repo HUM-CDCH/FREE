@@ -50,6 +50,13 @@ run, and the server refuses a superseded one with 409
 current source revisions, even when its template came from a Schema Suggestion.
 Retrying a Schema Suggestion keeps the revisions used for its first attempt.
 
+## PDF reading warnings
+
+Results shows the warnings saved with the displayed Snapshot, even when
+no rows were saved. Check the listed pages for incomplete lists, possible
+repeated items, missing fields and derived values that the independent
+reading could not confirm. The panel groups warnings by kind.
+
 ## Project spreadsheets
 
 Studio and Desktop read the first worksheet of a project `.xlsx` file. The

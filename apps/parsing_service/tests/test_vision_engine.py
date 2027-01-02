@@ -99,6 +99,46 @@ def test_reply_parser_decimal_and_truncated_salvage() -> None:
     assert salvaged.data == {"records": [{"id": "A", "amt": Decimal("10.50")}]}
 
 
+def test_inherited_list_and_document_citations_survive_projection_and_determine_the_catalog_scope():
+    from kei_exp.kie.vision.reply import continuation_digest, parse_refs, reference_positions
+
+    doc = index_pdf(_make_multipage_pdf([["Note", "City"], ["City", "City", "Book"]]), ocr_words=False)
+    schema = Schema(recordDescription="Places", recordScope="records", schemaNodes=[
+        {"id": "p", "name": "places", "type": "array", "children": [
+            {"id": "name", "name": "city.name", "type": "string"},
+        ]},
+        {"id": "n", "name": "note", "type": "string"},
+        {"id": "t", "name": "title", "type": "string", "valueSource": "document"},
+    ])
+    row = {"places": [{"city.name": "City"}], "note": None}
+    data = {"records": [row], "document": {"title": "Book"}}
+    key = 'records[0].places[0]["city.name"]'
+    base = [["records", 2, 2], ["document", 2, 3]]
+    redundant = [*base, ["records[0]", 2], ["records[0].places", 2], [key, 2], ["document.title", 2]]
+    limits = {1: 2, 2: 3}
+
+    def read(refs):
+        text = json.dumps({"data": data, "refs": refs})
+        mark = continuation_digest(parse_model_reply(text), limits, catalog=True)
+        done = run_vision(doc, schema, lambda _: ModelReply(text))
+        return mark, done
+
+    mark, done = read(base)
+    assert done.record_scopes == {0: {"page": 2, "line": 2, "row": 0}}
+    assert [(link["page"], link["text"]) for link in done.links] == [(2, "Book"), (2, "City")]
+    assert done.links[1]["boxes_pt"][0][1] > 45
+    same, copy = read(redundant)
+    assert (same, copy.record_scopes, copy.links) == (mark, done.record_scopes, done.links)
+    assert reference_positions(row, parse_refs(redundant, 2), "records[0]") == {key: (2, (2, 2))}
+
+    other, distinct = read([*base, [key, 1]])
+    assert other != mark and distinct.record_scopes[0]["page"] == 1
+    assert distinct.links[1]["page"] == 1 and distinct.links[1]["text"] == "City"
+    precise, earlier = read([*base, [key, 2, 1]])
+    assert precise != mark and earlier.record_scopes[0]["line"] == 1
+    assert earlier.links[1]["boxes_pt"][0][1] < 45
+
+
 def test_only_the_budget_check_splits_a_logical_window():
     schema = Schema.model_validate({
         "recordDescription": "Inventory", "recordScope": "records",

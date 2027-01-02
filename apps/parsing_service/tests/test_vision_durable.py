@@ -2116,6 +2116,8 @@ def test_final_paid_catalog_continuation_keeps_complete_rows_without_claiming_co
         checked = checkpoint_text(text, "stop", spec.stage, spec.response_schema, 1, spec.reply_policy)
         assert checked == text
         if calls:
+            unbounded = {k: v for k, v in spec.reply_policy.items() if k != "lineLimits"}
+            assert checkpoint_text(text, "stop", spec.stage, spec.response_schema, 1, unbounded) is None
             assert checkpoint_text(calls[0], "stop", spec.stage, spec.response_schema, 1, spec.reply_policy) is None
         calls.append(text)
         return ModelReply(checked, finish="stop")

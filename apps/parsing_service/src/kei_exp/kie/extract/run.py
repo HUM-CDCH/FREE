@@ -461,8 +461,31 @@ def _dispatch_vision(
     step = run_vision(doc, schema, complete, opts, source_name=evidence.source_name, budget_check=fits,
                       chunks=chunks, start_page=request.options.start_page,
                       on_prefix=partial(publish, interim=True) if durable else None)
+    if runtime is None and doc.ocr_failed:
+        # Direct reads can still use the image. A durable attempt fails earlier,
+        # before pinning an index that a successful retry could change.
+        step.issues.append({"code": "ocr_failed", "pages": [page.page for page in doc.pages if page.ocr_failed]})
     publish(step)
     return result(step)
+
+
+def _warn_pdf_issues(issues):
+    messages = {
+        "continuation_limit": "Continuation limit reached. Some items may be missing.",
+        "possible_repeated_prefix": "A list may repeat earlier items. Check the original occurrences.",
+        "missing_fields": "The reader left fields unanswered.",
+        "derived_unverified": "The independent check could not confirm a derived value.",
+        "ocr_failed": "Local OCR failed. The reader used only the page image.",
+    }
+    shown = set()
+    for issue in issues:
+        code = issue.get("code")
+        pages = tuple(issue.get("pages", ()))
+        if code in messages and (code, pages) not in shown:
+            shown.add((code, pages))
+            unit = "page" if len(pages) == 1 else "pages"
+            where = f" ({unit} {', '.join(map(str, pages))})" if pages else ""
+            print(f"Warning{where} - {messages[code]}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -480,7 +503,9 @@ def main(argv: list[str] | None = None) -> int:
     strategy = args.strategy or ("article" if schema.record_scope == "document" else "catalog")
     request = ExtractRequest(schema=schema, options=Options(strategy=strategy, models=chosen or None))
     chat = chats_for(request.options)
-    json.dump(extract(args.run_dir, request, chat), sys.stdout, ensure_ascii=False, indent=2)
+    result = extract(args.run_dir, request, chat)
+    _warn_pdf_issues(result.get("issues", ()))
+    json.dump(result, sys.stdout, ensure_ascii=False, indent=2)
     sys.stdout.write("\n")
     return 0
 

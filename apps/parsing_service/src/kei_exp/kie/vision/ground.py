@@ -18,7 +18,7 @@ from kei_exp.kie.extract.locate import MONTHS_EN, MONTHS_IT
 from kei_exp.kie.extract.schema import Schema, identity_key
 from kei_exp.kie.vision.page_index import DocumentIndex, line_fragments
 from kei_exp.kie.vision.protocol import BBox, BoxLink, BoxPt, PageIndex, ParsedRef, VisualLine, WordSpan
-from kei_exp.kie.vision.reply import join_field_path, parse_refs, printed_matches
+from kei_exp.kie.vision.reply import effective_ref, join_field_path, parse_refs, printed_matches
 
 _EDGES = " :;,.-()[]\"'`"
 _WS_RE = re.compile(r"\s+")
@@ -933,7 +933,7 @@ class BoxGrounder:
                 lines.append(line)
 
         def walk(value, path=(), key="", inherited=None, array=None, cell=None):
-            ref = refs.get(key) or inherited
+            ref = effective_ref(refs, key, inherited)
             if isinstance(value, list):
                 cells = ()
                 if (self.catalog and ref and 1 <= ref.page <= self.doc.num_pages and len(value) > 1
@@ -942,7 +942,7 @@ class BoxGrounder:
                     cells = _list_cells(self.doc.get_page(ref.page), ref.line_span, path[-1], value)
                 for i, item in enumerate(value):
                     child_key = join_field_path(key, i)
-                    child_ref = refs.get(child_key, ref)
+                    child_ref = effective_ref(refs, child_key, ref)
                     same_line = cells and (ref.page, ref.line_span) == (child_ref.page, child_ref.line_span)
                     walk(item, (*path, i), child_key, ref, key or "<root>", cells[i] if same_line else None)
                 return
@@ -956,7 +956,7 @@ class BoxGrounder:
                     (nested if isinstance(child, (dict, list)) else fields).append((name, child))
                 for name, child in sorted(fields, key=lambda pair: _field_specificity_rank(pair[1])):
                     child_key = join_field_path(key, name)
-                    scalar(child, (*path, name), refs.get(child_key) or ref, key or child_key, array, siblings)
+                    scalar(child, (*path, name), effective_ref(refs, child_key, ref), key or child_key, array, siblings)
             else:
                 scalar(value, path, ref, key, array, siblings, cell)
 

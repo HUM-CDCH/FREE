@@ -319,7 +319,8 @@ def _remap_refs(raw_refs, window, destinations):
     for name, ref in parse_refs(raw_refs, None, window=window).items():
         path = parse_field_path(name)
         if path and (dest := destinations.get(tuple(path))):
-            refs[format_field_path(dest)] = ref
+            key = format_field_path(dest)
+            refs[key] = replace(ref, path=key) if key != ref.path else ref
     return refs
 
 
@@ -660,6 +661,7 @@ def _validate_window(state, window, schema, task, env, premises, refused) -> _Wi
     record_nodes = schema.record_nodes
     doc_nodes = schema.document_nodes if catalog else [*record_nodes, *schema.document_nodes]
     if catalog:
+        destinations[("records",)] = ("records",)
         data = {"records": [clean(raw, record_nodes, ("records", i)) for i, raw in enumerate(env.data["records"])]}
         if doc_nodes and isinstance(env.data.get("document"), dict):
             data["document"] = clean(env.data["document"], doc_nodes, ("document",))

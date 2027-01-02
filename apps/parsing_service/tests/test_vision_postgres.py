@@ -206,6 +206,7 @@ def test_composer2_capture_policy_and_truncated_checkpoint(database, coordinatio
             # The same reply policies must survive all four transports without joining the provider payload.
             for stage, window, policy in (
                 ("continue", "p1-1:1", {"missing": [["name"]], "prior": ["a" * 64], "lineLimits": {"1": 1}}),
+                ("verification", "p1-1:1", {"missing": [], "prior": ["b" * 64], "lineLimits": {"1": 0}}),
                 ("extract", "p1-1:0:selected", {"synthesis": True}),
                 ("verification", "p1-1:0:selected", {"synthesis": True}),
             ):
@@ -221,8 +222,16 @@ def test_composer2_capture_policy_and_truncated_checkpoint(database, coordinatio
                 assert body["replyPolicy"] == policy
                 assert "replyPolicy" not in body["httpRequest"]
                 assert lease.call("finalize_input", call, captured["request"])["digest"] == captured["digest"]
-                if stage == "continue":
-                    for limits in (None, [], {}, {"1": -1}, {"1": "1"}, {"1": 1.5}, {"2": 1}, {"1": 1, "2": 0}):
+                if "prior" in policy:
+                    missing_limits = {k: v for k, v in policy.items() if k != "lineLimits"}
+                    invalid = [{**body, "replyPolicy": missing_limits}]
+                    if stage == "continue":
+                        invalid.extend([{**body, "replyPolicy": {}}, {k: v for k, v in body.items() if k != "replyPolicy"}])
+                    for bad in invalid:
+                        with pytest.raises(psycopg.errors.InvalidParameterValue, match="invalid vision line limits"):
+                            lease.call("finalize_input", call, {**captured["request"], "body": bad})
+                    for limits in (None, [], {}, {"1": -1}, {"1": True}, {"1": "1"}, {"1": 1.5},
+                                   {"1": 10000}, {"2": 1}, {"1": 1, "2": 0}):
                         bad = {**body, "replyPolicy": {**policy, "lineLimits": limits}}
                         with pytest.raises(psycopg.errors.InvalidParameterValue):
                             lease.call("finalize_input", call, {**captured["request"], "body": bad})

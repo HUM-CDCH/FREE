@@ -288,6 +288,11 @@ launcher's secret: `export FREE_SESSION_SECRET=$(cat .dev/session-secret)`.
   The migration captures the trial status of each existing batch before
   future approvals. Reapply the Studio role grants after updating a split-role
   database so it can use the new sequences.
+  The two data migrations after admission ordering use this same storage
+  hash. Keep both `extraction-runtime.vision-capture` and
+  `extraction-runtime.vision-line-limits` in the reference. The latter
+  requires offered line counts for new PDF continuations and their checks.
+  It does not rewrite saved captures.
 - `pnpm --filter db db:init` replays authored forward migrations against
   `DATABASE_URL`. It does not reset or seed data and may deliberately target a
   deployment database.

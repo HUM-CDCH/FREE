@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, readdirSync, existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
+import { migrationDirectories } from './migration-snapshots.js'
 const root=resolve(import.meta.dirname,'../migrations/app')
 const dir=resolve(root,'20261004T1159_durable_extraction')
 const read=(file:string)=>JSON.parse(readFileSync(resolve(dir,file),'utf8'))
@@ -66,15 +67,28 @@ test('the durable expansion preserves the complete public contract and advances 
   const articleReview=JSON.parse(readFileSync(resolve(root,'20261128T2041_article_review_signals/migration.json'),'utf8'))
   assert.equal(articleReview.from,attemptBound.to)
   assert.equal(articleReview.to,attemptBound.to)
-  const templateRecovery=JSON.parse(readFileSync(resolve(root,'20261231T1442_template_recovery/migration.json'),'utf8'))
-  assert.equal(templateRecovery.from,articleReview.to)
-  const ordering=JSON.parse(readFileSync(resolve(root,'20261231T1605_admission_order/migration.json'),'utf8'))
-  assert.equal(ordering.from,templateRecovery.to)
-  const vision=JSON.parse(readFileSync(resolve(root,'20270102T0757_vision_capture/migration.json'),'utf8'))
-  assert.equal(vision.from,ordering.to)
-  assert.equal(vision.to,vision.from)
-  assert.deepEqual(vision.providedInvariants,['extraction-runtime.vision-capture'])
-  assert.equal(ref.hash,vision.to)
+  // These data migrations share a storage hash. Check their actual order and
+  // invariants so a skipped predecessor cannot pass a hash-only comparison.
+  const steps = migrationDirectories(root)
+  const reviewIndex = steps.indexOf('20261128T2041_article_review_signals')
+  const next = (offset: number, name: string, previous: string, invariant?: string) => {
+    assert.equal(steps[reviewIndex + offset], name)
+    const step = JSON.parse(readFileSync(resolve(root, name, 'migration.json'), 'utf8'))
+    assert.equal(step.from, previous)
+    if (invariant) {
+      assert.equal(step.to, step.from)
+      assert.deepEqual(step.providedInvariants, [`extraction-runtime.${invariant}`])
+    }
+    return step.to as string
+  }
+  const support = next(1, '20261128T2121_review_support_check', articleReview.to, 'review-support-check')
+  const context = next(2, '20261202T0900_article_context_recovery', support, 'article-context-recovery')
+  const compatible = next(3, '20261220T1015_compatible_extraction', context, 'compatible-extraction')
+  const templateRecovery = next(4, '20261231T1442_template_recovery', compatible)
+  const ordering = next(5, '20261231T1605_admission_order', templateRecovery)
+  const vision = next(6, '20270102T0757_vision_capture', ordering, 'vision-capture')
+  const limits = next(7, '20270102T1454_vision_line_limits', vision, 'vision-line-limits')
+  assert.equal(ref.hash, limits)
   const columns=JSON.parse(readFileSync(resolve(root,'20261231T1605_admission_order/ops.json'),'utf8'))
   assert.deepEqual(columns.map(({id}: {id:string})=>id),[
     'column.extraction_runtime.finalization.finalizationOrder',

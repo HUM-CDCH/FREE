@@ -117,6 +117,9 @@ PDF reader. Resuming an earlier extraction or changing just its models
 keeps the original reader settings, including any omitted pins.
 When a start page is supplied, the reader begins with the nearest page
 window. It still reads the whole PDF and combines results in page order.
+The Results panel lists the affected pages for continuation limits,
+possible repeated items, missing fields and unconfirmed derived values.
+Warnings belong to the displayed Snapshot, including a partial reading.
 
 For Claude Code, FREE searches `~/.local/bin` and absolute directories on
 `PATH`. Windows requires the native `claude.exe` for automatic discovery.

@@ -3,7 +3,7 @@ import type { SourceCoverage } from '../shared/schemaSuggestionSource.contract'
 const count = (value: number) => value.toLocaleString('en-US')
 
 /** "1–3, 7 and 9–10": consecutive page numbers collapse into a range. */
-function pageList(pages: readonly number[]): string {
+export function pageList(pages: readonly number[]): string {
   const runs: string[] = []
   for (let index = 0; index < pages.length; ) {
     let end = index

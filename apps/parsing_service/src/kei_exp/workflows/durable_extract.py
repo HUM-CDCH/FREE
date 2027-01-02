@@ -247,6 +247,12 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
         native = body.pop("kind", None) == "native"
         http_request = body.pop("httpRequest", None)
         image_refs = body.pop("imageRefs", None)
+        # Priority belongs only on the wire, for configured vLLM chat endpoints.
+        # Apply it before hydrating PDF images. Never change the captured template.
+        if (not native and http_request is not None
+                and request["provider"].get("adapter") not in ("openai-compatible", "codex-cli", "claude-code")
+                and request["provider"].get("url") in config.PRIORITY_URLS):
+            http_request = {**http_request, "priority": priority}
         if composer == 2:
             if http_request is None:
                 raise ValueError("vision capture lacks the text-only HTTP template")
@@ -263,12 +269,7 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
             body.pop("max_whitespace",None)
             if http_request is None:
                 raise ValueError("capture lacks the exact HTTP request")
-            # Discovery streams progress; NuExtract entries stream for the transport guard. The saved request
-            # stays unchanged apart from stream and usage options, and the call's priority for a server that
-            # schedules by it (config.PRIORITY_URLS).
-            if (request["provider"].get("adapter") != "openai-compatible"
-                    and request["provider"].get("url") in config.PRIORITY_URLS):
-                http_request={**http_request,"priority":priority}
+            # Discovery streams progress. NuExtract entries stream for the transport guard.
             shown=Shown() if body["stage"]=="discovery" else None
             if body["stage"] in ("record", "document", "entry") and lease.state["selection"]["resolved"].get("fieldPreviewVersion") == 1:
                 selected = lease.state["selection"]
