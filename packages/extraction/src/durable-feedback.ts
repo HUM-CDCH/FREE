@@ -49,7 +49,8 @@ export function correctionSourceContext(document: ParsedDocument, markdown: stri
  * compatibility; reinterpreting a field deliberately changes this digest. A suggested note never reaches
  * extraction, so it counts as no note. */
 export function fieldMeaning(node: SchemaNode): string {
-  const { id: _id, name: _name, children, descriptionSource, recordIdentity: _recordIdentity, ...meaning } = node
+  // Merge rules apply to new readings and preserve the meaning of adopted edits.
+  const { id: _id, name: _name, children, descriptionSource, recordIdentity: _recordIdentity, uniqueItems: _uniqueItems, ...meaning } = node
   if(descriptionSource==='suggested') delete meaning.description
   if(children) Object.assign(meaning,{children:children.map(child=>[child.id,fieldMeaning(child)]).sort((a,b)=>Buffer.compare(Buffer.from(String(a[0])),Buffer.from(String(b[0]))))})
   return createHash('sha256').update(stableJson(meaning)).digest('hex')

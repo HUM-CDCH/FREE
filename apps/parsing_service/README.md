@@ -412,6 +412,14 @@ uv run --no-sync python -m kei_exp.kie.extract.run path/to/run schema.json --str
   can move the highlight without creating a second Catalog record.
   Article lists preserve separate occurrences across windows, including
   reprints. Instructions in a field description apply to each window.
+  For distinct whole items, set `uniqueItems: true` on the Article list.
+  Items are compared after applying any nested list rules. All fields
+  must agree. Free text ignores case and spacing after NFKC normalization.
+  Verbatim strings, dates and declared labels remain exact. The first
+  occurrence supplies the spelling and position. Its Evidence includes
+  the other occurrences, including additional printings on a full reread.
+  The option preserves adopted occurrences and existing corrections.
+  Reprocess the list explicitly to replace it. Catalog ignores this option.
   For one row per printed key across the PDF, use Catalog and mark its
   top-level key with `recordIdentity`.
 - Catalog looks for a printed cell on its identified row before considering

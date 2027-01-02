@@ -101,6 +101,12 @@ test('nested renames and presentation order preserve meaning and adapt typed obj
   assert.deepEqual(adaptedCorrection(original,renamed,[{title:'Book',included:false}]),[{work_title:'Book',selected:false}])
   assert.equal(adaptedCorrection(original,{...renamed,children:[{id:text.id,name:text.name,description:text.description,type:'number'}]},[{title:'Book',included:false}]),undefined)
 })
+test('changing Article list uniqueness retains saved correction compatibility', () => {
+  const list: SchemaNode = { id: 'list', name: 'codes', type: 'array', itemType: 'string' }
+  const unique: SchemaNode = { ...list, uniqueItems: true }
+  assert.equal(fieldMeaning(list), fieldMeaning(unique))
+  assert.deepEqual(adaptedCorrection(list, unique, ['A', 'A']), ['A', 'A'])
+})
 test('child ordering uses the same UTF-8 order as the Python planner',()=> {
   const node:SchemaNode={id:'person',name:'person',type:'object',children:[{id:'Z',name:'name',type:'string'},{id:'a',name:'age',type:'integer'}]}
   assert.equal(fieldMeaning(node),'f9283904936a43435df32890e041320ea421d6b269ae281ca876ebc11e659626')

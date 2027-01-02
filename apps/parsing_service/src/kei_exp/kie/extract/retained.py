@@ -194,13 +194,26 @@ def _remap_adopted_links(links, record, node_name, subtrees):
     return entries
 
 
-def _adopted_evidence(old, node, record, links, fresh, matched):
+def _under_unique_list(node, path):
+    for step in path:
+        if isinstance(step, int):
+            if node.get("uniqueItems"):
+                return True
+        else:
+            node = next(child for child in node["children"] if child["name"] == step)
+    return False
+
+
+def _adopted_evidence(old, node, record, links, fresh, matched, *, article=False):
     # A check of a partial Article root must see the adopted record attribution again.
     previous = [entry for entry in old.get("evidence", []) if not entry["producer"].get("partialRecord")]
     historical = _adapt_evidence(old["node"], node, previous, record)
     added = _remap_adopted_links(links, record, node["name"], fresh)
     if old["grounding"] == "provisional" and matched:
-        covered = {tuple(entry["producer"]["path"]) for entry in historical}
+        # A combined Article item can have additional printings on later pages.
+        # Keep distinct anchors on the same path and coalesce exact repeats below.
+        covered = {tuple(path) for entry in historical if (path := entry["producer"]["path"])
+                   and not (article and _under_unique_list(node, path[3:]))}
         added.extend(entry for entry in _remap_adopted_links(links, record, node["name"], matched)
                      if tuple(entry["producer"]["path"]) not in covered)
     unique = {}
@@ -723,7 +736,8 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
                         node, adapted_old, old.get("disagreement", []),
                         value, disagreement, reread=reread, pdf=pdf, fresh_subtrees=fresh, matched_subtrees=matched,
                         historical_segments=historical_segments, item_segments=reading_segments.get(node["name"]))
-                    evidence = _adopted_evidence(old, node, record, links, fresh, matched)
+                    evidence = _adopted_evidence(old, node, record, links, fresh, matched,
+                                                 article=pdf and schema.record_scope == "document")
                     if cleared:
                         evidence = [entry for entry in evidence if tuple(entry["producer"]["path"][3:]) not in cleared]
                 if conflicts:

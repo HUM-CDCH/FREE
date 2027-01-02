@@ -36,6 +36,7 @@ class Node(BaseModel):
     evidence_policy: EvidencePolicy | None = Field(default=None, alias="evidencePolicy")
     calculation: Literal["sum", "difference", "product", "ratio"] | None = None
     record_identity: Literal[True] | None = Field(default=None, alias="recordIdentity")
+    unique_items: Literal[True] | None = Field(default=None, alias="uniqueItems")
     type: Literal["verbatim-string", "string", "date", "number", "integer", "boolean", "object", "array"]
     allowed_values: list[str] | None = Field(default=None, alias="allowedValues")
     item_type: Scalar | None = Field(default=None, alias="itemType")
@@ -66,8 +67,17 @@ class Node(BaseModel):
             raise ValueError("omit recordIdentity when unset; explicit null is not allowed")
         return value
 
+    @field_validator("unique_items", mode="before")
+    @classmethod
+    def _explicit_uniqueness(cls, value):
+        if value is not True:
+            raise ValueError("uniqueItems must be true or omitted")
+        return value
+
     @model_validator(mode="after")
     def _one_shape(self) -> Self:
+        if self.unique_items and self.type != "array":
+            raise ValueError("uniqueItems is allowed only on arrays")
         if self.calculation is not None and (self.type not in ("integer", "number") or self.evidence_policy != "derived"):
             raise ValueError("calculation requires an integer or number field with evidencePolicy derived")
         if self.type in SCALAR_JSON and (self.item_type is not None or self.children is not None):

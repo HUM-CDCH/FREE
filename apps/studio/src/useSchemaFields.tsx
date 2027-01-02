@@ -53,6 +53,7 @@ function editedField(node: SchemaNode, name: string, editing: FieldEditing, allo
     ...(node.evidencePolicy && { evidencePolicy: node.evidencePolicy }),
     ...(node.calculation && (editing.type === 'integer' || editing.type === 'number') && { calculation: node.calculation }),
     ...(keepIdentity && { recordIdentity: true as const }),
+    ...(editing.type === 'array' && editing.uniqueItems && { uniqueItems: true as const }),
   }
   if (editing.type === 'object') {
     return { ...base, type: 'object', children: node.children ?? [] }
@@ -81,6 +82,7 @@ function editingOf(node: SchemaNode): FieldEditing {
     name: node.name,
     type: node.type,
     ...(node.recordIdentity ? { recordIdentity: true as const } : {}),
+    ...(node.uniqueItems ? { uniqueItems: true as const } : {}),
     itemType: node.type === 'array' ? (node.children === undefined ? node.itemType : null) : undefined,
     allowedValues: node.type === 'string' ? node.allowedValues : undefined,
   }

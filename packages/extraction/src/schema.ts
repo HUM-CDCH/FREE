@@ -17,6 +17,7 @@ type SchemaNodeBase = {
   evidencePolicy?: EvidencePolicy
   calculation?: 'sum' | 'difference' | 'product' | 'ratio'
   recordIdentity?: true
+  uniqueItems?: true
 }
 
 export type ValueSource = 'document' | 'source-filename'
@@ -45,6 +46,7 @@ const schemaNodeBaseShape = {
   evidencePolicy: z.enum(['quoted', 'derived', 'unverified']).optional(),
   calculation: z.enum(['sum', 'difference', 'product', 'ratio']).optional(),
   recordIdentity: z.literal(true).optional(),
+  uniqueItems: z.literal(true).optional(),
 }
 
 export const schemaNodeSchema: z.ZodType<SchemaNode> = z.lazy(() =>
@@ -79,7 +81,8 @@ export const schemaNodeSchema: z.ZodType<SchemaNode> = z.lazy(() =>
         children: z.array(schemaNodeSchema),
       })
       .strict(),
-  ]).refine(node => !node.calculation || ((node.type === 'number' || node.type === 'integer') && node.evidencePolicy === 'derived'),
+  ]).refine(node => !node.uniqueItems || node.type === 'array', { message: 'uniqueItems is allowed only on arrays' })
+    .refine(node => !node.calculation || ((node.type === 'number' || node.type === 'integer') && node.evidencePolicy === 'derived'),
     { message: 'calculation requires an integer or number field with evidencePolicy derived' }),
 )
 

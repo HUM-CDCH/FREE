@@ -11,6 +11,7 @@ function sameNode(left: SchemaNode, right: SchemaNode): boolean {
     left.evidencePolicy !== right.evidencePolicy ||
     left.calculation !== right.calculation ||
     left.recordIdentity !== right.recordIdentity ||
+    left.uniqueItems !== right.uniqueItems ||
     left.itemType !== right.itemType
   )
     return false

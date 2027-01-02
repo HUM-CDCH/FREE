@@ -482,17 +482,36 @@ def _json_scalar(state, value, path, pages):
 
 
 def _export_record(state, slot, nodes):
-    def export(value, path, fallback):
+    moved = {}
+
+    def export(value, path, fallback, node):
         pages = slot.pages.get(path, fallback)
         if isinstance(value, dict):
-            return {k: export(v, (*path, k), pages) for k, v in value.items()}
+            children = nodes if node is None else node.children
+            return {c.name: export(value[c.name], (*path, c.name), pages, c) for c in children}
         if isinstance(value, list):
-            items = [export(v, (*path, i), pages) for i, v in enumerate(value)]
+            unique = state.scope == "document" and node.unique_items
+            definition = node.model_dump(by_alias=True, exclude_none=True) if unique else None
+            first, items = {}, []
+            for i, raw in enumerate(value):
+                before = len(state.issues)
+                item = export(raw, (*path, i), pages, node)
+                index = len(items)
+                # Never equate different readings whose numbers turned into nulls on export.
+                if unique and len(state.issues) == before:
+                    index = first.setdefault(reading_key(item, definition), index)
+                if index == len(items):
+                    items.append(item)
+                if index != i:
+                    moved[(*path, i)] = index
             # Never shift Evidence to another occurrence by dropping one unrepresentable scalar.
             return None if any(v is None for v in items) else items
         return _json_scalar(state, value, path, pages)
 
-    return export(conform(slot.data, nodes), (), {slot.first_page})
+    record = export(conform(slot.data, nodes), (), {slot.first_page}, None)
+    if moved:
+        state.links = _remap_article_links(record, slot.data, moved, state.links)
+    return record
 
 
 def _record_anchor(reading: _WindowResult, index: int) -> tuple[int, int]:
@@ -697,6 +716,27 @@ def _merge_window(state, grounder: BoxGrounder, reading: _WindowResult):
         continues = local == 0 and task.stage == "extract" and reading.continues_prev and anchor[0] == task.pages[0]
         row = _record_target(state, schema, rec, row_links, anchor, continues=continues)
         merge(state.record_slots[row], rec, row_links, 2, row, {anchor[0]})
+
+
+def _remap_article_links(record, original, moved, links):
+    """Use original indices even when both an outer and an inner list shrink."""
+    seen, result = set(), []
+    for link in links:
+        depth = 1 if link["path"][0] == "document_values" else 2
+        path = tuple(link["path"][depth:])
+        target = [moved.get(path[:i + 1], step) if isinstance(step, int) else step for i, step in enumerate(path)]
+        changed = tuple(target) != path
+        if changed:
+            link = {**link, "path": [*link["path"][:depth], *target]}
+            kept = verify.value_at(record, target)
+            if (isinstance(kept, str) and link["support"] == "literal" and kept != verify.value_at(original, path)
+                    and not printed_matches(kept, link["text"])):
+                link["support"] = "supporting"
+        mark = tuple(link["path"]), link["page"], tuple(map(tuple, link.get("boxes_pt", ())))
+        if not changed or mark not in seen:
+            seen.add(mark)
+            result.append(link)
+    return result
 
 
 def _finalize(state: _Reading, schema: Schema) -> Done:

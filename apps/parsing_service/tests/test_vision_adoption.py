@@ -105,6 +105,51 @@ def test_pdf_reread_preserves_shared_list_multiplicity_and_only_adds_unseen_occu
     assert replaced["values"][0]["modelValue"] == ["A"]
 
 
+def test_changing_article_uniqueness_does_not_replace_adopted_occurrences_without_reprocessing():
+    unique = {**ARTICLE, "schemaNodes": [dict(ARTICLE["schemaNodes"][0], uniqueItems=True)]}
+    old = Publication(ARTICLE, ["document"]).publish([{"codes": ["A", "A"]}])
+    reread = Publication(unique, ["document"], old).publish([{"codes": ["A"]}])
+    assert not reread["values"]  # Keep the adopted row.
+    replaced = Publication(unique, ["document"], old, [old["values"][0]["id"]]).publish([{"codes": ["A"]}])
+    assert replaced["values"][0]["modelValue"] == ["A"]
+    prefix = Publication(ARTICLE, ["document"]).publish([{"codes": None}], complete=False)
+    assert prefix["values"][0]["processing"] == "unprocessed"
+    complete = Publication(unique, ["document"], prefix).publish([{"codes": None}])
+    assert complete["values"][0]["processing"] == "absent"
+
+
+def test_article_uniqueness_never_changes_catalog_adoption():
+    tree = {**CATALOG, "schemaNodes": [*CATALOG["schemaNodes"], *ARTICLE["schemaNodes"]]}
+    unique = {**tree, "schemaNodes": [*CATALOG["schemaNodes"], dict(ARTICLE["schemaNodes"][0], uniqueItems=True)]}
+    old = Publication(tree, [anchor(1)]).publish([{"code": "A", "codes": ["red", "red"]}])
+    saved = next(v for v in old["values"] if v["fieldId"] == "codes")
+    reread = Publication(unique, [anchor(1)], old).publish([{"code": "A", "codes": ["blue"]}])
+    assert all(v["id"] != saved["id"] for v in reread["values"])
+    assert saved["id"] in reread["coverage"]["historicalProposals"]
+
+
+@pytest.mark.parametrize("metadata", [False, True])
+def test_unique_article_reread_adds_the_other_printings_to_the_adopted_item(metadata):
+    node = dict(ARTICLE["schemaNodes"][0], uniqueItems=True)
+    if metadata:
+        node["valueSource"] = "document"
+    tree = {**ARTICLE, "schemaNodes": [node]}
+
+    def box(i, page):
+        link = _row_box(["codes", i], page)
+        if metadata:
+            link["path"] = ["document_values", "codes", i]
+        return link
+
+    prefix = Publication(tree, ["document"]).publish([{"codes": ["A"]}], complete=False, links=[box(0, 1)])
+    final = Publication(tree, ["document"], prefix).publish(
+        [{"codes": ["A", "B"]}], links=[box(0, 1), box(0, 9), box(1, 9)])
+    value, = final["values"]
+    assert value["modelValue"] == ["A", "B"]
+    assert sorted((e["producer"]["path"][-1], e["producer"]["page"]) for e in value["evidence"]) == [
+        (0, 1), (0, 9), (1, 9)]
+
+
 def test_rereading_a_sibling_preserves_a_disagreement_until_explicit_reprocessing():
     scopes = [anchor(1)]
     conflict = {"record": 0, "path": ["label"], "alternatives": [
