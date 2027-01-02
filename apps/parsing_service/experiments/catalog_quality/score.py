@@ -14,14 +14,15 @@ def token(value):
 
 def identity(record):
     key = record.get("record_id")
+    kind = "id"
+    if key is None:
+        # Only unnumbered rows can match the sealed, unique null-ID titles.
+        key, kind = record.get("title"), "unnumbered"
     if isinstance(key, str):
         folded = " ".join(unicodedata.normalize("NFKC", key).casefold().split())
-        return ("id", folded) if folded else None
-    if type(key) in (int, float):
+        return (kind, folded) if folded else None
+    if kind == "id" and type(key) in (int, float):
         return "number", key
-    # Only genuinely unnumbered rows can match the sealed, unique null-ID titles.
-    if key is None and record.get("title"):
-        return "unnumbered", token(record["title"])
     return None
 
 
