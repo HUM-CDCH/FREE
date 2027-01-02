@@ -4,16 +4,17 @@ import { BATCH_EXTRACTION_SELECTION_LIMIT, PILOT_BATCH_SELECTION_LIMIT } from 'e
 import { isRecord, parseSavedSchemaDefinition, strategyOf } from 'extraction/schema'
 import {
   activeSettings,
+  PDF_READER,
   articleSettingsIssues,
   articleSettingsSchema,
   canonicalArticle,
   canonicalUnified,
-  REFERENCE_ARTICLE,
   sourceBatchReading,
   UNIFIED_CATALOG_DEFAULTS,
   UNIFIED_CATALOG_DEFAULTS_VERSION,
   unifiedCatalogSettingsSchema,
 } from 'extraction/extraction-method'
+import { supportsPageInstructions } from '../../studio/shared/providerCatalog.ts'
 import { supportsDesktopArticlePins } from './article-pins.ts'
 import { validateExecutableDefinition } from './definition.ts'
 import type { LiveProgress } from './durable.ts'
@@ -62,23 +63,21 @@ const request = z.strictObject({
   methodSettings: z.unknown().optional(),
 })
 const preflightErrors = new Set([
-  'credential_rejected', 'model_not_found', 'incompatible_schema', 'context_exceeded', 'credential_missing', 'keyring_unavailable', 'provider_unavailable', 'connection_changed', 'connection_missing',
+  'credential_rejected', 'model_not_found', 'incompatible_schema', 'vision_unsupported', 'context_exceeded', 'credential_missing', 'keyring_unavailable', 'provider_unavailable', 'connection_changed', 'connection_missing',
   'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target', 'codex_unsafe_path', 'codex_platform_blocked',
   'claude_not_installed',
 ])
-function options(strategy: 'ARTICLE' | 'CATALOG', startPage?: number | null) {
-  return {
-    strategy: strategy.toLowerCase(),
-    ...activeSettings({}, strategy),
-    ...(startPage ? { start_page: startPage } : {}),
-  }
+// The connection pins already name both models. Scheduling and display settings
+// stay on the Desktop selection and never change the shared reader's request.
+function visionOptions(strategy: 'ARTICLE' | 'CATALOG') {
+  return { strategy: strategy.toLowerCase(), ...activeSettings({}, strategy) }
 }
 
 const MAX_CATALOG_STAGE_RESERVE = Math.max(
   ...Object.values(UNIFIED_CATALOG_DEFAULTS[UNIFIED_CATALOG_DEFAULTS_VERSION].reserves),
 )
 
-/** Accept current Desktop admissions, validated advanced method overrides, and historical pins (Catalog v12/v13, Article full source_spans batches, plus display-only start_page). */
+/** New requests use the PDF reader. Earlier pins are executable only on their original jobs. */
 export function supportedOptions(
   strategy: 'ARTICLE' | 'CATALOG',
   candidate: unknown,
@@ -86,6 +85,7 @@ export function supportedOptions(
 ): boolean {
   if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return false
   const record = candidate as Record<string, unknown>
+  if (Object.hasOwn(record, 'reader')) return isDeepStrictEqual(record, visionOptions(strategy))
   let normalized: Record<string, unknown> = record
   if (Object.hasOwn(record, 'start_page')) {
     const sp = record.start_page
@@ -124,6 +124,11 @@ export function supportedOptions(
     art.document_overflow === 'batches' &&
     supportsDesktopArticlePins(art)
   )
+}
+
+function checkPageTargets(fields: Target, reasoning?: Target) {
+  if (!supportsPageInstructions(fields.provider, fields.model) ||
+      (reasoning && !supportsPageInstructions(reasoning.provider, reasoning.model))) throw Error('vision_unsupported')
 }
 
 function effectiveTargetBounds(
@@ -200,86 +205,62 @@ export function buildValidatedOptions(
   startPage: number | null,
   targetBounds: { contextTokens: number; maxTokens: number },
 ): Record<string, unknown> {
+  if (existingOptions !== undefined && !supportedOptions(strategy, existingOptions)) throw Error('selection_invalid')
+  const existing = isRecord(existingOptions) ? existingOptions : undefined
+  const settings = methodSettings ?? {}
+  if (methodSettings === null || !isRecord(settings)) throw Error('selection_invalid')
+  const { start_page: _start, catalogConcurrency: _concurrency, ...pins } = settings
+  if (!existing || 'reader' in existing) {
+    if (Object.keys(pins).length && !isDeepStrictEqual(pins, activeSettings({}, strategy))) {
+      throw Error('selection_invalid')
+    }
+    return visionOptions(strategy)
+  }
+
+  // An edit to a historical selection may only change that reader's settings.
   let base: Record<string, unknown>
-  if (methodSettings === undefined) {
-    if (isRecord(existingOptions)) {
-      const { start_page: _oldSp, ...rest } = existingOptions
-      base = supportedOptions(strategy, rest) ? rest : options(strategy)
-    } else {
-      base = options(strategy)
-    }
+  if (!Object.keys(pins).length) {
+    const { start_page: _old, ...prior } = existing
+    base = prior
+  } else if (Object.keys(pins).length !== 1) {
+    throw Error('selection_invalid')
+  } else if (strategy === 'CATALOG') {
+    if (!isRecord(pins.unified)) throw Error('selection_invalid')
+    const rawUnified = pins.unified
+    const prior = unifiedCatalogSettingsSchema.parse(existing.unified)
+    const entryVersion = rawUnified.entry_version ?? prior.entry_version
+    const parsed = unifiedCatalogSettingsSchema.safeParse({
+      ...rawUnified,
+      entry_version: entryVersion,
+      document_links: entryVersion === prior.entry_version
+        ? prior.document_links : entryVersion === 13 ? 'lexical' : undefined,
+    })
+    if (!parsed.success) throw Error('selection_invalid')
+    const nextCanonical = canonicalUnified(parsed.data)
+    base = { strategy: 'catalog', unified: isDeepStrictEqual(nextCanonical, canonicalUnified(prior))
+      ? structuredClone(existing.unified) : nextCanonical }
   } else {
-    if (!isRecord(methodSettings)) throw Error('selection_invalid')
-    const hasStrategyKey = Object.hasOwn(methodSettings, 'unified') || Object.hasOwn(methodSettings, 'article')
-    if (!hasStrategyKey) {
-      // Allow lightweight callers that only supply local start_page / catalogConcurrency in method.settings.
-      const unknownKeys = Object.keys(methodSettings).filter(
-        k => k !== 'start_page' && k !== 'catalogConcurrency',
-      )
-      if (unknownKeys.length > 0) throw Error('selection_invalid')
-      if (isRecord(existingOptions)) {
-        const { start_page: _oldSp, ...rest } = existingOptions
-        base = supportedOptions(strategy, rest) ? rest : options(strategy)
-      } else {
-        base = options(strategy)
-      }
-    } else if (strategy === 'CATALOG') {
-      if (!isRecord(methodSettings.unified)) throw Error('selection_invalid')
-      const rawUnified = methodSettings.unified
-      const prevUnified =
-        isRecord(existingOptions) && isRecord(existingOptions.unified) ? existingOptions.unified : null
-      const prevEntryVersion =
-        prevUnified && typeof prevUnified.entry_version === 'number' ? prevUnified.entry_version : undefined
-      const entryVersion = rawUnified.entry_version ?? prevEntryVersion ?? 13
-      const parsed = unifiedCatalogSettingsSchema.safeParse({
-        ...rawUnified,
-        entry_version: entryVersion,
-        document_links: prevUnified && entryVersion === prevEntryVersion
-          ? prevUnified.document_links : entryVersion === 13 ? 'lexical' : undefined,
-      })
-      if (!parsed.success) throw Error('selection_invalid')
-      const nextCanonical = canonicalUnified(parsed.data)
-      const prevParsed = prevUnified ? unifiedCatalogSettingsSchema.safeParse(prevUnified) : null
-      if (prevUnified && prevParsed?.success && isDeepStrictEqual(nextCanonical, canonicalUnified(prevParsed.data))) {
-        base = { strategy: 'catalog', unified: structuredClone(prevUnified) }
-      } else {
-        base = { strategy: 'catalog', unified: nextCanonical }
-      }
-    } else {
-      if (!isRecord(methodSettings.article)) throw Error('selection_invalid')
-      const parsed = articleSettingsSchema.safeParse(methodSettings.article)
-      if (!parsed.success || articleSettingsIssues(parsed.data).length > 0 || !supportsDesktopArticlePins(parsed.data)) {
-        throw Error('selection_invalid')
-      }
-      const art = parsed.data
-      const reading = art.reading ?? sourceBatchReading(art)
-      const nextOverflow = art.document_overflow ?? 'batches'
-      // Preserve omitted defaults and execution pins on unchanged selections. The exact
-      // representation is part of the v2/v3 replay binding, even on reasoning-only edits.
-      const prevArticle =
-        isRecord(existingOptions) && isRecord(existingOptions.article) ? existingOptions.article : null
-      const prevParsed = prevArticle ? articleSettingsSchema.safeParse(prevArticle) : null
-      const prior = prevParsed?.success ? prevParsed.data : null
-      const sameReader = prior && (prior.reading ?? sourceBatchReading(prior)) === reading &&
-        (prior.document_overflow ?? 'batches') === nextOverflow
-      // The editor can submit today's defaults even for a sparse historical selection.
-      // Only a new reader gets today's pins.
-      const pins = sameReader ? prior : REFERENCE_ARTICLE
-      const nextCanonical = canonicalArticle({
-        ...art,
-        reading,
-        document_overflow: nextOverflow,
-        batches_version: pins.batches_version,
-        row_blocks: pins.row_blocks,
-        object_batches: pins.object_batches,
-      })
-      const prevCanonical = prior && canonicalArticle(prior)
-      if (prevArticle && prevCanonical && isDeepStrictEqual(nextCanonical, prevCanonical)) {
-        base = { strategy: 'article', article: structuredClone(prevArticle) }
-      } else {
-        base = { strategy: 'article', article: nextCanonical }
-      }
+    if (!isRecord(pins.article)) throw Error('selection_invalid')
+    const parsed = articleSettingsSchema.safeParse(pins.article)
+    if (!parsed.success || articleSettingsIssues(parsed.data).length > 0 || !supportsDesktopArticlePins(parsed.data)) {
+      throw Error('selection_invalid')
     }
+    const art = parsed.data
+    const reading = art.reading ?? sourceBatchReading(art)
+    const nextOverflow = art.document_overflow ?? 'batches'
+    // Preserve omitted defaults and execution pins on unchanged selections. The exact
+    // representation is part of the v2/v3 replay binding, even on reasoning-only edits.
+    const prior = articleSettingsSchema.parse(existing.article)
+    const nextCanonical = canonicalArticle({
+      ...art,
+      reading,
+      document_overflow: nextOverflow,
+      batches_version: prior.batches_version,
+      row_blocks: prior.row_blocks,
+      object_batches: prior.object_batches,
+    })
+    base = { strategy: 'article', article: isDeepStrictEqual(nextCanonical, canonicalArticle(prior))
+      ? structuredClone(existing.article) : nextCanonical }
   }
   const finalOptions: Record<string, unknown> = {
     ...base,
@@ -472,14 +453,9 @@ export class Engine {
     const batchId = mode === 'batch' || mode === 'sample' ? randomUUID() : undefined
     const startPage = checked.data.startPage ?? null
     const bounds = effectiveTargetBounds(target, distinctReasoning)
-    const batchOptions =
-      checked.data.methodSettings !== undefined
-        ? buildValidatedOptions(strategy, undefined, checked.data.methodSettings, startPage, bounds)
-        : options(strategy, startPage)
+    checkPageTargets(target, distinctReasoning)
+    const batchOptions = buildValidatedOptions(strategy, undefined, checked.data.methodSettings, startPage, bounds)
     const batchConcurrency = strategy === 'CATALOG' ? checked.data.catalogConcurrency : 1
-    // Always stamp replayKeyVersion 3 on all new selections (shared and dual) so switching
-    // between shared and distinct role targets never invalidates the untouched role (P4-16).
-    const replayKeyVersion = 3
     const inputs = sourceIds.map(sourceRevisionId => {
       const source = current.get(sourceRevisionId)
       if (!source) throw Error('source_missing')
@@ -491,7 +467,7 @@ export class Engine {
         ...(distinctReasoning ? { reasoningTarget: distinctReasoning } : {}),
         model: target.model, options: batchOptions, strategy,
         catalogConcurrency: batchConcurrency, mode, requestDigest: digest,
-        replayKeyVersion,
+        replayKeyVersion: 4,
         ...(startPage !== null ? { startPage } : {}),
         ...(batchId && { batchId }),
       }
@@ -581,8 +557,9 @@ export class Engine {
       input.reasoningTarget && !isDeepStrictEqual(input.reasoningTarget, input.target)
         ? input.reasoningTarget
         : undefined
+    checkPageTargets(input.target, distinctReasoning)
     const mode = input.trial ? 'sample' : 'batch'
-    const replayKeyVersion = 3
+    if (!isDeepStrictEqual(input.options, visionOptions(input.strategy))) throw Error('selection_invalid')
     const jobs = this.q.write(() => {
       const placeholders = input.members.map(() => '?').join(',')
       const busy = this.q.db
@@ -613,7 +590,7 @@ export class Engine {
           catalogConcurrency: input.catalogConcurrency,
           mode,
           requestDigest: input.selectionDigest,
-          replayKeyVersion,
+          replayKeyVersion: 4,
           batchId: input.batchId,
           ...(input.startPage !== null ? { startPage: input.startPage } : {}),
         })
@@ -693,6 +670,7 @@ export class Engine {
       nextReasoningRaw && nextFields && !isDeepStrictEqual(nextReasoningRaw, nextFields)
         ? nextReasoningRaw
         : undefined
+    if (existing.inputs.replayKeyVersion === 4 && nextFields) checkPageTargets(nextFields, distinctReasoning)
     const hasReplacement = Boolean(replacement.data || reasoningReplacement.data)
     const cleanRestart = opts?.cleanRestart === true
     const resumeOpts =
@@ -720,7 +698,7 @@ export class Engine {
         target: nextFields,
         model: nextFields.model,
         selectionId: randomUUID(),
-        replayKeyVersion: 3,
+        replayKeyVersion: existing.inputs.replayKeyVersion === 4 ? 4 : 3,
       } as typeof existing.inputs
       if (distinctReasoning) nextInputs.reasoningTarget = distinctReasoning
       else delete nextInputs.reasoningTarget
@@ -888,6 +866,7 @@ export class Engine {
       nextStartPage,
       effectiveTargetBounds(effectiveTarget, distinctReasoning),
     )
+    if (nextOptions.reader === PDF_READER) checkPageTargets(effectiveTarget, distinctReasoning)
     const nextInputs = {
       ...existing.inputs,
       schemaRevisionId: revision.id,
@@ -897,8 +876,7 @@ export class Engine {
       model: effectiveTarget.model,
       options: nextOptions,
       catalogConcurrency: nextConcurrency,
-      // Always retain replayKeyVersion 3 across all Change inputs edits (P4-9, P4-16).
-      replayKeyVersion: 3,
+      replayKeyVersion: nextOptions.reader === PDF_READER ? 4 : 3,
       ...(nextStartPage !== null ? { startPage: nextStartPage } : {}),
     } as typeof existing.inputs
     if (distinctReasoning) nextInputs.reasoningTarget = distinctReasoning
@@ -973,8 +951,10 @@ export class Engine {
       if (source.generation !== inputs.generation || source.sha256 !== inputs.sourceSha256 ||
           source.digest !== inputs.sourceDigest || source.projectId !== inputs.projectId ||
           schema.projectId !== inputs.projectId || !isDeepStrictEqual(currentSchema, inputs.schema) ||
+          (inputs.replayKeyVersion === 4) !== (isRecord(inputs.options) && inputs.options.reader === PDF_READER) ||
           !currentSchema.recordScope || !supportedOptions(strategyOf(currentSchema.recordScope), inputs.options, pinBounds)) return
       error = 'provider_unavailable'
+      if (inputs.replayKeyVersion === 4 && targetPin) checkPageTargets(targetPin, reasoningPin)
       if (admissionPin?.invalidated) {
         throw Error('connection_changed')
       }

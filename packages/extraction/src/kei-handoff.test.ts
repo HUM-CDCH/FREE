@@ -147,6 +147,15 @@ test('kei-not-ready errors are a missing table or schema, a starting or restarti
   )
 })
 
+test('a wall clock jump leaves the poll window and absolute cancellation check independent', async t => {
+  let wall = 10_000
+  t.mock.method(Date, 'now', () => (wall += 60_000))
+  const job = fakeClient([{status:'PENDING'}, {status:'CANCELLED', deadlineEpochMS:50_000}])
+  const poller = handoff.createKeiHandoff(job.client, {pollWindowMs:1_000, pollIntervalMs:1})
+  assert.deepEqual(await poller.poll('kei-convert:x'), {state:'CANCELLED', deadlinePassed:true})
+  assert.equal(job.calls.list, 2)
+})
+
 test('a poll reads the child until it is terminal or its window ends, and a cancel touches only a live child', async () => {
   const output = fixture('convert.output.ok')
   const finishing = fakeClient([{ status: 'PENDING' }, { status: 'PENDING' }, { status: 'SUCCESS', output }])

@@ -1,29 +1,36 @@
 # Extraction stages and controlled experiments
 
-Production runs `extractDurableV1`: its planner reads one verified canonical
-generation, checks pinned strategy settings and calls `run.dispatch` to assemble
-evidence-bearing values. Each model call is captured and checkpointed separately,
-and retained snapshots are published through restricted coordination routines.
-The experiment runner calls the same strategy implementations through
-`kei_exp.kie.extract.run.extract`, retaining its result payload locally.
+New Extractions follow [ADR 0050](../../../docs/adr/0050-vision-first-extraction-and-box-evidence.md).
+`extractDurableV1` verifies the source pin and passes the PDF to
+`run.dispatch`. The two strategies use the same reader. Each paid response has
+its own checkpoint. The coordination routines publish retained Snapshots.
+The [Catalog benchmark](../experiments/catalog_quality/README.md) runs the
+reader on synthetic PDFs offline or against a loopback model server.
 
 ```mermaid
 flowchart LR
-  C[Verified canonical passages] --> R{Strategy}
-  R --> A[Article: one document root per value context]
-  R --> G[Catalog: unified record discovery]
-  A --> V[Record values]
-  G --> V
-  V --> Q[Grounding and proposals]
-  Q --> O[Artifact: values, evidence, issues, costs]
+  P[Verified PDF] --> I[Page images and numbered lines]
+  I --> R[Independent readings]
+  R --> V[Validate values and references]
+  V --> G[Locate printed words]
+  G --> M[Merge in page order]
+  M --> O[Values, Evidence, disagreements and coverage]
 ```
 
 ## Ownership
 
+Modules below are relative to `kie/extract/` unless prefixed with `kie/`.
+The historical text readers and experimental controls are retained for
+replay and controlled comparisons.
+
 | Module | Responsibility |
 | --- | --- |
 | `kie/passages.py` | Verify canonical files and expose stable passages/tables; outside `kie/extract/`. |
-| `run.py` | Load the evidence, check its generation and hand it to the implementation the options choose; the strategies share one call shape. Place the result's value marks (`value_mark.py`) and return the assembled result. |
+| `run.py` | Check the pinned source and select the PDF reader or a historical method. |
+| `kie/vision/projection.py` and `page_index.py` | Project indexed words into canonical pages, check ink, render pages and dispatch local scan OCR. |
+| `kie/vision/engine.py` | Plan, continue, budget and merge independent readings. |
+| `kie/vision/prompt.py`, `reply.py` and `verify.py` | Build requests, validate replies and check derived values against independent readings. |
+| `kie/vision/ground.py` | Select literal word boxes, supporting Evidence or a page-only reference. |
 | `rendering.py` | Expose block types and table cell spans to the model while retaining exact canonical text. |
 | `spans.py` | Offer exact generation-scoped source ranges and intact canonical cells for compact grounding decisions. |
 | `routing.py` | Map assembled values to their actual reply occurrences and order whole verification units with exhaustive unresolved fallback. |
@@ -34,16 +41,16 @@ flowchart LR
 | `assembly.py` | Article's document values over contexts, policy, scheduling and routing of fixed record values through `grounding.technique` (shared with grounding-only experiments), and the version 1 artifact with its fingerprint and prompt version. |
 | `stages.py` | Article's value prompts (guardrail, schema instruction), the document and record value requests and their conformance, value helpers, and the record merge. |
 | `schema.py` | The extraction schema as Studio's editor writes it: the strict reply schema, the field notes a prompt lists, `conform`, and evidence-policy resolution. |
-| `calls.py` | Extraction call execution: `complete` routes a finished request to its role's model, admits it against the served context when counted, invokes the adapter, reads the reply and records every attempt as a `Call`. The only way an extraction stage reaches a model. |
+| `calls.py` | Historical text calls route through `complete`, including budget checks, model execution and attempts. PDF calls use `complete_vision` on the durable planner or a direct multimodal adapter. |
 | `llm.py` | The protocol adapters `OpenAIChat` and `NuExtractChat` (request construction, the one explicit unsupported-format fallback, the HTTP call) and `parse_json`. |
 | `gliformer.py` | Native GLiFormer fields over discovered entries, with no chat emulation or value repair. |
 | `models.py` | The deployment's extraction models, their permitted roles and defaults, a run's choice, and `ROLE`/`Router`: which role and chat serve each stage. |
 | `tokens.py` | Count requests via the serving endpoint or the pinned conservative policy for compatible HTTP and CLI providers. |
 | `grounding.py` | Ground Article values in their passages. The `semantic`, `quoted`, `spans` and `off` techniques share one call shape; `technique` maps `article.grounding` (omitted: `semantic`) to one, and `assembly.py` calls it without knowing which. |
 | `acceptance.py` | Type Catalog values to their fields. |
-| `value_mark.py` | Place a linked value's printing on the run's own `input.pdf` (ADR 0031): pdfium's characters under the anchor's box, matched only where the value and its surroundings print once, one box per printed line; on a block the OCR model read, only where the rendered page image confirms its text layer. The one read of the PDF in extraction. |
-| `scan_mark.py` | Locate printed words on scanned blocks using Tesseract TSV word boxes for placement only, never canonical text. |
-| `desktop_tesseract.py` / `desktop_tesseract.json` | Desktop-only verified opt-in Tesseract 5 (`tesserocr` wheel + pinned `tessdata_fast` digests) and trusted system Tesseract 5 lookup for `scan_mark.py`. |
+| `value_mark.py` | Place historical text selections on printed PDF words and check embedded layers against visible ink (ADR 0031). |
+| `scan_mark.py` | Align historical text blocks to measured words on the crop, without changing canonical text. |
+| `kie/local_ocr.py` and `kie/vision/rapid.py` | Verify and run RapidOCR offline for both pages and crops. Desktop uses the model archive pinned by `kie/vision/desktop_rapidocr.json`. |
 | `streamed_fields.py` | Project partial JSON chunks from streamed Article and Catalog field calls into read-only completed-field previews (re-exported by `workflows/streamed_fields.py` for DBOS workers). |
 | `locate.py` | Locate a quoted value in a block's own text as raw code-point spans, matching on a normalised view that maps back to raw offsets. |
 | `windows.py` | Partition Catalog source Units into counted windows with optional overlap. |
@@ -51,13 +58,13 @@ flowchart LR
 | `unified.py` | The unified Catalog, result version 3: per-stage budgets resolved from the served context, record discovery, then each entry's extraction, an independent reading of each value inherited from a heading, and arbitration. |
 | `discovery.py` | The unified Catalog's source units, counted windows and record discovery with its source ledger. |
 | `durable.py` | Plan and capture calls for every method: planning runs the algorithms against committed call outputs, and an unexecuted request yields to the durable workflow instead of reaching a provider. |
-| `captured_provider.py` | Send a captured request's saved HTTP body without recomposition. |
+| `captured_provider.py` | Send the saved request. For PDF calls verify the rendered images against captured descriptors before hydration. |
 | `retained.py` | Bind validated stage values to stable record and field identities and publish retained snapshots. |
 | `experiments/extraction/` | Register inputs/comparisons, capture and resume calls, and analyze completed cells. |
 
 These are ordinary Python functions. There is no plugin graph or separate
 service per stage. Strategy differences reflect source structure: an Article is
-one document-level object read across the whole source; Catalog entries own
+one document-level object read across the whole source; historical Unified entries own
 disjoint source spans (which may be non-contiguous fragments separated by
 intervening records, withheld passages, or historically masked intervals).
 
@@ -84,13 +91,19 @@ method; later calls never substitute a newer revision for those producing inputs
 | --- | --- |
 | Pinned selection and dispatch | Studio's [`initializeDurableExtraction`](../../../packages/extraction/src/durable-repository.ts) stores the immutable executable schema, method and source pins. Its reconciler dispatches `extractDurableV1` with only protocol, Extraction ID and attempt ID; the worker reads the selection through restricted [`coordination`](../src/kei_exp/workflows/coordination.py) routines. |
 | Effective inputs | [`effective` / `plan_next`](../src/kei_exp/workflows/durable_extract.py) validates `run.ExtractRequest`, resolves and saves effective model routes, options and protocol versions for that selection, then reuses those captured inputs on recovery. An unservable model choice  is refused before a new provider call. |
-| Canonical input | `plan_next` loads verified canonical `Evidence`/`Passage`s with [`passages.load`](../src/kei_exp/kie/passages.py) and refuses a generation different from the source pin. [`run.dispatch`](../src/kei_exp/kie/extract/run.py) chooses Article or unified Catalog from the pinned strategy. |
+| Pinned input | `plan_next` verifies the original PDF for the PDF reader. For historical methods it loads canonical `Evidence`/`Passage`s with [`passages.load`](../src/kei_exp/kie/passages.py) and refuses a generation different from the source pin. [`run.dispatch`](../src/kei_exp/kie/extract/run.py) selects the reader by its pin. |
 | Captured calls | [`CapturePlanner`](../src/kei_exp/kie/extract/durable.py) reserves exact model requests and correction context before execution. [`extractionCallV1` / `invoke_capture`](../src/kei_exp/workflows/durable_extract.py) durably saves each response before acknowledgement. Recovery and unchanged-input Retry reuse committed successful outputs; failed responses remain attempt-specific history. |
-| Result assembly | [`assembly.artifact`](../src/kei_exp/kie/extract/assembly.py) and [`unified.extract`](../src/kei_exp/kie/extract/unified.py) assemble the Article version-1 and Catalog version-3 internal results, including values, Evidence and diagnostics. Unified execution/discovery records and entry work are assembled in memory; deleted stage files are not checkpoints. |
+| Result assembly | [`run_vision`](../src/kei_exp/kie/vision/engine.py) merges grounded PDF readings. For text pins [`assembly.artifact`](../src/kei_exp/kie/extract/assembly.py) and [`unified.extract`](../src/kei_exp/kie/extract/unified.py) assemble the Article version-1 and Catalog version-3 internal results, including values, Evidence and diagnostics. Unified execution/discovery records and entry work are assembled in memory; deleted stage files are not checkpoints. |
 | Retained publication | [`retained.publish_values` / `publish_final`](../src/kei_exp/kie/extract/retained.py) bind stage values to stable record and field identities and retain producing selections and producer Evidence. PostgreSQL's `publish_snapshot` checks the values against the producing schema. [`publish_result`](../src/kei_exp/workflows/durable_extract.py) completes publication before the attempt's acknowledgement. Nothing publishes an extraction result beside a parse run. |
 | Studio read and review | The [`durable repository`](../../../packages/extraction/src/durable-repository.ts) reads fixed snapshots and numbered correction versions. [`kei-evidence`](../../../packages/extraction/src/kei-evidence.ts) projects producer Evidence against the pinned Source Representation; corrections and finalization use the durable routes. No legacy workflow or HTTP artifact reader participates. |
 
 ### Model calls
+
+The PDF reader uses `extract` and `continue` for fields. Requests with stage
+`verification` use the reasoning role without Project examples. See
+[`CapturePlanner.complete_vision`](../src/kei_exp/kie/extract/durable.py).
+
+### Historical text calls
 
 Each row is one call purpose: the stage label its `Call` records, the role
 [`models.ROLE`](../src/kei_exp/kie/extract/models.py) assigns it, who prepares
@@ -123,8 +136,7 @@ calls use [`calls.structure`](../src/kei_exp/kie/extract/calls.py)):
 
 1. `models.Router.for_stage` picks the chat serving the stage's role. The
    run's routes come from `models.chats_for`: the run's `options.models` over
-   the deployment's defaults (NuExtract fills fields when the deployment
-   configures it; the instruction model reasons).
+   the pinned defaults of that text method. New PDF calls default to the instruction model for both roles.
 2. With a counter, the request is counted; one that does not fit its output
    allowance in the served context is a failed `Call` and is never sent.
 3. The adapter in [`llm.py`](../src/kei_exp/kie/extract/llm.py) builds and

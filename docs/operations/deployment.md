@@ -66,20 +66,26 @@ and extraction, beside Studio and the one PostgreSQL server both use.
 
 The launcher probes Docker GPU access (`FREE_GPU=auto`) and adds
 `compose.gpu.yaml` when it succeeds; `FREE_GPU=off` and `FREE_GPU=required`
-work as in the [README](../../README.md#run). Scanned PDFs and extraction
-require the GPU model servers; without them an operator can point
-`KEI_EXTRACT_URL` at another OpenAI-compatible vLLM endpoint. The worker's
-document-layout processing runs on CPU so it does not compete with the model
-servers for GPU memory.
+work as in the [README](../../README.md#run). Ordinary PDF imports use
+PDFium and a local CPU word index, including on scans. RapidOCR and its
+PP-OCRv6 small weights are included in the Parsing Service image. The build
+checks the packaged digests with networking disabled. One OCR subprocess
+per worker process runs at a time. Allow additional host memory for it.
+Leave `FREE_SCAN_MARKS` unset to use RapidOCR for page indexing and for
+locating words in historical text blocks. Only `1`, `on`, `true` or `yes` enable it explicitly.
+All other values, including `0` and an empty string, disable both.
+Missing word positions can leave a value
+without a precise highlight. Extraction requires image input. With the GPU
+overlay off, choose a reachable multimodal server or a supported CLI provider.
 
 The first build installs the Python environment (about 6 GiB, plus build
 caches and image layers). The first GPU start downloads the selected OCR weights (Surya by default),
 `KEI_NUEXTRACT_MODEL` (default `numind/NuExtract3-FP8`, about 7 GB) and
 `KEI_EXTRACT_MODEL` (default `Qwen/Qwen3.8-27B-FP8`, about 31 GB) into the
 shared Hugging Face cache, which persists in a named volume. Allow enough disk
-space, network access, and startup time for these downloads. With or without a
-GPU, the first native conversion and the first default scan layout together
-use about 0.8 GB of Docling weights in the Hugging Face cache, plus another
+space, network access and startup time for these downloads. Advanced
+Docling conversions may also need about 0.8 GB of model weights in the
+Hugging Face cache, plus another
 0.8 GB for the worker's local copy on the same volume. Later conversions use
 that copy offline. Each Docling release used by the worker keeps its own copy,
 so budget another 0.8 GB per release for those models, even if the weights are
@@ -185,8 +191,13 @@ FREE_ENTRA_CLIENT_CERT_THUMBPRINT=<sha256-certificate-thumbprint>
   limits; leave it unset to offer neither. Log the CLIs in as the
   [README](../../README.md#models) shows; in production Claude Code's
   `CLAUDE_CODE_OAUTH_TOKEN` goes in `.env`.
-- Catalog uses the unified method for every single and batch Extraction. There is no deployment gate or recipe
-  selector. This decision does not claim held-out accuracy.
+- New single and batch Extractions pin the [PDF reader](../adr/0050-vision-first-extraction-and-box-evidence.md).
+  Roll out the Studio and Parsing Service versions together after the
+  vision capture migration. Keep historical providers available until
+  their pending Extractions have drained. A model change cannot switch
+  a selection between PDF and historical text readers. When upgrading an
+  existing text-only instruction server, recreate it with image support
+  before admitting PDF calls. An app-only release leaves it unchanged.
   The legacy-retirement migration (`20261116T0040`) **deletes** every Extraction whose requested settings or any
   selection pins the generic or recipe Catalog, a Unified Catalog defaults other than 11, or the retired verification
   switch, together with sampled and pre-durable Extractions and every Batch Extraction with such a pin and its
@@ -223,17 +234,17 @@ To use a deployment-owned compatible server without `/tokenize`, set `FREE_GPU=o
 `KEI_EXTRACT_PROVIDER=openai-compatible`, `KEI_EXTRACT_MODEL`, `KEI_EXTRACT_CONTEXT_TOKENS`
 and `KEI_EXTRACT_URL` in the deployment environment. Use the complete Chat Completions
 URL without credentials. Authentication stays at the gateway. The launcher applies
-`compose.openai-compatible.yaml` to both parsing processes. Scans require a separate OCR
-server. See [budget and usage requirements](../../apps/parsing_service/README.md#openai-compatible-extraction).
+`compose.openai-compatible.yaml` to both parsing processes. Use a model
+that accepts multiple images and reports token usage. See the
+[budget and usage requirements](../../apps/parsing_service/README.md#openai-compatible-extraction).
 
 ### GPU and DGX Spark
 
 The GPU overlay runs each model in its own vLLM server, separately from the
-Python worker. The worker reaches `http://ocr_model:8000/v1/chat/completions`;
-extraction reaches `http://nuextract_model:8000/v1/chat/completions` for field
-values and `http://extraction_model:8000/v1/chat/completions` for its reasoning
-calls. A run may choose the instruction model for field values too. No model
-endpoint is published to the LAN. The servers start one after another, since
+Python worker. The default PDF reader uses the instruction server
+`extraction_model` for both roles. Advanced transcription can use
+`ocr_model`. Historical selections may still require `nuextract_model`.
+No model endpoint is published to the LAN. The servers start one after another, since
 each profiles the GPU's free memory when it starts.
 
 `VLLM_IMAGE` selects the image of the GPU overlay's OCR, NuExtract and
@@ -288,7 +299,9 @@ same value sets the parsing processes' `SURYA_INFERENCE_PARALLEL`, so Surya
 sends no more requests at once than the server runs; otherwise a book's queued
 requests would sit ahead of a small document's. `EXTRACT_MAX_MODEL_LEN`
 (default 32,768 tokens) and `EXTRACT_KV_CACHE_BYTES` (default 8G) size the
-extraction server; it loads the text model only. `KEI_NUEXTRACT_MODEL`
+extraction server. It must load the image encoder and accept up to
+four images per prompt. Verify capacity with a multi-page request after
+changing models or hardware. `KEI_NUEXTRACT_MODEL`
 (default `numind/NuExtract3-FP8`), `NUEXTRACT_MAX_MODEL_LEN` and
 `NUEXTRACT_KV_CACHE_BYTES` (default 4G) do the same for the NuExtract server.
 Each server loads a fixed Hugging Face commit of its model and runs no code
@@ -298,12 +311,11 @@ default to the commits of the default models: set the matching commit whenever
 you change `KEI_EXTRACT_MODEL` or `KEI_NUEXTRACT_MODEL`, since a commit of
 another repository does not exist and the server does not start.
 `NUEXTRACT_MAX_NUM_SEQS` (default 4) sets how many requests the NuExtract
-server runs at once and, as the worker's `KEI_CATALOG_CHUNKS`, how many model
-calls a recipe or unified Catalog Extraction makes at once. Its reasoning
-calls, unified discovery among them, go to the extraction server, which runs 4
-at once (2 under `compose.qwen4.yaml`), so a larger value queues them there. Keep it at 64 or below: a larger
-value stops the worker at boot, and its restart policy then restarts it in a
-loop. Leave room
+server runs at once. The base GPU profile shares this number with the
+worker's per-role limit `KEI_CATALOG_CHUNKS` for both Article and Catalog.
+The instruction server runs four requests at once (two in
+`compose.qwen4.yaml`). Higher limits can queue work. The worker refuses
+values outside 1 to 64 at startup. Leave room
 for every server's weights, the document-layout process, and the operating
 system; on DGX Spark, system memory is shared with the GPU.
 
@@ -336,8 +348,8 @@ do not apply under it. It remains the tracked rollback from `compose.qwen4.yaml`
 `compose.nvfp4.yaml`, replaces the instruction model with
 `Qwen/Qwen4-35B-A3B-FP8`, a mixture of experts with about 3B active
 parameters, under the same service name. This is the DGX Spark deployment's
-reasoning server. It runs its own image, `vllm/vllm-openai:qwen4` pinned by
-digest, with vLLM's Rust frontend (`VLLM_USE_RUST_FRONTEND=1`), FP8 KV cache,
+instruction server. It runs its own image, `vllm/vllm-openai:qwen4` pinned by
+digest, with vLLM's Python frontend (`VLLM_USE_RUST_FRONTEND=0`), FP8 KV cache,
 multi-token prediction with three speculative tokens, at most 2 sequences at
 once and 0.62 of GPU memory. It parses OpenAI-compatible tool calls and
 reasoning with vLLM's `qwen4` parsers, as the Pi coding agent needs; thinking
@@ -422,13 +434,14 @@ by the Pi coding agent and of NuExtract.
 To restore Surya, finish pending conversions, remove the Granite overlay or
 unset the launcher's OCR model choice, restore the previous OCR revision and
 recreate the OCR server, parsing API, worker and Studio. Switching models does
-not rewrite earlier results. The Docling library version is also part of the
-parse fingerprint, including for native documents.
+not rewrite earlier results. Advanced transcription includes the Docling
+library version in the recipe. Ordinary PDF imports have a separate page
+index recipe.
 
-`FREE_GPU=off` starts no model servers. To use an external OCR service with
-this mode, a deployment overlay must provide a reachable `KEI_VLLM_URL` to
-both parsing processes or make the service reachable as `ocr_model` on the
-application network. The base Compose file fixes that address internally.
+`FREE_GPU=off` starts no model servers. For advanced transcription that
+requires an OCR server, expose the service as `ocr_model` on the application
+network or set `KEI_VLLM_URL` for both parsing processes in an overlay.
+The base Compose file uses the internal address.
 
 ### Sharing model servers between stacks
 
@@ -466,11 +479,12 @@ offers only read-only connections:
   Suggestion and Interaction work before any route is saved. Set
   `KEI_EXTRACT_MODEL` in `.env` to the Hugging Face repo id the extraction
   server loads.
-- `FREE_DEPLOYMENT_CLI_PROVIDERS` adds the CLI providers (above).
+- `FREE_DEPLOYMENT_CLI_PROVIDERS` adds the CLI providers (above). Select
+  models with image input for extraction. Codex models must also offer low
+  reasoning effort.
 
-`KEI_OCR_MODEL` (default `surya`) is the OCR model a parse uses when its owner
-chose none; the Parsing Service's listing and its conversions read the same
-value.
+`KEI_OCR_MODEL` (default `surya`) is the remote OCR default for advanced
+transcription. The local page index is independent of that choice.
 
 The worker assesses every completed Article and Catalog snapshot with two local
 CPU models read from the `parsing-models` volume: multilingual E5 and, for
@@ -534,7 +548,9 @@ A parse of PDF bytes the Parsing Service already converted with the same
 effective settings reuses the earlier result instead of running OCR again; the
 match is on the fingerprint of the parse's recipe: its settings, library
 versions and text rules ([service contract](../../apps/parsing_service/README.md)).
-The recipe does not discover the OCR server's image digest or model weight
+The page index recipe includes the versions of the PDF, image, RapidOCR
+and ONNX libraries, its text rules, the OCR switch and `KEI_OCR_REVISION`.
+Advanced transcription cannot discover the OCR server's image digest or model weight
 revision automatically. The GPU default is defined in `compose.gpu.yaml`
 ([GPU deployment](#gpu-and-dgx-spark)); `VLLM_IMAGE` and deployment overlays can
 override it. A configured tag, a cached image and a running container can
@@ -703,7 +719,9 @@ worker export their model-call traces to it (`http://phoenix:6006/v1/traces`).
 Nothing depends on the collector: stopping it loses new spans but never stops
 inference. Phoenix restarts with Docker and keeps its traces in `phoenix-data`.
 
-Content capture is off by default. To record content, set `FREE_TRACE_CAPTURE`
+PDF extraction spans record model, token and status metadata only.
+No setting enables prompts, images, replies or parsed results in these spans.
+Content capture for text calls is off by default. Set `FREE_TRACE_CAPTURE`
 in `.env` and redeploy: `prompts,responses` records LLM input and raw output,
 and `parsed` adds FREE's interpreted output. For a single deployment, the
 process environment takes precedence over `.env`

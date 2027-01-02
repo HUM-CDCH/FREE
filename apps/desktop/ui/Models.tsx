@@ -3,7 +3,7 @@ import { Button, Pill } from '../../studio/src/ui'
 import { recommend } from '../src/hardware.ts'
 import { COMPONENT_KINDS, OCR_MODEL_LABELS, OCR_MODELS, models, ocrModelKind, type OcrModel } from '../src/models.ts'
 import type { ComponentInventory, ComponentKind, Status } from '../src/preparation.ts'
-import { fallbackInventory, formatBytes } from './SetupWizard.tsx'
+import { componentSource, fallbackInventory, formatBytes } from './SetupWizard.tsx'
 import { call } from './native.ts'
 import { useSession, type DesktopSource } from './session.ts'
 
@@ -14,7 +14,7 @@ const LABELS: Record<ComponentKind, string> = {
   support: 'Review · mDeBERTa',
   surya: 'OCR · Surya 2',
   ocr: 'OCR · Granite Docling v2 2B',
-  tesseract: 'Word highlights on scans · Tesseract 5',
+  rapidocr: 'Word highlights on scans · RapidOCR',
   cuda: 'CUDA',
 }
 
@@ -25,7 +25,7 @@ const PURPOSE: Record<ComponentKind, string> = {
   support: 'Optional. Check Catalog values against their source passages locally using the CPU.',
   surya: 'Surya 2 reads scans and missing text locally (recommended OCR engine).',
   ocr: 'Granite Docling v2 2B reads scans and missing text locally. OCR is optional.',
-  tesseract: 'Locate words on scans in English, Danish, German and French. FREE can also use a verified system installation. If positioning fails, the original block stays highlighted.',
+  rapidocr: 'Optional. Locate words on scans offline using verified model data. The PDF reader can still read page images without it. Your OCR engine for imports stays the same.',
   cuda: 'Optional acceleration for layout and OCR on compatible NVIDIA GPUs. You can continue using the CPU.',
 }
 
@@ -113,7 +113,7 @@ export default function Models({
     <section className="space-y-3 text-compact text-ink-muted [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="min-w-0 flex-1">
-          FREE reads PDFs on this device. Downloads come from Hugging Face, PyPI or GitHub only when you confirm. Your PDFs stay here.
+          FREE downloads components from Hugging Face or PyPI only when you confirm. Downloads never send your PDFs.
         </p>
         {onOpenWizard && (
           <Button type="button" size="sm" disabled={!!active || !!busy} onClick={onOpenWizard}>
@@ -261,7 +261,7 @@ export default function Models({
 
             <p>{PURPOSE[kind]}</p>
             {kind === 'cuda' && advice.cuda.note && <p>{advice.cuda.note}</p>}
-            <p className="font-mono text-ink">{kind === 'tesseract' && 'PyPI tesserocr 2.13.0 + GitHub '}{item.repo}</p>
+            <p className="font-mono text-ink">{componentSource(item)}</p>
             <p>Revision <code>{item.revision}</code></p>
             {item.expanded && (
               <p>Allow {formatBytes(item.size)} for the archive and {formatBytes(item.expanded)} for installed files.</p>

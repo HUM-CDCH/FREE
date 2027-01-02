@@ -1,9 +1,8 @@
 """Which model serves which extraction call: the deployment's extraction models, a default per role, a run's choice.
 
-Two roles split the calls. `fields` reads values off the source for a schema (a document's fields, a record's, a
-grounded entry's candidates). `reasoning` decides over labelled text (where records start, which passage grounds a
-value, which competing candidate is right). A template extractor such as NuExtract fills fields well but cannot
-express the reasoning calls' replies (enums over thousands of passage labels), so it takes the fields role only.
+For the PDF reader, fields extracts values and reasoning independently checks derived values.
+Both roles receive images. Historical text readers can still use a dedicated fields adapter
+and route discovery, grounding and arbitration to the instruction model.
 
 Generative models use vLLM or a compatible HTTP server. GLiFormer has a native encoder. A deployment can use its own Codex or
 Claude Code login for both roles. The deployment sets the registry.
@@ -102,7 +101,8 @@ def defaults(models: Mapping[str, ExtractModel]) -> dict[Role, str]:
 
 
 EXTRACT_MODELS = registry(os.environ)
-DEFAULTS = defaults(EXTRACT_MODELS)
+DEFAULTS = defaults(EXTRACT_MODELS)  # historical text-reader defaults
+PDF_DEFAULTS: dict[Role, str] = {"fields": "instruct", "reasoning": "instruct"}
 
 
 def resolve(key: str) -> ExtractModel:
@@ -135,6 +135,8 @@ class Choice(Protocol):  # what routing reads of `run.Options`
 
 def routes(options: Choice) -> dict[Role, str]:
     """The registry key serving each role: the run's choice over the deployment's defaults."""
+    if getattr(options, "reader", None):
+        return {**PDF_DEFAULTS, **(options.models or {})}
     return {**DEFAULTS, **(options.models or {})}
 
 
@@ -195,8 +197,23 @@ def as_router(chat: Chat | Router) -> Router:
     return chat if isinstance(chat, Router) else Router(fields=chat, reasoning=chat)
 
 
+def admitted_routes(options: Choice) -> dict[Role, ExtractModel]:
+    """Check each PDF destination once at selection, never while replaying paid windows."""
+    from kei_exp.runtime import served_model
+
+    models = {role: resolve(key) for role, key in routes(options).items()}
+    if getattr(options, "reader", None):
+        for model in set(models.values()):
+            if model.adapter in ("codex-cli", "claude-code"):
+                continue
+            if (model.adapter not in ("instruct", "openai-compatible")
+                    or served_model(model.url, expected=model.repo)[2] is False):
+                raise ValueError("the configured provider cannot read PDF images")
+    return models
+
+
 def chats_for(options: Choice) -> Router:
     """The clients a run talks to: each role goes to its routed model, one client per server."""
-    keys = routes(options)
-    clients = {key: resolve(key).chat() for key in set(keys.values())}
-    return Router(fields=clients[keys["fields"]], reasoning=clients[keys["reasoning"]])
+    models = admitted_routes(options)
+    clients = {model: model.chat() for model in set(models.values())}
+    return Router(fields=clients[models["fields"]], reasoning=clients[models["reasoning"]])

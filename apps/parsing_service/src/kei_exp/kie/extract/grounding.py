@@ -26,7 +26,6 @@ import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import date
 from decimal import Decimal
 from functools import lru_cache
 from typing import Any
@@ -37,7 +36,7 @@ from kei_exp.kie.extract.contexts import FURNITURE, HEADINGS
 from kei_exp.kie.extract.durable import NeedsCall
 from kei_exp.kie.extract.llm import Chat
 from kei_exp.kie.extract.locate import (
-    GROUPING, JOINERS, SIGNS, BlockText, _before, _bounded, _whole_number, forms, locate, normalise,
+    GROUPING, JOINERS, SIGNS, BlockText, _before, _bounded, _whole_number, date_printings, forms, locate, normalise,
 )
 from kei_exp.kie.extract.method import GroundingChoice
 from kei_exp.kie.extract.schema import Schema, describe
@@ -222,7 +221,8 @@ def verify(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat
     # Labels are local to this catalogue; saved proofs retain canonical source identities.
     labelled = {f"E{n}": candidate for n, candidate in enumerate(candidates, 1)}
     claims = {f"C{n}": claim for n, claim in enumerate(pending, 1)}
-    calendars = {claim: _date_printings(value) for claim, (path, value) in claims.items()
+    # An impossible ISO day must still take the calendar path and match no passage.
+    calendars = {claim: date_printings(value) or re.compile(r"(?!)") for claim, (path, value) in claims.items()
                  if tuple(step for step in path[2:] if isinstance(step, str)) in date_fields
                  and isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value)} if date_fields else {}
     # Share search indexes within this verification only. A finished job must release its source text.
@@ -517,24 +517,6 @@ def date_field_paths(nodes, parent=(), policy="quoted"):
         if effective == "quoted" and (node.item_type or node.type) == "date" and node.allowed_values is None:
             yield path
         yield from date_field_paths(node.children or (), path, effective)
-
-
-_MONTHS = ("January February March April May June July August September October November December".split(),
-           "gennaio febbraio marzo aprile maggio giugno luglio agosto settembre ottobre novembre dicembre".split())
-
-
-def _date_printings(value: str) -> re.Pattern:
-    """Spellings of a complete ISO day with an explicit month. Slash dates and two-digit years are ambiguous."""
-    try:
-        day = date.fromisoformat(value)
-    except ValueError:
-        return re.compile(r"(?!)")
-    english, italian = (months[day.month - 1] for months in _MONTHS)
-    number = f"0?{day.day}" if day.day < 10 else str(day.day)
-    space = r"[ \u00a0\u202f]+"
-    year = value[:4]
-    return re.compile(rf"{value}|{number}{space}(?:{english}|{italian}){space}{year}|"
-                      rf"{english}{space}{number},?{space}{year}", re.IGNORECASE)
 
 
 def _passage_block(segment: str, text: str) -> BlockText:

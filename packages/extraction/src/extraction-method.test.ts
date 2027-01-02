@@ -4,12 +4,12 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import {
   accountMethod, activeMethod, activeSettings, articleSettingsSchema, canonicalArticle, canonicalExtractionSettings,
-  canonicalIntent, extractionMethod, extractionSettingsIssues, extractionSettingsSchema,
+  canonicalIntent, extractionMethod, type ExtractionSettings, extractionSettingsIssues, extractionSettingsSchema,
   keiMethodOptions, METHOD_MESSAGES, REFERENCE_ARTICLE,
-  type ExtractionSettings, storedSettings, unifiedCatalogSettingsSchema, UNIFIED_CATALOG_DEFAULTS,
+  storedSettings, unifiedCatalogSettingsSchema, UNIFIED_CATALOG_DEFAULTS,
   UNIFIED_CATALOG_DEFAULTS_VERSION, validateArticleOptions,
 } from './extraction-method.js'
-import { gliformerIssues } from './gliformer-compatibility.js'
+import { gliformerIssues, refuseIncompatibleGliformer } from './gliformer-compatibility.js'
 import { ExtractionError } from './errors.js'
 
 const fixture = (name: string) => JSON.parse(readFileSync(new URL(`../../../apps/parsing_service/tests/fixtures/contracts/${name}.json`, import.meta.url), 'utf8'))
@@ -45,32 +45,25 @@ test('Article constraints still name the control that refuses an invalid choice'
     assert.equal(validateArticleOptions({ context: 'bounded', context_tokens }).ok, false)
 })
 
-test('Article admissions always record and send explicit settings', () => {
-  const method = activeMethod(null, {}, 'ARTICLE')
-  assert.deepEqual(method.settings, { article: REFERENCE_ARTICLE })
-  assert.deepEqual(keiMethodOptions(extractionMethod('ARTICLE', null, method.settings)), {
-    strategy: 'article', article: REFERENCE_ARTICLE,
-  })
-  const explicit = articleSettingsSchema.parse({ context_tokens: 16384 })
-  const canonical = canonicalExtractionSettings(extractionSettingsSchema.parse({ article: explicit }))
-  assert.deepEqual(canonical, { article: canonicalArticle(explicit) })
-  assert.deepEqual(extractionSettingsIssues(canonical), [])
-  assert.deepEqual(Object.keys(canonical.article!), ['context', 'context_tokens', 'overlap_passages', 'grounding'])
-  assert.deepEqual(activeSettings({ article: explicit }, 'ARTICLE'), { article: { ...canonical.article, reading: 'source_spans', document_overflow: 'batches', batches_version: 2, row_blocks: 'auto', object_batches: 'split' } })
-  assert.deepEqual(keiMethodOptions(extractionMethod('ARTICLE', null, { article: explicit })).article, canonical.article)
-  const bounded = activeSettings({ article: EXPLORE }, 'ARTICLE')
-  assert.ok('article' in bounded && bounded.article.document_overflow === 'batches')
-  assert.equal(bounded.article.batches_version, undefined)
-  assert.equal(bounded.article.row_blocks, undefined)
-  assert.equal(bounded.article.object_batches, 'split')
+test('new Article and Catalog selections record the same PDF reader independently of retired preferences', () => {
+  const saved = canonicalExtractionSettings({ article: EXPLORE, catalog: { unified: { headings: true } } })
+  for (const strategy of ['ARTICLE', 'CATALOG'] as const) {
+    const method = activeMethod({ fields: 'instruct' }, saved, strategy)
+    assert.deepEqual(method.settings, { reader: 'vision-v1' })
+    assert.deepEqual(activeSettings({}, strategy), method.settings)
+    assert.deepEqual(keiMethodOptions(extractionMethod(strategy, method.models, method.settings)), {
+      strategy: strategy.toLowerCase(), models: { fields: 'instruct' }, reader: 'vision-v1',
+    })
+    assert.deepEqual(accountMethod({ extractionModels: method.models, extractionSettings: saved }, strategy), method)
+    assert.deepEqual(canonicalIntent(method, strategy), method)
+    assert.deepEqual(storedSettings(method.settings, strategy), method.settings)
+    for (const settings of [{ vision: true }, { reader: 'vision-v2' }, { ...method.settings, article: EXPLORE }])
+      assert.equal(canonicalIntent({ ...method, settings }, strategy), null)
+    for (const fields of ['nuextract', 'gliformer'])
+      assert.throws(() => refuseIncompatibleGliformer({ ...method, models: { fields } }, {}), /image-capable/)
+  }
+  assert.deepEqual(keiMethodOptions(extractionMethod('ARTICLE', null, { article: EXPLORE })).article, canonicalArticle(EXPLORE))
   assert.equal(canonicalExtractionSettings({ article: REFERENCE_ARTICLE }).article?.document_overflow, undefined)
-  assert.equal(canonicalExtractionSettings({ article: REFERENCE_ARTICLE }).article?.batches_version, undefined)
-  assert.equal(canonicalExtractionSettings({ article: REFERENCE_ARTICLE }).article?.row_blocks, undefined)
-  const boundedFromPin = activeSettings({ article: { ...EXPLORE, batches_version: 2, row_blocks: 'auto' } }, 'ARTICLE')
-  assert.ok('article' in boundedFromPin && boundedFromPin.article.batches_version === undefined)
-  assert.ok('article' in boundedFromPin && boundedFromPin.article.row_blocks === undefined)
-  assert.deepEqual(accountMethod({ extractionModels: {}, extractionSettings: {} }, 'ARTICLE'), method)
-  assert.deepEqual(activeSettings(extractionSettingsSchema.parse({ article: REFERENCE_ARTICLE }), 'ARTICLE'), { article: REFERENCE_ARTICLE })
 })
 
 test('historical Article selections without row_blocks replay without injecting row_blocks, and experimental flags stay excluded', () => {
@@ -115,7 +108,7 @@ test('historical Article selections without row_blocks replay without injecting 
       article: historical,
     })
   }
-  // Account preferences without row_blocks promote to REFERENCE_ARTICLE (row_blocks: 'auto') on new admissions without migration.
+  // The account remains readable without importing its former text method into a new selection.
   const savedWithoutRowBlocks = {
     extractionModels: {},
     extractionSettings: {
@@ -124,7 +117,7 @@ test('historical Article selections without row_blocks replay without injecting 
       }),
     },
   }
-  assert.deepEqual(accountMethod(savedWithoutRowBlocks, 'ARTICLE').settings, { article: REFERENCE_ARTICLE })
+  assert.deepEqual(accountMethod(savedWithoutRowBlocks, 'ARTICLE').settings, { reader: 'vision-v1' })
   for (const [key, value] of [
     ['form_layout', 'spatial'],
     ['field_localization', 'sections'],
@@ -140,9 +133,9 @@ test('only an Article source reader admits a declared calculation', () => {
   const schema = { recordDescription: 'Report', schemaNodes: [
     { id: 'delta', name: 'delta', type: 'integer', evidencePolicy: 'derived', calculation: 'difference' },
   ] }
-  assert.doesNotThrow(() => refuseUnsupportedCalculations(activeMethod(null, {}, 'ARTICLE'), schema))
-  for (const method of [activeMethod(null, {}, 'CATALOG'), activeMethod(null, { article: EXPLORE }, 'ARTICLE')])
-    assert.throws(() => refuseUnsupportedCalculations(method, schema), /Declared calculations require full-source Article/)
+  assert.doesNotThrow(() => refuseUnsupportedCalculations(activeMethod(null, {}, 'ARTICLE'), schema, 'ARTICLE'))
+  assert.throws(() => refuseUnsupportedCalculations(activeMethod(null, {}, 'CATALOG'), schema, 'CATALOG'), /Article reader/)
+  assert.throws(() => refuseUnsupportedCalculations({ models: null, settings: { article: EXPLORE } }, schema), /Article reader/)
 })
 
 test('retired methods are refused instead of replayed or shown as not recorded', () => {
@@ -167,21 +160,14 @@ test('the unified Catalog defaults and option bounds are the service\'s', () => 
     assert.equal(unifiedCatalogSettingsSchema.safeParse(options).success, false, JSON.stringify(options))
 })
 
-test('a Catalog Extraction pins the unified method', () => {
+test('Catalog still decodes historical settings but does not apply them to new PDFs', () => {
   const account = (catalog: unknown) => ({ extractionModels: {}, extractionSettings: { catalog } })
-  const saved: ExtractionSettings = { catalog: { unified: { overlap: 0, headings: false } } }
-  const method = activeMethod({ fields: 'nuextract' }, saved, 'CATALOG')
-  assert.deepEqual(method.settings, { unified: { defaults: 12, overlap: 0, headings: false, entry_version: 13, document_links: 'lexical' } })
-  assert.deepEqual(keiMethodOptions(extractionMethod('CATALOG', method.models, method.settings)), {
-    strategy: 'catalog', models: { fields: 'nuextract' }, unified: { defaults: 12, overlap: 0, headings: false, entry_version: 13, document_links: 'lexical' },
-  })
-  assert.deepEqual(activeSettings(saved, 'ARTICLE'), { article: REFERENCE_ARTICLE })
   assert.deepEqual(canonicalIntent({ models: null, settings: { unified: { headings: false, defaults: 12 } } }, 'CATALOG'),
     { models: null, settings: { unified: { defaults: 12, headings: false } } })
   assert.equal(canonicalIntent({ models: null, settings: { unified: { defaults: 12 } } }, 'ARTICLE'), null)
   assert.deepEqual(storedSettings({ unified: { defaults: 12 } }, 'CATALOG'), { unified: { defaults: 12 } })
   const applied = canonicalExtractionSettings({ catalog: { unified: { overlap: 2 } } })
-  assert.deepEqual(accountMethod(account(applied.catalog), 'CATALOG').settings, { unified: { defaults: 12, overlap: 2, entry_version: 13, document_links: 'lexical' } })
+  assert.deepEqual(accountMethod(account(applied.catalog), 'CATALOG').settings, { reader: 'vision-v1' })
   // The retired verification switch is refused wherever it is read: saved preference, submitted or admitted method.
   for (const verification of [true, false]) {
     assert.throws(() => accountMethod(account({ unified: { verification, overlap: 0 } }), 'CATALOG'),
@@ -205,8 +191,8 @@ test('heading candidate overrides survive saved settings and pinned methods', ()
 })
 
 
-test('Catalog always pins unified defaults and refuses retired methods and preferences', () => {
-  assert.deepEqual(activeMethod(null, {}, 'CATALOG'), { models: null, settings: { unified: { defaults: 12, entry_version: 13, document_links: 'lexical' } } })
+test('Catalog pins the PDF reader and refuses retired methods and preferences', () => {
+  assert.deepEqual(activeMethod(null, {}, 'CATALOG'), { models: null, settings: { reader: 'vision-v1' } })
   assert.deepEqual(accountMethod(null, 'CATALOG'), activeMethod(null, {}, 'CATALOG'))
   for (const settings of [{ generic: null }, { recipe: null }]) {
     assert.equal(canonicalIntent({ models: null, settings }, 'CATALOG'), null)
@@ -215,10 +201,10 @@ test('Catalog always pins unified defaults and refuses retired methods and prefe
   }
   assert.throws(() => keiMethodOptions(extractionMethod('CATALOG', null, null)), ExtractionError)
   const method = activeMethod(null, { article: EXPLORE, catalog: { unified: { headings: true, overlap: 0 } } }, 'CATALOG')
-  assert.deepEqual(method.settings, { unified: { defaults: UNIFIED_CATALOG_DEFAULTS_VERSION, overlap: 0, headings: true, entry_version: 13, document_links: 'lexical' } })
-  assert.deepEqual(keiMethodOptions(extractionMethod('CATALOG', null, method.settings)), { strategy: 'catalog', ...method.settings })
-  assert.ok(gliformerIssues({ models: { fields: 'gliformer' }, settings: method.settings }, []).includes('headings must be Auto or off'))
-  assert.equal(canonicalIntent(method, 'ARTICLE'), null)
+  assert.deepEqual(method.settings, { reader: 'vision-v1' })
+  const historical = { unified: { defaults: UNIFIED_CATALOG_DEFAULTS_VERSION, overlap: 0, headings: true } }
+  assert.ok(gliformerIssues({ models: { fields: 'gliformer' }, settings: historical }, []).includes('headings must be Auto or off'))
+  assert.equal(canonicalIntent({ ...method, settings: historical }, 'ARTICLE'), null)
   const reordered = { catalog: { unified: { headings: true, overlap: 0 } } }
   assert.equal(JSON.stringify(canonicalExtractionSettings(reordered)), JSON.stringify(canonicalExtractionSettings({ catalog: { unified: { overlap: 0, headings: true } } })))
 })

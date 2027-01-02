@@ -24,6 +24,7 @@ import { Library, type SourceLayout } from './library.ts'
 import type { OcrModel } from './models.ts'
 import { Preparation } from './preparation.ts'
 import { createPageCounter } from './pdf-page-count.ts'
+import { pythonEnvironment, readerEnvironment } from './python-env.ts'
 import { verifiedReviewModels } from './review-signals.ts'
 import { Queue } from './queue.ts'
 import { Reviews } from './reviews.ts'
@@ -35,17 +36,7 @@ import { Workspace } from './workspace.ts'
 
 const [profile, python, scripts, source] = process.argv.slice(2)
 const shutdown = new AbortController()
-const inherited = ['PATH', 'SystemRoot', 'WINDIR', 'USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA',
-  'TMP', 'TEMP', 'TMPDIR', 'XDG_CACHE_HOME', 'LANG', 'LC_ALL', 'DOCLING_ARTIFACTS_PATH',
-  'DOCLING_CACHE_DIR', 'HF_HOME', 'HF_HUB_CACHE', 'HUGGINGFACE_HUB_CACHE', 'TORCH_HOME']
-const isolated = {
-  windowsHide: true, shell: false, cwd: scripts,
-  env: {
-    ...Object.fromEntries(inherited.map(k => [k, process.env[k]])),
-    PYTHONPATH: source, PYTHONNOUSERSITE: '1', PYTHONSAFEPATH: '1', PYTHONDONTWRITEBYTECODE: '1',
-    PYTHONUTF8: '1', HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1', FREE_DESKTOP: '1',
-  },
-}
+const isolated = { windowsHide: true, shell: false, cwd: scripts, env: pythonEnvironment(source) }
 
 const phaseInfo = z.object({
   model: z.string(),
@@ -299,10 +290,9 @@ function open(db: DatabaseSync, profile: string) {
       }
     }
 
-    // P4R5-1 + P4R7-2: Shared synchronous verification callback attached to BOTH HTTP transports
-    // (`verifyBeforeDispatchSync`, invoked with ZERO awaits right before every `fetch`) AND Claude
-    // CLI spawns (`claudeAccountPin.verifySync`) so revoking/rotating the connection during an async
-    // keychain read or `claude auth status` aborts immediately before outbound dispatch.
+    // Recheck synchronously before every HTTP fetch, Codex thread/turn write
+    // and Claude spawn. A rotation during a keychain read or CLI handshake
+    // must stop dispatch before sending any document content.
     const withDispatchGuards = (activeTarget: Target, loaded: ModelConfig, pinnedCredGen: number): ModelConfig => {
       const verifyDispatchSync = () => {
         if (admissionPin?.invalidated) throw Error('connection_changed')
@@ -383,13 +373,9 @@ function open(db: DatabaseSync, profile: string) {
     signal.throwIfAborted()
     const loadGuidance = () =>
       screenGuidance(durableStore.activeGuidance(job.inputs.projectId), containsSensitiveGuidanceIn)
+    const env = await readerEnvironment(source, preparation, signal)
     signal.throwIfAborted()
-    // Only the reader can use scan positioning. It verifies the local installation and language digests
-    // before handing any crop to Tesseract, and keeps the original block on failure.
-    const tesseractDir = preparation.tesseractFolder
-    const child = spawn(python, ['-u', resolve(scripts, 'reader.py')], {
-      ...isolated, env: { ...isolated.env, FREE_SCAN_MARKS: '1', FREE_TESSERACT_DIR: tesseractDir },
-    })
+    const child = spawn(python, ['-u', resolve(scripts, 'reader.py')], { ...isolated, env })
     const authorizeRole = async (callRole?: 'fields' | 'reasoning') => {
       if (admissionPin?.invalidated) throw Error('connection_changed')
       const activeTarget = callRole === 'reasoning' && reasoningTarget ? reasoningTarget : fieldsTarget

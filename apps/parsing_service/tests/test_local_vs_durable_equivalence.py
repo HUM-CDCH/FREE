@@ -398,8 +398,7 @@ def _run_durable_workflow(
     )
 
     monkeypatch.setattr(worker, "coordinator", lambda: coord)
-    monkeypatch.setattr(worker, "resolve", lambda _k: model_entry)
-    monkeypatch.setattr(worker, "routes", lambda _opts: {"fields": "instruct", "reasoning": "instruct"})
+    monkeypatch.setattr(worker, "admitted_routes", lambda _opts: {"fields": model_entry, "reasoning": model_entry})
     monkeypatch.setattr(worker.config, "CATALOG_CHUNKS", chunks)
     monkeypatch.setattr(worker.config, "PRIORITY_URLS", frozenset({coord.model_url}))
     monkeypatch.setattr(worker, "planned_source", lambda _l, planner: (None, planner.filter_evidence(source)))
@@ -750,8 +749,7 @@ def test_local_cooperative_stop_vs_durable_pause_boundary_partial_preservation(m
         chat=lambda: llm.OpenAIChat(url=coord.model_url, model="fake/extractor", timeout=30.0, max_tokens=8192),
     )
     monkeypatch.setattr(worker, "coordinator", lambda: coord)
-    monkeypatch.setattr(worker, "resolve", lambda _k: model_entry)
-    monkeypatch.setattr(worker, "routes", lambda _opts: {"fields": "instruct", "reasoning": "instruct"})
+    monkeypatch.setattr(worker, "admitted_routes", lambda _opts: {"fields": model_entry, "reasoning": model_entry})
     monkeypatch.setattr(worker.config, "CATALOG_CHUNKS", 2)
     monkeypatch.setattr(worker.config, "PRIORITY_URLS", frozenset({coord.model_url}))
     monkeypatch.setattr(worker, "planned_source", lambda _l, planner: (None, planner.filter_evidence(source)))

@@ -565,7 +565,7 @@ def test_offline_article_tracer_scores_the_original_index_after_validation(monke
 
     request = run.ExtractRequest(schema={"recordDescription": "Article", "schemaNodes": [
         {"id": "years", "name": "years", "type": "array", "itemType": "integer"}]},
-        options={"strategy": "article"})
+        options=run.historical_options("article"))
     monkeypatch.setattr("kei_exp.kie.extract.tokens.counter_for", lambda _: FixedCounter())
     tracer = Tracer(tmp_path)
     tracer.last = "fields-0001"

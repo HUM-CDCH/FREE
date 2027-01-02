@@ -265,7 +265,7 @@ export function nextStep(input: GuideInput): StepCard | null {
 }
 
 /** The step shown beside a message the researcher sends, and the documents ticked in it then (ADR 0034). */
-export type ChatOffer = { card: StepCard; picked: readonly string[] }
+export type ChatOffer = { card: StepCard; picked: readonly string[]; pdfBinding?: string }
 
 /** What the chat offers as the model reads it beside a message: the step's title and its question (or notice). */
 export const offerText = (card: StepCard) => {

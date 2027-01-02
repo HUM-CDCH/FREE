@@ -7,10 +7,11 @@ const runtime = vi.hoisted(() => ({ listModels: vi.fn() }))
 vi.mock('./_extractions.js', () => ({ keiExpClient: { listModels: runtime.listModels } }))
 
 const listing = {
-  defaults: { fields: 'nuextract', reasoning: 'instruct' },
+  defaults: { fields: 'instruct', reasoning: 'instruct' },
+  textDefaults: { fields: 'nuextract', reasoning: 'instruct' },
   models: [
     { key: 'instruct', repo: 'Qwen/Qwen3.8-27B-FP8', roles: ['fields', 'reasoning'] as const, reachable: true, serving: true },
-    { key: 'nuextract', repo: 'numind/NuExtract3-FP8', roles: ['fields'] as const, reachable: false, serving: false },
+    { key: 'nuextract', repo: 'numind/NuExtract3-FP8', roles: ['fields'] as const, reachable: false, serving: false, images: false },
   ],
 }
 const get = (path = '/api/extraction-models') => new Request(`https://studio.example${path}`)

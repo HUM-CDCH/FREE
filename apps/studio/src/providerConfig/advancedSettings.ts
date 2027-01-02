@@ -1,12 +1,13 @@
 import {
-  activeMethod, ARTICLE_KEYS, articleSettingsIssues, sourceBatchReading, METHOD_MESSAGES, REFERENCE_ARTICLE,
+  activeMethod, ARTICLE_KEYS, articleSettingsIssues, canonicalArticle, canonicalUnified, modelChoice,
+  sourceBatchReading, METHOD_MESSAGES, REFERENCE_ARTICLE,
   type ActiveSettings, type ArticleSettings, type CatalogSettings, type ExtractionMethodIntent, UNIFIED_PREFERENCE_KEYS,
 } from 'extraction/extraction-method'
 import type { ModelConfig } from '../../shared/modelConfig.contract'
 
 type ExtractionStrategy = Parameters<typeof activeMethod>[2]
 
-/** The Advanced tab's labels, one-line hints, summaries and availability. Local data and pure functions: the method
+/** The historical text readers' labels, one-line hints, summaries and availability. Local data and pure functions: the method
  *  rules themselves are the contract's (`articleSettingsIssues`); nothing here partitions tokens or checks evidence. */
 
 export type AdvancedStrategy = 'article' | 'catalog'
@@ -84,32 +85,28 @@ export function resolvedExtractionMethod(
   strategy: ExtractionStrategy,
   previous?: ActiveSettings,
 ): ExtractionMethodIntent {
-  const method = activeMethod(models, settings, strategy)
-  if (!previous) return method
-  if ('unified' in method.settings && 'unified' in previous) {
-    if (previous.unified.entry_version) method.settings.unified.entry_version = previous.unified.entry_version
-    else delete method.settings.unified.entry_version
-    if (!previous.unified.document_links) delete method.settings.unified.document_links
+  if (!previous || 'reader' in previous) return activeMethod(models, settings, strategy)
+  // Only edits to existing text selections use these controls. Never infer a different reader from account defaults.
+  const choice = modelChoice(models)
+  if ('unified' in previous) {
+    const { defaults, entry_version, document_links } = previous.unified
+    const unified = canonicalUnified({ defaults, ...settings.catalog?.unified, entry_version, document_links })
+    return { models: choice, settings: { unified } }
   }
-  if ('article' in method.settings && 'article' in previous) {
-    const prior = previous.article
-    const next = method.settings.article
-    if (!prior.document_overflow) delete next.document_overflow
-    if (!prior.document_overflow || !prior.object_batches) delete next.object_batches
-    const sameRegime = prior.context === next.context && Boolean(sourceBatchReading(prior)) === Boolean(sourceBatchReading(next))
-    if (sameRegime) {
-      if (prior.reading) next.reading = prior.reading
-      else delete next.reading
-      if (prior.batches_version) next.batches_version = prior.batches_version
-      else delete next.batches_version
-      if (prior.row_blocks) next.row_blocks = prior.row_blocks
-      else delete next.row_blocks
-    } else if (next.reading !== 'source_spans') {
-      delete next.batches_version
-      delete next.row_blocks
-    }
-  }
-  return method
+
+  const prior = previous.article
+  const draft = settings.article ?? REFERENCE_ARTICLE
+  const reading = sourceBatchReading(draft)
+  const sameRegime = prior.context === draft.context && Boolean(sourceBatchReading(prior)) === Boolean(reading)
+  const article = canonicalArticle({
+    ...draft,
+    document_overflow: prior.document_overflow,
+    object_batches: prior.document_overflow ? prior.object_batches : undefined,
+    reading: sameRegime ? prior.reading : reading,
+    batches_version: sameRegime ? prior.batches_version : reading ? 2 : undefined,
+    row_blocks: sameRegime ? prior.row_blocks : reading ? 'auto' : undefined,
+  })
+  return { models: choice, settings: { article } }
 }
 
 /** Why choosing `value` would break a rule at this very control, or null. A parent choice that breaks a child stays

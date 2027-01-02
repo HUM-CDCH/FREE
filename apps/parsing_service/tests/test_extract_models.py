@@ -2,11 +2,12 @@
 import pytest
 from pydantic import ValidationError
 
+from kei_exp import api
 from kei_exp.kie.extract import models
 from kei_exp.kie.extract.calls import complete
 from kei_exp.kie.extract.llm import NuExtractChat, OpenAIChat
 from kei_exp.kie.extract.models import ROLE, Router, chats_for, defaults, registry, routes
-from kei_exp.kie.extract.run import Options
+from kei_exp.kie.extract.run import Options, historical_options
 from tests.helpers.chat import FakeChat
 
 BOTH = {"KEI_EXTRACT_URL": "http://instruct.test:8000/v1/chat/completions", "KEI_EXTRACT_MODEL": "Qwen/Qwen3.8-27B-FP8",
@@ -17,6 +18,7 @@ BOTH = {"KEI_EXTRACT_URL": "http://instruct.test:8000/v1/chat/completions", "KEI
 @pytest.fixture
 def deployed(monkeypatch):
     """The Compose deployment: an instruction model and NuExtract, each on its own server."""
+    monkeypatch.setattr("kei_exp.runtime.served_model", lambda *a, **k: (False, None, None))
     monkeypatch.setattr(models, "EXTRACT_MODELS", registry(BOTH))
     monkeypatch.setattr(models, "DEFAULTS", defaults(models.EXTRACT_MODELS))
 
@@ -30,7 +32,9 @@ def test_the_registry_serves_nuextract_only_where_the_deployment_names_its_serve
 
 def test_the_defaults_fill_fields_with_nuextract_and_reason_with_the_instruction_model(deployed):
     assert models.DEFAULTS == {"fields": "nuextract", "reasoning": "instruct"}
-    router = chats_for(Options())
+    pdf = chats_for(Options())
+    assert pdf.fields is pdf.reasoning and pdf.model == BOTH["KEI_EXTRACT_MODEL"]
+    router = chats_for(Options(**historical_options("catalog")))
     assert isinstance(router.fields, NuExtractChat) and router.fields.model == "numind/NuExtract3-FP8"
     assert router.fields.url == BOTH["KEI_NUEXTRACT_URL"]
     assert isinstance(router.reasoning, OpenAIChat) and router.reasoning.model == "Qwen/Qwen3.8-27B-FP8"
@@ -76,13 +80,16 @@ def test_the_api_lists_the_deployment_s_extraction_models_with_their_state_and_t
     """What Studio's per-run choice offers. No lifespan: the listing needs no store."""
     from fastapi.testclient import TestClient
 
-    from kei_exp import api
-    served = {BOTH["KEI_NUEXTRACT_URL"]: (True, "numind/NuExtract3-FP8")}
-    monkeypatch.setattr(api, "loaded_model", lambda url: served.get(url, (False, None)))
+    served = {BOTH["KEI_NUEXTRACT_URL"]: (True, "numind/NuExtract3-FP8", None)}
+    monkeypatch.setattr(api, "served_model", lambda url, **kw: served.get(url, (False, None, None)))
     response = TestClient(api.app).get("/api/extraction-models")
     assert response.status_code == 200
-    assert response.json() == {"defaults": {"fields": "nuextract", "reasoning": "instruct"}, "models": [
+    listing = response.json()
+    assert listing["defaults"] == routes(Options()) == {"fields": "instruct", "reasoning": "instruct"}
+    for strategy in ("article", "catalog"):
+        assert listing["textDefaults"] == routes(Options(**historical_options(strategy))) == models.DEFAULTS
+    assert listing["models"] == [
         {"key": "instruct", "repo": "Qwen/Qwen3.8-27B-FP8", "roles": ["fields", "reasoning"], "reachable": False,
          "serving": False},
         {"key": "nuextract", "repo": "numind/NuExtract3-FP8", "roles": ["fields"], "reachable": True,
-         "serving": True}]}
+         "serving": True}]

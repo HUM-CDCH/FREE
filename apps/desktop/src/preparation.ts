@@ -1,18 +1,17 @@
-import { createHash } from 'node:crypto'
 import { constants, lstatSync, readdirSync, rmdirSync, rmSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import type { AcceleratorSlot } from './accelerator-slot.ts'
-import { destination, download } from './download.ts'
+import { destination, download, verifiedAsset } from './download.ts'
 import { COMPONENT_KINDS as allKinds, models } from './models.ts'
-import { tesseract } from './tesseract.ts'
+import { rapidocr } from './rapidocr.ts'
 
-type FileComponent = keyof typeof models | 'tesseract'
+type FileComponent = keyof typeof models | 'rapidocr'
 
 function componentFiles(kind: FileComponent) {
-  const descriptor = kind === 'tesseract' ? tesseract : models[kind]
+  const descriptor = kind === 'rapidocr' ? rapidocr : models[kind]
   if (!descriptor) throw Error('invalid_request')
   return descriptor
 }
@@ -143,6 +142,7 @@ export class Preparation {
     return { repo, revision, size: files[0].size, expanded, installed: !!this.runtime }
   }
 
+  private get choices() { return { ...models, rapidocr, cuda: this.#cuda } }
   get local() { return { root: this.#root, models } }
   read(): Status | null {
     if (!this.#last) return null
@@ -186,8 +186,37 @@ export class Preparation {
     return { kind, repo, revision, size, installed, partialBytes }
   }
 
-  get tesseractFolder() {
-    return tesseract && this.inspectModel('tesseract').installed ? modelFolder(this.#root, 'tesseract') : undefined
+  private async verifiedFolder(kind: FileComponent, signal: AbortSignal) {
+    signal.throwIfAborted()
+    const { repo, revision, files } = componentFiles(kind)
+    const folder = modelFolder(this.#root, kind)
+    if (!closedSnapshot(folder, files)) return
+    const noFollow = constants.O_NOFOLLOW ?? 0
+    for (const file of files) {
+      signal.throwIfAborted()
+      const asset = { ...file, repo, revision }
+      const filePath = destination(this.#root, asset, false)
+      const lst = lstatSync(filePath, { throwIfNoEntry: false })
+      if (!lst || !lst.isFile() || lst.nlink !== 1 || lst.size !== file.size) return
+      await using handle = await open(filePath, constants.O_RDONLY | noFollow)
+      const st = await handle.stat()
+      if (st.ino !== lst.ino || st.dev !== lst.dev || !await verifiedAsset(handle, asset, signal)) return
+      const current = lstatSync(destination(this.#root, asset, false))
+      if (!current.isFile() || current.nlink !== 1 || current.size !== st.size ||
+          current.dev !== st.dev || current.ino !== st.ino || current.ctimeMs !== st.ctimeMs) return
+    }
+    signal.throwIfAborted()
+    return closedSnapshot(folder, files) ? folder : undefined
+  }
+
+  // Check again for each reader, independently of any unrelated download in progress.
+  async verifiedRapidocrFolder(signal: AbortSignal) {
+    try {
+      return await this.verifiedFolder('rapidocr', signal)
+    } catch {
+      signal.throwIfAborted()
+      return undefined
+    }
   }
 
   inventory(): ComponentInventory[] {
@@ -208,7 +237,7 @@ export class Preparation {
           else if (pst && pst.isFile() && pst.nlink === 1) partialBytes = Math.min(pst.size, size)
         } catch { partialBytes = 0 }
         result.push({ kind, repo, revision, size, expanded, installed, partialBytes })
-      } else if (kind !== 'tesseract' || tesseract) {
+      } else {
         result.push(this.inspectModel(kind))
       }
     }
@@ -216,7 +245,7 @@ export class Preparation {
   }
 
   verify(kind: ComponentKind, signal?: AbortSignal): Promise<{ kind: ComponentKind; valid: boolean }> {
-    const choices = { ...models, tesseract, cuda: this.#cuda }
+    const choices = this.choices
     if (!allKinds.includes(kind) || !choices[kind]) throw Error('invalid_request')
     if (this.#active) throw Error('download_busy')
     const slotRelease = kind === 'cuda' && this.#acceleratorSlot ? this.#acceleratorSlot.tryAcquire() : undefined
@@ -238,31 +267,8 @@ export class Preparation {
           combined.throwIfAborted()
           return { kind, valid }
         }
-        const { repo, revision, files } = componentFiles(kind)
-        const folder = modelFolder(this.#root, kind)
-        if (!closedSnapshot(folder, files)) return { kind, valid: false }
-        const noFollow = constants.O_NOFOLLOW ?? 0
-        for (const file of files) {
-          combined.throwIfAborted()
-          const filePath = destination(this.#root, { ...file, repo, revision }, false)
-          const lst = lstatSync(filePath, { throwIfNoEntry: false })
-          if (!lst || !lst.isFile() || lst.nlink !== 1 || lst.size !== file.size) return { kind, valid: false }
-          await using handle = await open(filePath, constants.O_RDONLY | noFollow)
-          const st = await handle.stat()
-          if (!st.isFile() || st.nlink !== 1 || st.size !== file.size || st.ino !== lst.ino || st.dev !== lst.dev)
-            return { kind, valid: false }
-          const hash = createHash('sha256')
-          const chunk = Buffer.allocUnsafe(Math.min(file.size, 1024 * 1024))
-          for (let at = 0; at < file.size;) {
-            combined.throwIfAborted()
-            const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, file.size - at), at)
-            if (!bytesRead) return { kind, valid: false }
-            hash.update(chunk.subarray(0, bytesRead))
-            at += bytesRead
-          }
-          if (hash.digest('hex') !== file.sha256) return { kind, valid: false }
-        }
-        return { kind, valid: true }
+        const folder = await this.verifiedFolder(kind, combined)
+        return { kind, valid: !!folder }
       } catch {
         if (combined.aborted) throw Error('cancelled')
         return { kind, valid: false }
@@ -277,7 +283,7 @@ export class Preparation {
   }
 
   remove(kind: ComponentKind): void {
-    const choices = { ...models, tesseract, cuda: this.#cuda }
+    const choices = this.choices
     if (!allKinds.includes(kind) || !choices[kind]) throw Error('invalid_request')
     if (this.#active) throw Error('download_busy')
     const slotRelease = kind === 'cuda' && this.#acceleratorSlot ? this.#acceleratorSlot.tryAcquire() : undefined
@@ -296,7 +302,19 @@ export class Preparation {
       if (stat && !stat.isDirectory()) throw Error('save_failed')
       if (stat) {
         try {
-          rmSync(folder, { recursive: true, force: true, maxRetries: 3 })
+          if (kind === 'rapidocr') {
+            // Remove only the confirmed component, even if an unrelated file appeared after inspection.
+            const wheel = join(folder, rapidocr.files[0].name)
+            for (const file of [wheel, wheel + '.part']) {
+              const entry = lstatSync(file, { throwIfNoEntry: false })
+              if (!entry) continue
+              if (!entry.isFile() || entry.nlink !== 1) throw Error()
+              rmSync(file)
+            }
+            if (!readdirSync(folder).length) rmdirSync(folder)
+          } else {
+            rmSync(folder, { recursive: true, force: true, maxRetries: 3 })
+          }
           const revDir = dirname(folder)
           const revStat = lstatSync(revDir, { throwIfNoEntry: false })
           if (revStat?.isDirectory() && readdirSync(revDir).length === 0) rmdirSync(revDir)
@@ -313,7 +331,7 @@ export class Preparation {
   }
 
   start(raw: unknown) {
-    const choices = { ...models, tesseract, cuda: this.#cuda }
+    const choices = this.choices
     const kind = allKinds.find(kind =>
       choices[kind] && isDeepStrictEqual(raw, { kind, revision: choices[kind].revision }))
     if (!kind) throw Error('invalid_request')
@@ -361,7 +379,7 @@ export class Preparation {
     const items = (raw as { items: unknown }).items
     if (!Array.isArray(items) || !items.length) throw Error('invalid_request')
 
-    const choices = { ...models, tesseract, cuda: this.#cuda }
+    const choices = this.choices
     const seen = new Set<ComponentKind>()
     const plan = items.map(entry => {
       const kind = allKinds.find(k =>

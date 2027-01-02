@@ -12,6 +12,7 @@ import re
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 from functools import cached_property, lru_cache
 
@@ -388,6 +389,26 @@ def raw_range(block: BlockText, spans: list[Span]) -> tuple[int, int]:
     if not last:
         raise IndexError("list index out of range")
     return first, last
+
+
+MONTHS_EN = "January February March April May June July August September October November December".split()
+MONTHS_IT = "gennaio febbraio marzo aprile maggio giugno luglio agosto settembre ottobre novembre dicembre".split()
+
+
+def date_printings(iso: str, *, flags: re.RegexFlag = re.NOFLAG) -> re.Pattern[str] | None:
+    """Literal spellings of a complete ISO day in passages and PDF marks. Keep the four printed year digits."""
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", iso):
+        return None
+    try:
+        day = date.fromisoformat(iso)
+    except ValueError:
+        return None
+    en, it = MONTHS_EN[day.month - 1], MONTHS_IT[day.month - 1]
+    number = f"0?{day.day}" if day.day < 10 else str(day.day)
+    space = r"[ \u00a0\u202f]+"
+    year = iso[:4]
+    return re.compile(rf"{iso}|{number}{space}(?:{en}|{it}){space}{year}|"
+                      rf"{en}{space}{number},?{space}{year}", re.IGNORECASE | flags)
 
 
 def forms(value: object) -> list[str]:

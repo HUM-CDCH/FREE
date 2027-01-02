@@ -9,6 +9,7 @@ import { useEvidenceOverlays, type MarkInfo, type RailMarkState } from './useEvi
 import { useLayoutEffect, useState } from 'react'
 import { createSelectionChannel, type SelectionChannel } from './selectionChannel'
 import { sourceEvidenceLinks, verifiedEvidenceBbox } from './evidenceNavigation'
+import { withBoxEvidence } from './boxEvidence'
 
 // Publish fixtures through the same channel as Results. Rerenders model a new durable read, never a painter-only input.
 type RailMarks = RailMarkState & { onSelect: (keys: string[], element: HTMLElement) => void }
@@ -45,6 +46,26 @@ afterEach(() => {
 })
 
 describe('focused Evidence navigation', () => {
+  it('lights only the current direct box even when another occurrence contains it', () => {
+    const anchorId = 'b_p1_1000_2000_8000_3200_2000_2100_6000_3100'
+    const link = { resultPath: ['records', 0, 'amount'], evidenceAnchorId: anchorId, page: 1, valueBoxes: [
+      { x0: 10, y0: 20, x1: 80, y1: 32 }, { x0: 20, y0: 21, x1: 60, y1: 31 },
+    ] }
+    const parsedDocument = withBoxEvidence(decodeParsedDocument(parsedFixture), [link])
+    const container = document.createElement('div')
+    container.innerHTML = '<div class="page" data-page-number="1"></div>'
+    document.body.append(container)
+    const key = 'amount'
+    const occurrences = [0, 1].map(index => ({ key, anchorId, occurrenceId: `${anchorId}_${index}`, index, total: 2 }))
+    renderHook(() => usePublishedEvidence({
+      containerRef: { current: container }, viewer: null, parsedDocument, attempt: null, active: true,
+      marks: { describe: new Map([[key, { name: key, value: '100', word: null, style: 'link' }]]),
+        selected: key, savedLinks: [{ key, link }], occurrences, currentOccurrence: 1, onSelect: ignoreSelection },
+    }))
+    const current = container.querySelectorAll<HTMLElement>('.parsed-evidence-value.current')
+    expect(Array.from(current, mark => mark.dataset.occurrenceId)).toEqual([`${anchorId}_1`])
+  })
+
   it('outlines selected attribution context without adding it to another value\'s click targets', () => {
     const parsed = decodeParsedDocument(parsedFixture), original = parsed.evidence_index.anchors.find(anchor => anchor.kind === 'text')!
     const anchors = [0, 1].map(index => ({ ...original, anchor_id: `a_p1_s${index}`,

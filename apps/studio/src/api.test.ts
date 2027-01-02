@@ -1,4 +1,3 @@
-import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ApiRequestError,
@@ -40,7 +39,7 @@ describe('durable extraction admission client', () => {
     sourceDocumentId: '44444444-4444-4444-8444-444444444444',
     sourceRepresentationRevisionId: '22222222-2222-4222-8222-222222222222',
     schemaRevisionId: '33333333-3333-4333-8333-333333333333',
-    strategy: 'ARTICLE', requestedModels: null, requestedSettings: { article: REFERENCE_ARTICLE },
+    strategy: 'ARTICLE', requestedModels: null, requestedSettings: { reader: 'vision-v1' as const },
     executionStatus: 'QUEUED', finalizedReview: null, batchExtractionId: null, createdAt: '2026-08-10T00:00:00.000Z',
   }
 
@@ -54,7 +53,7 @@ describe('durable extraction admission client', () => {
         return Promise.resolve(jsonResponse(attempt))
       }),
     )
-    const method = { models: null, settings: { article: REFERENCE_ARTICLE } }
+    const method = { models: null, settings: { reader: 'vision-v1' as const } }
     await expect(requestExtraction({
       id: extractionId, sourceRepresentationRevisionId: attempt.sourceRepresentationRevisionId,
       schemaRevisionId: attempt.schemaRevisionId, strategy: 'ARTICLE', method,

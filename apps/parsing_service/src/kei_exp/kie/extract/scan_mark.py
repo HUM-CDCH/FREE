@@ -1,5 +1,5 @@
 """Value marks on a scan (docs/adr/0031, "Scanned pages from the page image"): where no text layer places a value in
-a block the OCR model read, the block's crop of the rendered page is read once more, by Tesseract, only to learn
+a block the OCR model read, the block's crop of the rendered page is read once more, by RapidOCR, only to learn
 where its words print. Canonical text stays the only text: the second reading never changes a value, a span or a
 link's anchor, and where the two readings disagree at the value the link keeps its block mark.
 
@@ -11,46 +11,32 @@ swapped or partial reading is chosen by position.
 from __future__ import annotations
 
 import hashlib
-import io
-import logging
-import os
 import re
-import subprocess
 import threading
 import time
 from bisect import bisect_left
 from collections import OrderedDict
-from functools import cache
 from itertools import accumulate, pairwise
-from typing import NamedTuple
 
 import numpy as np
-from PIL import Image
 
-from kei_exp.kie.extract import desktop_tesseract
+from kei_exp.kie import local_ocr
 from kei_exp.kie.extract.value_mark import CONTEXT, SCALE, folded
-
-logger = logging.getLogger(__name__)
+from kei_exp.kie.local_ocr import Word
 
 Pixels = tuple[int, int, int, int]
 
 SLACK = 1             # every alignment within this many edits of the best must place the value alike
 MARGIN_PX = 6         # the crop reaches this far beyond the block's box
 PAD_PX = 48           # the crop's border, in its own paper tone: a white one on a grey page reads as one blot
-GROW_PX = 1           # a word's box grows by this on each side: Tesseract's boxes shave the outermost ink
+GROW_PX = 1           # include the outermost ink on each side of a word
 NARROWER = 0.9        # the marks' areas together stay under this share of the crop's
 MARKS = 64            # the most boxes a link carries (Studio's contract)
 LONGEST = 4000        # folded characters of a block, or of its reading, that are aligned
-LANGUAGES = "eng+dan+deu+fra"
+ROUND_SECONDS = 45    # Desktop shares this allowance across all placements in a reader round
 SECONDS = 30          # one reading's limit; none starts with less left of its call's allowance
 SHORTEST = 5          # on Desktop none starts with less left of its round, and one gets at most what is left
 KEPT = 512            # readings kept, the least recently used dropped first
-
-
-class Word(NamedTuple):
-    text: str
-    box: Pixels             # in the crop's pixels
-    line: tuple[int, ...]   # the reader's own line identity
 
 
 def _disorder(words: list[Word], size: tuple[int, int]) -> str | None:
@@ -215,97 +201,47 @@ class Scan:
         return boxes
 
 
-_DISABLE_SCAN_MARKS = frozenset({"0", "false", "no", "off"})
-_ENABLE_SCAN_MARKS = frozenset({"1", "true", "yes", "on"})
-
-
-def _service_disabled() -> bool:
-    """Whether non-desktop scan marks are turned off via FREE_SCAN_MARKS (fail-closed on unrecognized values)."""
-    raw = os.environ.get("FREE_SCAN_MARKS")
-    if raw is None:
-        return False
-    normalized = raw.strip().lower()
-    if normalized in _ENABLE_SCAN_MARKS:
-        return False
-    if normalized in _DISABLE_SCAN_MARKS:
-        return True
-    logger.warning("Unrecognized FREE_SCAN_MARKS setting, disabling scan marks")
-    return True
-
-
 def available(*, desktop: bool = False) -> bool:
-    """Recheck Desktop consent and models, or service toggle and Tesseract availability, before reading a crop."""
-    if desktop or os.environ.get("FREE_DESKTOP") == "1":
-        return desktop_tesseract.installed(LANGUAGES) is not None
-    if _service_disabled():
-        return False
-    return _service_available()
-
-
-@cache
-def _service_available() -> bool:
-    try:
-        listed = subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True, timeout=SECONDS,
-                                check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    missing = set(LANGUAGES.split("+")) - set(listed.stdout.split())
-    if missing:
-        logger.warning("Tesseract lacks %s: values on scans keep their block marks", sorted(missing))
-    return not missing
+    """Check the shared reader before starting a placement budget or reusing cached words."""
+    return local_ocr.available(desktop=desktop)
 
 
 def read(crop: np.ndarray, *, desktop: bool = False, seconds: float = SECONDS) -> list[Word] | None:
-    """The words Tesseract reads on the grey image `crop`, in its order, or None when it fails or takes more than
-    SECONDS (on Desktop, `seconds`). The crop gets a border in its own paper tone (the lower median of its outermost
-    ring)."""
-    is_desktop = desktop or os.environ.get("FREE_DESKTOP") == "1"
-    if not is_desktop and _service_disabled():
+    """Return RapidOCR words in unpadded crop pixels, or None if the reading failed."""
+    if crop.ndim != 2 or not crop.size:
         return None
-    try:
-        ring = np.concatenate([crop[0], crop[-1], crop[1:-1, 0], crop[1:-1, -1]])
-        tone = int(np.sort(ring)[(len(ring) - 1) // 2])
-        png = io.BytesIO()
-        Image.fromarray(np.pad(crop, PAD_PX, constant_values=tone)).save(png, format="PNG")
-        args = ["stdin", "stdout", "--oem", "1", "--psm", "6", "-l", LANGUAGES, "--dpi", str(72 * SCALE)]
-        if is_desktop:
-            installed = desktop_tesseract.installed(LANGUAGES)
-            if installed is None:
-                return None
-            # Set the TSV switch directly so a configuration file is never searched for.
-            output = installed.run([*args, "--tessdata-dir", str(installed.data), "-c", "tessedit_create_tsv=1"],
-                                   seconds, png.getvalue())
-        else:
-            done = subprocess.run(
-                ["nice", "-n", "10", "tesseract", *args, "tsv"], input=png.getvalue(), capture_output=True,
-                timeout=SECONDS, check=False, env={**os.environ, "OMP_THREAD_LIMIT": "1"})
-            if done.returncode:
-                raise OSError(done.stderr.decode("utf-8", "replace")[-200:])
-            output = done.stdout
-        crop_height, crop_width = crop.shape[:2]
-        words = []
-        for row in output.decode("utf-8").splitlines()[1:]:
-            cells = row.split("\t")
-            if cells[0] == "5" and cells[11].strip():  # a word; its box is left, top, width, height
-                left, top, width, height = (int(cell) for cell in cells[6:10])
-                wx0, wy0, wx1, wy1 = left - PAD_PX, top - PAD_PX, left + width - PAD_PX, top + height - PAD_PX
-                if wx1 <= 0 or wy1 <= 0 or wx0 >= crop_width or wy0 >= crop_height:
-                    continue
-                cx0, cy0, cx1, cy1 = max(0, wx0), max(0, wy0), min(crop_width, wx1), min(crop_height, wy1)
-                if cx0 < cx1 and cy0 < cy1:
-                    words.append(Word(cells[11], (cx0, cy0, cx1, cy1), tuple(int(cell) for cell in cells[1:5])))
-        return words
-    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as error:
-        # OCR text and host paths must not enter Desktop diagnostics.
-        if is_desktop:
-            logger.warning("Tesseract did not read a block: %s", type(error).__name__)
-        else:
-            logger.warning("Tesseract did not read a block: %r", error)
+    if max(crop.shape) > local_ocr.MAX_EDGE:
+        return []
+    # Shrink only the paper border on a long axis. Never resample a measured crop.
+    pad_y, pad_x = (min(PAD_PX, (local_ocr.MAX_EDGE - side) // 2) for side in crop.shape)
+    # Match the paper tone with the lower median of the outer ring.
+    ring = np.concatenate([crop[0], crop[-1], crop[1:-1, 0], crop[1:-1, -1]])
+    tone = int(np.sort(ring)[(len(ring) - 1) // 2])
+    padded = np.pad(crop, ((pad_y, pad_y), (pad_x, pad_x)), constant_values=tone)
+    reading = local_ocr.read_words(padded, seconds=seconds, desktop=desktop)
+    if reading is None:
         return None
 
+    height, width = crop.shape
+    ink_rows = np.any(crop != tone, axis=1)
+    words = []
+    for text, (x0, y0, x1, y1), line in reading:
+        # Discard padding alone. A word crossing the edge still anchors its neighbours,
+        # but growing that word's own mark past the edge will fail in Scan.place.
+        x0, y0 = max(0, x0 - pad_x), max(0, y0 - pad_y)
+        x1, y1 = min(width, x1 - pad_x), min(height, y1 - pad_y)
+        if x0 < x1 and y0 < y1 and text.strip():
+            # A detector line can extend into the next line's spacing. Remove only
+            # rows that are pure paper across the entire crop. Never hide a clipped edge.
+            if 0 < y0 and y1 < height:
+                ink = np.flatnonzero(ink_rows[y0:y1])
+                if ink.size:
+                    y0, y1 = y0 + int(ink[0]), y0 + int(ink[-1]) + 1
+            words.append(Word(text, (x0, y0, x1, y1), line))
+    return words
 
-# What Tesseract read on a crop, by the crop's own pixels: a block is read once for an extraction's partial and final
-# placements, on whichever thread asks first or again; a reading that failed is kept too, and not tried again.
+
+# Cache crop readings, including failures, across partial and final placements.
 _READINGS: OrderedDict[tuple, list[Word] | None] = OrderedDict()
 _LOCK = threading.Lock()
 
@@ -314,7 +250,7 @@ class Page:
     """One rendered page: its blocks are read at most once each, and none is begun with less than SECONDS left
     before `deadline` (`time.monotonic`). The alignment tables of one block at a time are held.
 
-    On Desktop `deadline` closes a shorter round (`desktop_tesseract.ROUND_SECONDS`), and keeping SECONDS in hand
+    On Desktop `deadline` closes a shorter round (`ROUND_SECONDS`), and keeping SECONDS in hand
     would let readings begin only in its first ROUND_SECONDS - SECONDS. There a reading begins while SHORTEST are
     left, limited to what is left, so none still runs after `deadline` either; one cut short by it is not kept."""
 

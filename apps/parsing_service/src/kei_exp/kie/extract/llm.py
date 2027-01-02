@@ -18,25 +18,22 @@ import os
 import re
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
+import base64
 
 import requests
 
-_ORIG_REQUESTS_POST = requests.post
+from kei_exp.provider_http import post, require_success
+from kei_exp.files import load_dotenv
+
 _THREAD_LOCAL = threading.local()
 
 
-def _http_post(url: str, *, json: dict, headers: dict[str, str], timeout: float):
-    if requests.post is not _ORIG_REQUESTS_POST:
-        return requests.post(url, json=json, headers=headers, timeout=timeout)
-    session = getattr(_THREAD_LOCAL, "session", None)
-    if session is None:
-        session = requests.Session()
-        _THREAD_LOCAL.session = session
-    return session.post(url, json=json, headers=headers, timeout=timeout)
+def _http_post(url, **options):
+    return post(url, pool=_THREAD_LOCAL, **options)
 
-from kei_exp.files import load_dotenv
 
 load_dotenv()
 EXTRACT_URL = os.environ.get("KEI_EXTRACT_URL", "http://127.0.0.1:8002/v1/chat/completions")
@@ -48,7 +45,16 @@ NUEXTRACT_MODEL = os.environ.get("KEI_NUEXTRACT_MODEL", "numind/NuExtract3-FP8")
 
 
 class ModelOutputError(ValueError):
-    """The model answered, but not with the JSON asked for; the message carries the start of the reply."""
+    """The model answered, but its reply did not satisfy the requested contract."""
+
+
+class RateLimitError(requests.HTTPError):
+    """HTTP 429 from the provider; preserves requests.HTTPError compatibility while carrying http_status=429."""
+    http_status: int = 429
+
+    def __init__(self, *args, attempts: tuple[str, ...] = (), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.attempts = tuple(attempts)
 
 
 class TemplateError(ValueError):
@@ -63,7 +69,7 @@ class Reply:
     output_tokens: int | None
     finish: str | None
     seconds: float
-    attempts: tuple[str, ...] = ()      # refused earlier attempts of this call, each as the server's words
+    attempts: tuple[str, ...] = ()      # refused earlier attempts, without provider-supplied prose
 
 
 # A refusal that names structured output as unsupported, in the wordings vLLM and OpenAI-compatible proxies
@@ -78,12 +84,54 @@ UNSUPPORTED = re.compile(r"(?is)(response_format|json_schema|structured output|g
 THINKING_OFF = {"enable_thinking": False}
 
 
-def _messages(system: str, user: str, schema: dict | None) -> list[dict]:
+def image_token_reserve(images: Sequence[tuple[str, bytes]]) -> int:
+    """Check direct CLI image payloads under the same limits as rendered PDF pages."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    from kei_exp.kie.extract.durable import vision_image_reserve
+
+    refs = []
+    try:
+        if not 1 <= len(images) <= 4:
+            raise ValueError
+        for mime, data in images:
+            if mime not in ("image/jpeg", "image/png") or not isinstance(data, bytes):
+                raise ValueError
+            with Image.open(BytesIO(data), formats=["JPEG", "PNG"]) as image:
+                if (mime != f"image/{image.format.lower()}" or max(image.size) > 16384
+                        or image.width * image.height > 40_000_000 or getattr(image, "is_animated", False)):
+                    raise ValueError
+                image.load()
+                refs.append({"width_px": image.width, "height_px": image.height})
+    except (OSError, ValueError, TypeError, SyntaxError, Image.DecompressionBombError):
+        raise ValueError("invalid PDF image payload") from None
+    return vision_image_reserve(refs)
+
+
+def _with_images(user: str, images: Sequence[tuple[str, bytes]] | None) -> str | list[dict[str, Any]]:
+    if not images:
+        return user
+    blocks: list[dict[str, Any]] = [{"type": "text", "text": user}]
+    for mime, payload in images:
+        encoded = base64.b64encode(payload).decode("ascii")
+        blocks.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+    return blocks
+
+
+def _messages(
+    system: str,
+    user: str,
+    schema: dict | None,
+    *,
+    images: Sequence[tuple[str, bytes]] | None = None,
+) -> list[dict]:
     """Show the reply shape as well as constraining it; tokenization counts exactly these messages. A schema marked
     `x-free-hidden` (a stage whose instruction already states its reply's shape) constrains without being shown."""
     if schema is not None and not schema.get("x-free-hidden"):
         system += "\nReply JSON schema:\n" + json.dumps(_plain(schema), ensure_ascii=False, separators=(",", ":"))
-    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    return [{"role": "system", "content": system}, {"role": "user", "content": _with_images(user, images)}]
 
 
 class Chat(Protocol):
@@ -106,10 +154,18 @@ class OpenAIChat:
         return {"model": self.model, "add_generation_prompt": True, "messages": _messages(system, user, schema),
                 "chat_template_kwargs": dict(THINKING_OFF)}
 
-    def request_body(self, *, system: str, user: str, schema: dict | None, max_tokens: int | None = None) -> dict:
+    def request_body(
+        self,
+        *,
+        system: str,
+        user: str,
+        schema: dict | None,
+        max_tokens: int | None = None,
+        images: Sequence[tuple[str, bytes]] | None = None,
+    ) -> dict:
         payload: dict[str, Any] = {
             "model": self.model, "temperature": 0, "max_tokens": max_tokens or self.max_tokens,
-            "messages": _messages(system, user, schema), "chat_template_kwargs": dict(THINKING_OFF),
+            "messages": _messages(system, user, schema, images=images), "chat_template_kwargs": dict(THINKING_OFF),
         }
         if schema is None:
             constrained = payload
@@ -121,16 +177,29 @@ class OpenAIChat:
                 "name": "reply", "schema": _plain(schema), "strict": True}}}
         return constrained
 
-    def complete(self, *, system: str, user: str, schema: dict | None, max_tokens: int | None = None) -> Reply:
-        constrained = self.request_body(system=system,user=user,schema=schema,max_tokens=max_tokens)
+    def complete(
+        self,
+        *,
+        system: str,
+        user: str,
+        schema: dict | None,
+        max_tokens: int | None = None,
+        images: Sequence[tuple[str, bytes]] | None = None,
+    ) -> Reply:
+        constrained = self.request_body(system=system, user=user, schema=schema, max_tokens=max_tokens, images=images)
         payload = {key:value for key,value in constrained.items() if key != "response_format"}
         started = time.monotonic()
         attempts: tuple[str, ...] = ()
         response = _http_post(self.url, json=constrained, headers=self.headers, timeout=self.timeout)
         refusal = getattr(response, "text", "") or ""
         if "response_format" in constrained and response.status_code == 400 and UNSUPPORTED.search(refusal):
-            attempts = (f"HTTP 400: {refusal[:300]}",)
-            response = _http_post(self.url, json=payload, headers=self.headers, timeout=self.timeout)
+            attempts = ("HTTP 400: response_format unsupported" if "unsupported" in refusal.lower()
+                        else "HTTP 400: response_format not supported",)
+            try:
+                response = _http_post(self.url, json=payload, headers=self.headers, timeout=self.timeout)
+            except Exception as exc:
+                exc.attempts = attempts
+                raise
         return _reply(response, started, attempts)
 
 
@@ -201,15 +270,32 @@ class NuExtractChat:
 
 
 def _reply(response, started: float, attempts: tuple[str, ...], *, on_content=None) -> Reply:
-    response.raise_for_status()
-    body = response.json()
-    choice = body["choices"][0]
-    if on_content is not None:
-        on_content(choice["message"].get("content") or "", choice.get("logprobs"))
-    usage = body.get("usage") or {}
-    return Reply(text=choice["message"].get("content") or "", input_tokens=usage.get("prompt_tokens"),
-                 output_tokens=usage.get("completion_tokens"), finish=choice.get("finish_reason"),
-                 seconds=time.monotonic() - started, attempts=attempts)
+    if getattr(response, "status_code", None) == 429:
+        raise RateLimitError("HTTP 429 rate limited", response=response, attempts=attempts)
+    try:
+        require_success(response)
+        body = response.json()
+        choice = body["choices"][0]
+        message = choice["message"]
+        if not isinstance(message, dict):
+            raise ModelOutputError(f"Expected dict message, got {type(message).__name__}")
+        content = message.get("content")
+        if content is not None and not isinstance(content, str):
+            raise ModelOutputError(f"Expected string message content, got {type(content).__name__}")
+        text = content or ""
+        if on_content is not None:
+            on_content(text, choice.get("logprobs"))
+        usage = body.get("usage") or {}
+        return Reply(text=text, input_tokens=usage.get("prompt_tokens"),
+                     output_tokens=usage.get("completion_tokens"), finish=choice.get("finish_reason"),
+                     seconds=time.monotonic() - started, attempts=attempts)
+    except Exception as exc:
+        if attempts:
+            try:
+                exc.attempts = tuple(attempts)
+            except (AttributeError, TypeError):
+                pass
+        raise
 
 
 # The annotations FREE writes into a reply schema (`schema.json_schema`); constrained decoding never sees them.
@@ -322,4 +408,4 @@ def parse_json(text: str) -> Any:
                 pending.extend(value)
         return decoded
     except (ValueError, RecursionError) as error:
-        raise ModelOutputError(f"the model did not return JSON ({error}): {text[:500]!r}") from error
+        raise ModelOutputError(f"the model did not return JSON ({type(error).__name__})") from None

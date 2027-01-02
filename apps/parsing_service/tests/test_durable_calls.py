@@ -313,7 +313,8 @@ def test_streamed_places_are_only_the_closed_ones():
 def test_streamed_progress_saves_the_same_output_in_one_request(monkeypatch, stage):
     from kei_exp.kie.extract import captured_provider
     posted, shown, committed = [], [], {}
-    def post(url, json, timeout, stream=False):
+    def post(url, json, timeout, stream=False, *, allow_redirects):
+        assert not allow_redirects
         posted.append((url, json, stream))
         return Streamed(REPLY)
     monkeypatch.setattr(captured_provider.requests, "post", post)

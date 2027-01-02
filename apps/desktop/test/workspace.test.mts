@@ -106,6 +106,32 @@ test('scan positioning has no session switch or configurable executable path', a
   assert.equal(q.db.prepare("SELECT count(*) n FROM preference WHERE key LIKE '%scan%'").get().n, 0)
 })
 
+test('RapidOCR RPC accepts only the offered revision and cannot change the import OCR preference', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'free-ws-rapidocr-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const transfers = []
+  const preparation = new Preparation(root, async (_, assets) => { transfers.push(assets) })
+  const { call } = start(t, undefined, preparation)
+  const state = await call('state')
+  const kind = 'rapidocr'
+  const item = state.modelInventory.find(entry => entry.kind === kind)
+  assert.equal(item.repo, 'pypi/rapidocr')
+  assert.equal(item.installed, false)
+  const request = { kind, revision: item.revision }
+  await assert.rejects(call('setPreferences', { ocrModel: kind }))
+  await assert.rejects(call('downloadWeights', { ...request, directory: root }))
+  await assert.rejects(call('downloadWeights', { items: [{ ...request, url: 'https://other.invalid/' }] }))
+  await assert.rejects(call('downloadWeights', { ...request, revision: models.surya.revision }))
+  assert.deepEqual(await call('verifyWeights', { kind }), { kind, valid: false })
+  assert.equal(transfers.length, 0)
+  await call('downloadWeights', request)
+  await preparation.finish()
+  assert.equal(transfers.length, 1)
+  assert.equal(transfers[0].length, 1)
+  assert.equal(transfers[0][0].repo, item.repo)
+  assert.deepEqual((await call('state')).preferences, state.preferences)
+})
+
 test('RPC strict method boundary', async (t) => {
   const { call } = start(t)
   for (const fn of [

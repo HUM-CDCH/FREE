@@ -163,7 +163,7 @@ function makeDurableState(overrides: Partial<DurableState> = {}): DurableState {
       ordinal: 1,
       schemaRevisionId: REV_1,
       schemaTree: { recordDescription: 'One article', schemaNodes: [titleNode] },
-      method: { models: null, settings: { article: REFERENCE_ARTICLE } },
+      method: { models: null, settings: { reader: 'vision-v1' as const } },
     },
     records: [{ ordinal: 0, page: 1 }],
     reading: [],
@@ -446,7 +446,7 @@ describe('BatchApi and ProjectApi fail-closed Desktop guards', () => {
         schemaRevisionId: REV_1,
         strategy: 'ARTICLE',
         sourceDocumentIds: [DOC_A_ID],
-        method: { models: null, settings: { article: REFERENCE_ARTICLE } },
+        method: { models: null, settings: { reader: 'vision-v1' as const } },
       }),
     ).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
     expect(() =>

@@ -95,7 +95,7 @@ function makeState(overrides: Partial<DurableState> = {}): DurableState {
       ordinal: 1,
       schemaRevisionId: 'schema-rev-1',
       schemaTree: { recordDescription: 'Item', schemaNodes: [titleNode] },
-      method: { unified: { defaults: 12 }, models: { fields: null, reasoning: null } },
+      method: { settings: { unified: { defaults: 12 } }, models: null },
       resolved: { startPage: 2, catalogConcurrency: 2 },
     },
     records: [{ ordinal: 0, page: 1 }],
@@ -971,7 +971,7 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
             selection: {
               ...makeState().selection,
               target: { id: 'conn-big', model: 'gpt-5', contextTokens: 128_000, maxTokens: 32_768 },
-              method: { models: null, settings: { unified: { input_tokens: 100_000, overlap: 2, candidates: 4, headings: true, entry_version: 13 } } },
+              method: { models: null, settings: { unified: { defaults: 12, input_tokens: 100_000, overlap: 2, candidates: 4, headings: true, entry_version: 13 } } },
             } as never,
           })}
           acknowledged={3}
@@ -997,7 +997,7 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
               ...makeState().selection,
               target: { id: 'conn-big', model: 'gpt-5', contextTokens: 128_000, maxTokens: 32_768 },
               reasoningTarget: { id: 'conn-small', model: 'qwen', contextTokens: 32_768, maxTokens: 8_192 },
-              method: { models: null, settings: { unified: { input_tokens: 40_000, overlap: 2, candidates: 4, headings: true, entry_version: 13 } } },
+              method: { models: null, settings: { unified: { defaults: 12, input_tokens: 40_000, overlap: 2, candidates: 4, headings: true, entry_version: 13 } } },
             } as never,
           })}
           acknowledged={3}
@@ -1219,7 +1219,7 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
           state={makeState({
             selection: {
               ...makeState().selection,
-              method: { models: null, settings: { unified: { input_tokens: 28_000, output_tokens: 16_384, overlap: 100, candidates: 4, headings: true, entry_version: 13 } } },
+              method: { models: null, settings: { unified: { defaults: 12, input_tokens: 28_000, output_tokens: 16_384, overlap: 100, candidates: 4, headings: true, entry_version: 13 } } },
             } as never,
           })}
           acknowledged={3}
@@ -1312,7 +1312,7 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
               ...makeState().selection,
               target: oldTarget,
               reasoningTarget: null,
-              method: { models: null, settings: { unified: { input_tokens: 20_000, output_tokens: 16_384, overlap: 2, candidates: 4, headings: true, entry_version: 13 } } },
+              method: { models: null, settings: { unified: { defaults: 12, input_tokens: 20_000, output_tokens: 16_384, overlap: 2, candidates: 4, headings: true, entry_version: 13 } } },
             } as never,
           } as never)}
           acknowledged={7}
@@ -1353,7 +1353,7 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
         ordinal: 2,
         target: oldTarget,
         reasoningTarget: oldTarget,
-        method: { models: null, settings: { unified: { input_tokens: 16_000, output_tokens: 4_096, overlap: 2, candidates: 4, headings: true, entry_version: 13 } } },
+        method: { models: null, settings: { unified: { defaults: 12, input_tokens: 16_000, output_tokens: 4_096, overlap: 2, candidates: 4, headings: true, entry_version: 13 } } },
       },
     } as never)
     render(

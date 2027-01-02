@@ -57,7 +57,7 @@ export function ReviewHistory({ value, onBack, onCompare, ...history }:
 
 type Guidance = Pick<RailChatProps,
   'chat' | 'onGenerate' | 'run' | 'corrections' | 'control' | 'latest' | 'readOnly' | 'project' |
-  'capabilities' | 'executableBlocker' | 'maxMessageLength'>
+  'capabilities' | 'pdfRecipients' | 'executableBlocker' | 'maxMessageLength'>
 type Template = Pick<SchemaPanelProps,
   'schema' | 'recordScope' | 'sourceDocumentName' | 'sourceRepresentationId' | 'schemaName' |
   'onClearDraft' | 'onRenameSchema' | 'previewWorkbook'>

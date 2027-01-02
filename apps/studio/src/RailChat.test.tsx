@@ -241,8 +241,11 @@ describe('RailChat', () => {
 
   it('runs the extraction from its step, with keys 1 and Esc', () => {
     const start = vi.fn()
-    renderChat({ recordScope: { value: 'records', onChange: vi.fn() }, run: { start, available: true, unavailableReason: null } })
+    const pdfRecipients = 'Field values: Reader · Reasoning: Checker'
+    renderChat({ recordScope: { value: 'records', onChange: vi.fn() }, run: { start, available: true, unavailableReason: null },
+      pdfRecipients: { label: pdfRecipients, binding: 'shown' } })
     const step = screen.getByRole('region', { name: 'Run extraction' })
+    expect(within(step).getByText(pdfRecipients)).toBeVisible()
     fireEvent.keyDown(step, { key: '1' })
     expect(start).toHaveBeenCalledOnce()
   })
@@ -1932,6 +1935,9 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     expect(startRun).toHaveBeenCalledExactlyOnceWith(RUN_TOKEN)
 
     startRun.mockClear()
+    const oldOffer = { ...runOffer, pdfBinding: 'different-models' }
+    runView.rerender(<RunHarness heard={{ action: 'confirm', offer: oldOffer, extractToken: RUN_TOKEN }} />)
+    expect(startRun).not.toHaveBeenCalled()
     runView.rerender(<RunHarness heard={null} />)
     fireEvent.click(screen.getByRole('button', { name: /^Run extraction$/i }))
     expect(startRun).toHaveBeenCalledExactlyOnceWith()
@@ -1984,6 +1990,7 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
       progress: 'Paused',
       toCheck: null,
     }
+    let pdfRecipients: RailChatProps['pdfRecipients']
     function RestartHarness({ heard }: { heard: ReturnType<typeof useSchemaChat>['heard'] }) {
       const chat = useSchemaChat({ schema: rev2Schema })
       return (
@@ -1992,6 +1999,7 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
           chat={{ ...chat, heard, clearHeard }}
           sourceDocumentName="a.pdf"
           recordScope={{ value: 'records', onChange: vi.fn() }}
+          pdfRecipients={pdfRecipients}
           run={{ start: restartStart, available: true, unavailableReason: null }}
           control={{
             busy: false,
@@ -2014,6 +2022,19 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     restartView.rerender(<RestartHarness heard={null} />)
     expect(restartStart).toHaveBeenCalledExactlyOnceWith(RESTART_TOKEN)
     restartView.unmount()
+
+    // A changed recipient while Stop drains needs a new, explicit choice even if the labels match.
+    restartStart.mockClear()
+    restartLatest = { ...restartLatest, status: 'PAUSED' }
+    pdfRecipients = { label: 'Reader', binding: 'first' }
+    const changed = render(<RestartHarness heard={null} />)
+    fireEvent.click(screen.getByRole('button', { name: /Run again with the current template/ }))
+    expect(stopCommand).toHaveBeenCalledTimes(2)
+    restartLatest = { ...restartLatest, status: 'STOPPED' }
+    pdfRecipients = { label: 'Reader', binding: 'next' }
+    changed.rerender(<RestartHarness heard={null} />)
+    expect(restartStart).not.toHaveBeenCalled()
+    changed.unmount()
 
     // (e) Chat-confirmed "yes" on apply-run proposal forwards extractToken to run.start(token)!
     const APPLY_RUN_TOKEN = '75757575-7575-4757-8757-757575757575'

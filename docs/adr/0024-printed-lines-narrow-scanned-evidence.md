@@ -15,10 +15,11 @@ locatable Evidence under the product contract (item 4), and an Evidence Anchor n
 [0029](0029-article-evidence-locates-its-value.md) has since removed that text-layer narrowing: every mark stays the
 whole block, text layer or not, until Printed Lines narrow it.
 [0031](0031-a-value-mark-is-placed-from-the-source-pdf.md) has since marked the value inside its block where the PDF
-carries a text layer the page image confirms, and, on a scan without one, where the page image read by Tesseract
-shows the value's whole printed words once; what that refuses still waits for Printed Lines.
+carries a text layer the page image confirms, and, on a scan without one, where the page image
+confirms the whole printed words. [0050](0050-vision-first-extraction-and-box-evidence.md) now
+places new PDF Evidence directly and uses RapidOCR for local word recovery.
 
-Nothing finer exists. Surya (surya-ocr 0.22.1), the default OCR model, returns one box per block; on 3 pages probed
+At the time of this proposal Surya (surya-ocr 0.22.1) was the default OCR model. It returned one box per block. On 3 pages probed
 its full-page output held no nested line boxes. A segment Surya read keeps that one box (`PageSegment` in
 `pagefile.py`), and parsed_document.v2 gives each text observation one bbox (`parsed-document.ts`). The recipe
 path used source lines split on newlines because Surya supplied block geometry without line geometry.

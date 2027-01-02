@@ -17,7 +17,7 @@ def request():
     return run.ExtractRequest(schema={"recordDescription": "Archive", "schemaNodes": [
         {"id": "t", "name": "title", "type": "verbatim-string"},
         {"id": "a", "name": "items", "type": "array", "itemType": "verbatim-string"}]},
-        options={"strategy": "article"})
+        options=run.historical_options("article"))
 
 
 def test_archive_dispatch_and_preview_preserve_every_selected_character():
@@ -213,7 +213,7 @@ def test_multipage_source_spans_triggers_bounded_recall_sweep_while_two_page_sta
         assert len(res_v1["contexts"]) == 1
         assert not any(issue["code"] == "context_fallback" for issue in res_v1["issues"])
 
-    # 4) Default Options(strategy="article") pins batches_version=2, and durable_extract.effective emits planner=1.
+    # 4) The historical reference method pins batches_version=2, and durable_extract.effective emits planner=1.
     from kei_exp.kie.extract import models as extraction_models
 
     class DummyLease:
@@ -318,7 +318,7 @@ def test_batches_v2_preserves_bulk_rows_and_full_context_derived_fields():
     counter.context_tokens = 32_768
     res_rows = run.dispatch(
         None, doc_rows,
-        run.ExtractRequest(schema=schema_rows, options={"strategy": "article"}),
+        run.ExtractRequest(schema=schema_rows, options=run.historical_options("article")),
         Router(Instruct(rows_reply), Instruct(rows_reply)),
         counter={"fields": counter, "reasoning": counter},
     )
@@ -347,7 +347,7 @@ def test_batches_v2_preserves_bulk_rows_and_full_context_derived_fields():
 
     res_derived = run.dispatch(
         None, doc_derived,
-        run.ExtractRequest(schema=schema_derived, options={"strategy": "article"}),
+        run.ExtractRequest(schema=schema_derived, options=run.historical_options("article")),
         Router(Instruct(derived_fields_reply), Instruct(derived_reason_reply)),
         counter={"fields": counter, "reasoning": counter},
     )
@@ -487,7 +487,7 @@ def test_batches_v2_asymmetric_contexts_metadata_only_and_recall_ceilings(monkey
     counter_17k.context_tokens = 17_000
     meta_calls_v2 = []
     res_meta_v2 = run.dispatch(
-        None, four_page_doc, run.ExtractRequest(schema=meta_only, options={"strategy": "article"}),
+        None, four_page_doc, run.ExtractRequest(schema=meta_only, options=run.historical_options("article")),
         Router(Instruct(lambda s, u, sp: (meta_calls_v2.append(u), {"doc_title": "Main Report Title"})[1]),
                Instruct(lambda *_: {})),
         counter={"fields": counter_17k, "reasoning": counter_17k},
@@ -577,7 +577,7 @@ def test_batches_v2_asymmetric_contexts_metadata_only_and_recall_ceilings(monkey
     derived_schema = run.ExtractRequest(schema={"recordDescription": "Survey", "schemaNodes": [
         {"id": "t", "name": "title", "type": "verbatim-string"},
         {"id": "s", "name": "summary", "type": "string", "evidencePolicy": "derived"},
-    ]}, options={"strategy": "article"}).schema_
+    ]}, options=run.historical_options("article")).schema_
     arch = archive_fields(derived_schema.record_nodes)
     derived_nodes = {("summary",): derived_schema.record_nodes[1]}
     pw_v2 = PremiseWindows(tbl_doc, derived_schema, arch, derived_nodes, value_only_prompt=True, allow_long_literal=True)
@@ -627,7 +627,7 @@ def test_batches_v2_asymmetric_contexts_metadata_only_and_recall_ceilings(monkey
     assert durable_meta["records"][0]["doc_title"] == "Main Report Title"
 
     giant_meta_doc = evidence(make_passages(["Giant " + "word " * 14_000], page=1))
-    for meta_req in (run.ExtractRequest(schema=meta_only, options={"strategy": "article"}), meta_no_batch):
+    for meta_req in (run.ExtractRequest(schema=meta_only, options=run.historical_options("article")), meta_no_batch):
         with pytest.raises(RootUnanswered, match="article_root_unanswered"):
             run.dispatch(None, giant_meta_doc, meta_req, Router(Instruct(lambda *_: {}), Instruct(lambda *_: {})),
                          counter={"fields": reason_12k, "reasoning": reason_12k})
@@ -636,7 +636,7 @@ def test_batches_v2_asymmetric_contexts_metadata_only_and_recall_ceilings(monkey
         *make_passages(["Giant " + "word " * 14_000], page=1),
         *make_passages(["Readable Report Title"], page=2),
     ])
-    for meta_req in (run.ExtractRequest(schema=meta_only, options={"strategy": "article"}), meta_no_batch):
+    for meta_req in (run.ExtractRequest(schema=meta_only, options=run.historical_options("article")), meta_no_batch):
         res_partial_meta = run.dispatch(
             None, partial_meta_doc, meta_req,
             Router(Instruct(lambda *_: {"doc_title": "Readable Report Title"}), Instruct(lambda *_: {})),
@@ -680,7 +680,7 @@ def test_batches_v2_asymmetric_contexts_metadata_only_and_recall_ceilings(monkey
     ]
     heavy_schema_req = run.ExtractRequest(
         schema={"recordDescription": "Archive", "schemaNodes": heavy_nodes},
-        options={"strategy": "article"},
+        options=run.historical_options("article"),
     )
     f_ovh = Instruct(lambda *_: {"title": "@1|Line 0", "items": ["@2|Line 1"], **{f"extra_{i}": None for i in range(22)}})
     res_ovh = run.dispatch(None, guard_doc, heavy_schema_req, Router(f_ovh, Instruct(guard_reason_ok)),
@@ -1006,7 +1006,7 @@ def test_r4_04_r4_05_r4_06_r4_08_metadata_preflight_carried_nuextract_and_mixed(
         def __init__(self, fn):
             CountingChat.__init__(self, fn)
 
-    default_article_req = run.ExtractRequest(schema=meta_schema, options={"strategy": "article"})
+    default_article_req = run.ExtractRequest(schema=meta_schema, options=run.historical_options("article"))
     nu_chat = FakeNuExtract(lambda *_: {"doc_title": "NuExtract Metadata Title"})
     inst_reason = Instruct(lambda *_: {})
     admitted_opts = models.admitted_article(

@@ -1,7 +1,8 @@
-import { pool, type ResearcherProjectStore } from 'db'
+import { canonicalPackageStore, pool, type ResearcherProjectStore } from 'db'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDurableRepository, DurableNotFound } from 'extraction/durable'
 import * as dbos from '../server/dbos.js'
+import { parsedDocumentFromKeiExp } from './_kei_exp.js'
 import { createResearcherApiHandlers, discoveryProgress } from './durable_extractions'
 
 vi.mock('extraction/durable', async importOriginal => ({
@@ -27,6 +28,48 @@ describe('durable extraction reads require an owned runtime head',()=> {
     expect(response.status).toBe(503)
     expect(await response.json()).not.toHaveProperty('protocol')
   })
+})
+
+it.each(['ARTICLE', 'CATALOG'])('reads live PDF %s snapshots without polling historical preview calls', async strategy => {
+  const state = { strategy, status: 'RUNNING', counts: { inFlight: 1 }, attempt: { id: 'attempt' },
+    selection: { resolved: { options: { reader: 'vision-v1' } } } }
+  vi.mocked(createDurableRepository).mockReturnValue({ read: vi.fn().mockResolvedValue(state) } as never)
+  const query = vi.spyOn(pool, 'query').mockResolvedValue({ rows: [] } as never)
+  const events = vi.spyOn(dbos, 'studioDbos').mockReturnValue({ kei: { getEvent: vi.fn() } } as never)
+  expect(await (await createResearcherApiHandlers(store).GET(request())).json()).toEqual(state)
+  expect(query).not.toHaveBeenCalled()
+  expect(events).not.toHaveBeenCalled()
+})
+
+it('allows corrections only for the direct boxes saved with this value', async () => {
+  const sha256 = 'a'.repeat(64)
+  const { document } = parsedDocumentFromKeiExp('synthetic', {
+    result_version: 5, generation: 'g1', recipe: { source_sha256: sha256, transcriber: 'page_index', model: null },
+    effective: { word_sources: ['none'] }, page_count: 1, started: null, seconds: 1, status: 'success',
+    incomplete: null, pages: { '1': { sha256, complete: true } },
+  }, [{ generation: 'g1', page: 1, size_pt: [600, 800], segments: [], complete: true, warnings: [] }],
+  { sha256, originalFilename: 'sample.pdf', byteSize: 123 }, new Date('2026-01-01T00:00:00Z'))
+  vi.spyOn(pool, 'query').mockResolvedValue({ rows: [{ artifactReference: 'fixture', artifactSha256: sha256 }] } as never)
+  vi.spyOn(canonicalPackageStore, 'read').mockImplementation(async (_, part) =>
+    ({ bytes: new TextEncoder().encode(part === 'source' ? JSON.stringify(document) : '') }) as never)
+  const anchorId = 'b_p1_1000_2000_8000_3200'
+  const occurrenceId = anchorId + '_0'
+  const saved = { anchorId, occurrenceIds: [occurrenceId], producer: { kind: 'box', page: 1, text: 'Hill', boxes_pt: [[10, 20, 80, 32]] } }
+  const saveCorrection = vi.fn(async (_id, _value, body, context) =>
+    context({ evidence: [saved], grounding: 'grounded' }, body.evidence, 'revision'))
+  vi.mocked(createDurableRepository).mockReturnValue({ saveCorrection } as never)
+  const api = createResearcherApiHandlers(store)
+  const correct = (chosen: string, occurrence: string) => api.POST(new Request(request().url + '/values/site', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'EDITED', value: 'Hill', evidence: [{ anchorId: chosen, occurrenceIds: [occurrence] }] }),
+  }))
+  const response = await correct(anchorId, occurrenceId)
+  expect(response.status).toBe(200)
+  const result = await response.json()
+  expect(result.source).toEqual({ scope: 'correction-anchors', excerpts: [{ anchorId, occurrenceIds: [occurrenceId], text: 'Hill' }] })
+  expect(result.modelEvidence[0].producer).not.toHaveProperty('boxes_pt')
+  expect((await correct(anchorId, anchorId + '_1')).status).toBe(422)
+  expect((await correct('b_p1_1100_2000_8000_3200', occurrenceId)).status).toBe(422)
 })
 
 it('keeps the successful Article root preview until the first snapshot and drops failed or superseded reads',async()=>{

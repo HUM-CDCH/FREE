@@ -3,9 +3,8 @@ import {
   BATCH_EXTRACTION_SELECTION_LIMIT,
   PILOT_BATCH_SELECTION_LIMIT,
 } from 'extraction/batch'
-import { extractionMethodIntentSchema, settingsFit } from 'extraction/extraction-method'
 import { canonicalUuidSchema } from './projectContext.contract.js'
-import { extractionStrategySchema, methodRuleIssues } from './extraction.contract.js'
+import { extractionStrategySchema, startMethodSchema } from './extraction.contract.js'
 
 export { BATCH_EXTRACTION_SELECTION_LIMIT, PILOT_BATCH_SELECTION_LIMIT }
 
@@ -33,24 +32,9 @@ export const batchExtractionRequestSchema = z
       .min(1)
       .max(BATCH_EXTRACTION_SELECTION_LIMIT)
       .refine((ids) => new Set(ids).size === ids.length),
-    /** The saved method the start view showed: Article or unified Catalog settings. */
-    method: extractionMethodIntentSchema,
+    method: startMethodSchema,
   })
   .strict()
-  .refine(batchMethodFitsStrategy, {
-    path: ['method', 'settings'],
-    message: 'The saved settings do not match this Extraction Strategy.',
-  })
-  .superRefine(methodRuleIssues)
-
-/** A batch's settings are its strategy's: the Article ones or the unified Catalog ones. */
-export function batchMethodFitsStrategy(request: {
-  strategy: z.output<typeof extractionStrategySchema>
-  method: z.output<typeof extractionMethodIntentSchema>
-}): boolean {
-  return settingsFit(request.strategy, request.method.settings)
-}
-
 
 export const batchExtractionEstimateBasisSchema = z.enum([
   'progress',

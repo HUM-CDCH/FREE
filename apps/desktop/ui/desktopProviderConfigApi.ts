@@ -1,6 +1,5 @@
 import { decodeExtractionRouteKey } from '../../studio/shared/modelTargetKey.ts'
 import * as React from 'react'
-import { activeSettings, type ExtractionSettings } from 'extraction/extraction-method'
 import { isCliProvider } from '../../studio/shared/providerCatalog.ts'
 import type { ExtractionModelListing } from '../../studio/shared/extraction.contract'
 import {
@@ -20,7 +19,6 @@ import {
   type ProviderConfigLoadResult,
 } from '../../studio/src/providerConfigApi'
 import { Button, Pill } from '../../studio/src/ui'
-import { supportsDesktopArticlePins } from '../src/article-pins.ts'
 import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
 import type { OcrModel } from '../src/models.ts'
 import {
@@ -149,22 +147,6 @@ export function desktopBaseUrlIssue(provider: ProviderKind, baseUrl: string): st
     return 'API base must be an absolute HTTP or HTTPS URL.'
   }
   return null
-}
-
-/**
- * Desktop Article capability gate matching `apps/desktop/src/engine.ts` and `reader.py`:
- * only the `source_spans` reader regime is supported for Article extraction on Desktop,
- * while `grounding_overflow` (`Check in windows` / `Leave unchecked`) and all Catalog controls remain active.
- */
-export function desktopArticleIssue(settings: ExtractionSettings): string | null {
-  if (!settings.article) return null
-  if (!supportsDesktopArticlePins(settings.article)) {
-    return 'Desktop supports the source-spans reader only.'
-  }
-  const active = activeSettings(settings, 'ARTICLE')
-  return 'article' in active && active.article.reading === 'source_spans'
-    ? null
-    : 'Desktop supports the source-spans reader only.'
 }
 
 /**
@@ -458,13 +440,12 @@ export function createDesktopProviderConfigApi(
       baseUrlIssue: desktopBaseUrlIssue,
       normalizeBaseUrl: normalizeDesktopBaseUrl,
       serverManagesAddressKeyRemoval: true,
-      articleIssue: desktopArticleIssue,
       shouldAutoProbe: (connection, context) =>
         shouldAutoProbeDesktopConnection(connection, savedBaseUrls, context),
       ingestionSourceCopy:
         'Choose the local OCR engine and layout detector on this device. Applies to new imports and reprocessing.',
       extractionModelCopy: {
-        source: 'Choose models from your configured connections for field values and reasoning.',
+        source: 'Choose models that accept PDF page images for extraction.',
         group: 'Configured extraction models',
         empty: 'No extraction model is configured yet. Add a connection in the Connections tab first.',
         hint: 'Field values and reasoning can run on separate models, or reasoning can follow field values.',

@@ -16,6 +16,7 @@ import {
   verifiedEvidenceBbox,
 } from './evidenceNavigation'
 import { scrollWithinPane } from './scrollWithinPane'
+import { boxAnchorPage } from './boxEvidence'
 import { evidenceColorVars, markValueId, ownsMark, sharedColor } from './durableRailModel'
 import { fieldWords } from './reviewVocabulary'
 import { observeEvidenceHover } from './evidenceHover'
@@ -464,7 +465,13 @@ export function useEvidenceOverlays({ containerRef, viewer, parsedDocument, mark
           const segPage = segMatch ? segmentPage(segMatch[1]) : segmentPage(link.location?.textSpans[0]?.segment ?? link.grounding?.textSpans[0]?.segment)
           const pageNumber = segPage !== null && occurrences.some(each => each.page_number === segPage) ? segPage : occurrences[0]?.page_number ?? null
           const primarySpans = link.location?.textSpans ?? (link.grounding?.support === 'literal' ? link.grounding.textSpans : undefined)
-          const boxGroups = link.placedBoxes ?? [
+          // A direct box is itself an occurrence. Matching by containment can select a larger sibling.
+          const direct = boxAnchorPage(anchor.anchor_id) !== null
+          if (direct) for (const occurrence of occurrences) {
+            const box = verifiedEvidenceBbox(parsedDocument, occurrence)
+            if (box) values.push({ occurrence, box, link, key, anchorId: anchor.anchor_id })
+          }
+          const boxGroups = direct ? [] : link.placedBoxes ?? [
             ...(link.valueBoxes?.length ? [{ occurrence: 0, spans: link.targetSpans ?? primarySpans, boxes: link.valueBoxes }] : []),
             ...(link.alternativeBoxes?.filter(group => {
               const targetId = group.cell ? `a_${group.segment}_${group.cell}` : `a_${group.segment}`

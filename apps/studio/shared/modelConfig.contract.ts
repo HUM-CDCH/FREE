@@ -50,8 +50,7 @@ export const modelConfigSchema = z
       .strict(),
     extractionModels: extractionModelChoiceSchema,
     ingestionModels: ingestionModelChoiceSchema,
-    /** Saved method settings for future Extractions, per strategy (the Advanced tab). `{}` keeps every service default;
-     *  an Extraction pins the member its strategy uses when it is admitted. */
+    /** Historical text-reader preferences round-trip unchanged. New extractions always read the PDF. */
     extractionSettings: extractionSettingsSchema,
   })
   .strict()
@@ -104,7 +103,7 @@ export function usesNuextractProtocol(provider: Pick<ProviderDescriptor, 'suppor
   return provider.supportsNuextract && /nuextract/i.test(modelId)
 }
 
-export const modelDescriptorSchema = z.object({ id: z.string(), label: z.string() }).strict()
+export const modelDescriptorSchema = z.object({ id: z.string(), label: z.string(), images: z.boolean().optional() }).strict()
 export type ModelDescriptor = z.infer<typeof modelDescriptorSchema>
 
 export const PROBE_STATUSES = [

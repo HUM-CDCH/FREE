@@ -44,7 +44,7 @@ export function SetAsideStepView({ title, label = `${title}, set aside`, busy = 
           {action.label}
         </button>
       ))}
-      {description && <p id={descriptionId} className="basis-full text-compact leading-snug text-ink-muted">{description}</p>}
+      {description && <p id={descriptionId} className="basis-full text-compact leading-snug text-ink-muted [overflow-wrap:anywhere]">{description}</p>}
     </section>
   )
 }

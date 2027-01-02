@@ -72,11 +72,13 @@ export type StoredAnswer = {
   outputTokens: number
   finish?: 'length'
   promptDigest?: string
+  captureDigest?: string
   stage?: string
   request?: {
     examples: unknown[]
     omissions: unknown[]
     budget: unknown
+    imageRefs?: readonly Record<string, unknown>[]
   }
 }
 export type Packet = {
@@ -920,7 +922,7 @@ export class Queue {
   }
 
   /**
-   * Merge committed non-truncated answers across prior selections up to `upToVersion` (newest answer per key wins).
+   * Merge replayable answers across prior selections up to `upToVersion` (newest answer per key wins).
    * When `afterVersion` is specified, includes ONLY checkpoints committed strictly after `afterVersion`
    * (used by P4R3-12 to separate post-adoption answers from pre-adoption excluded answers).
    */
@@ -933,30 +935,19 @@ export class Queue {
     if (upToVersion <= 0) return {}
     if (afterVersion !== undefined && upToVersion <= afterVersion) return {}
     const minVer = afterVersion ?? 0
-    const rows = excludeSelection
-      ? this.db
-          .prepare(
-            `SELECT max(version) AS ver FROM checkpoint
-             WHERE job=? AND version>? AND version<=? AND selection<>?
-             GROUP BY selection
-             ORDER BY ver ASC`,
-          )
-          .all(id, minVer, upToVersion, excludeSelection)
-      : this.db
-          .prepare(
-            `SELECT max(version) AS ver FROM checkpoint
-             WHERE job=? AND version>? AND version<=?
-             GROUP BY selection
-             ORDER BY ver ASC`,
-          )
-          .all(id, minVer, upToVersion)
+    const rows = this.db.prepare(`
+      SELECT max(c.version) AS ver, json_extract(s.inputs, '$.replayKeyVersion') AS replayKeyVersion
+      FROM checkpoint c JOIN selection s ON s.job=c.job AND s.id=c.selection
+      WHERE c.job=? AND c.version>? AND c.version<=? AND (? IS NULL OR c.selection<>?)
+      GROUP BY c.selection ORDER BY ver ASC
+    `).all(id, minVer, upToVersion, excludeSelection ?? null, excludeSelection ?? null)
     const merged: Packet['answers'] = Object.create(null)
     for (const row of rows) {
       const packet = this.latest(id, Number(row.ver))
       if (!packet) continue
       for (const [key, answer] of Object.entries(packet.answers)) {
-        // Never reuse unrecovered truncated (`finish: 'length'`) replies across selections (#5).
-        if (answer?.finish === 'length') continue
+        // Only v4 validates a length cut as a split or a usable part of a page before publishing.
+        if (answer?.finish === 'length' && row.replayKeyVersion !== 4) continue
         merged[key] = answer
       }
     }

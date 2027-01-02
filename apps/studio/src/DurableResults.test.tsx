@@ -601,6 +601,29 @@ it('keeps menu Escape available while a correction save is pending and suspends 
   expect(durableRequest).toHaveBeenCalledTimes(1)
 })
 
+it.each(['ARTICLE', 'CATALOG'] as const)('opens a %s PDF value with its own boxes when no parsed anchor matches', async strategy => {
+  const document = decodeParsedDocument(rawDocument)
+  const path = ['records', 0, 'site']
+  const link = { resultPath: path, evidenceAnchorId: 'b_p1_1000_2000_8000_3200', page: 1, precision: 'segment',
+    valueBoxes: [{ x0: 10, y0: 20, x1: 80, y1: 32 }], verbatim: true }
+  const value = { id: 'value', recordId: 'first', fieldId: 'site', path, selectionId: 'original', schemaRevisionId: 'schema',
+    node: { id: 'site', name: 'site', type: 'string' }, modelValue: 'Hill', evidence: [], links: [link], grounding: 'grounded',
+    processing: 'saved', lineage: [], correction: null, historicalCorrection: null }
+  const page = { snapshotVersion: 1, feedbackVersion: 0, reviewCounts: { required: 1, toCheck: 1, approved: 0, edited: 0, rejected: 0 },
+    values: [value], total: 1, next: null, coverage: {} }
+  const method = { settings: { reader: 'vision-v1' }, models: null }
+  vi.mocked(readDurable).mockResolvedValue({ state: { projectId: 'project', status: 'COMPLETED', controlVersion: 1, snapshotVersion: 1,
+    selection: { id: 'original', ordinal: 1, method }, pendingSelection: null, counts: { saved: 1, inFlight: 0 } }, page } as never)
+  const selection = createSelectionChannel()
+  const onEvidence = vi.fn()
+  const attempt = { extractionId: 'extraction', strategy, requestedSettings: method.settings } as ExtractionAttempt
+  render(<Results attempt={attempt} document={document} currentSchema={null} onEvidence={onEvidence} selection={selection}/>)
+  fireEvent.click(await screen.findByRole('button', { name: 'Review one by one' }))
+  expect(onEvidence).toHaveBeenCalledWith(link.evidenceAnchorId, undefined, expect.objectContaining(link))
+  expect(selection.snapshot().marks?.savedLinks).toEqual([{ key: 'value', link }])
+  expect(document.evidence_index.anchors.some(anchor => anchor.anchor_id === link.evidenceAnchorId)).toBe(false)
+})
+
 it('keeps native document navigation tied to rail selection and preserves mark selection intent',async()=>{
   const value={id:'value',recordId:'document',fieldId:'title',path:['records',0,'title'],selectionId:'original',schemaRevisionId:'schema',
     node:{id:'title',name:'title',type:'string'},modelValue:'First title',evidence:[],links:[{evidenceAnchorId:'anchor',resultPath:['records',0,'title'],precision:'segment'}],grounding:'grounded',processing:'saved',lineage:[],correction:null,historicalCorrection:null}

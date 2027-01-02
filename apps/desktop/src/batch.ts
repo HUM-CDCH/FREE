@@ -710,14 +710,8 @@ export class BatchStore {
          JOIN selection s ON s.job = c.job AND s.id = c.selection
          WHERE c.job = ? AND c.version > ?`,
       )
-      // The document-link pin has no effect on a schema without document metadata. Reopening
-      // an older batch in this case must not dispatch another paid extraction.
-      const previousOptions = structuredClone(validatedOptions)
-      if (isRecord(previousOptions.unified) && !schema.schemaNodes.some(node => node.valueSource === 'document')) {
-        delete previousOptions.unified.document_links
-      }
       const matchesRequestedInputs = (selInputs: Inputs, expectedSrcRev: string, expectedOptions: unknown): boolean => {
-        if (selInputs.sourceRevisionId !== expectedSrcRev) return false
+        if (selInputs.replayKeyVersion !== 4 || selInputs.sourceRevisionId !== expectedSrcRev) return false
         if (selInputs.schemaRevisionId !== input.schemaRevisionId) return false
         if (selInputs.strategy !== input.strategy) return false
         const storedStartPage =
@@ -767,16 +761,12 @@ export class BatchStore {
           return null
         }
         const origTargets: Array<{ rawTarget: unknown; rawReasoning: unknown }> = []
-        let expectedOptions = validatedOptions
+        const expectedOptions = validatedOptions
         const membersMatch = replayed.members.every(m => {
           try {
             const expectedSrcRev = expectedSourceRevByDoc.get(m.sourceDocumentId)
             if (!expectedSrcRev) return false
             const j = this.q.get(m.extractionId)
-            if (!origTargets.length && !isDeepStrictEqual(j.inputs.options, validatedOptions) &&
-                isDeepStrictEqual(j.inputs.options, previousOptions)) {
-              expectedOptions = previousOptions
-            }
             if (!matchesRequestedInputs(j.inputs, expectedSrcRev, expectedOptions)) return false
             const origRow = originalSelStmt.get(m.extractionId) as { inputs?: string } | undefined
             if (!origRow || typeof origRow.inputs !== 'string') return false
@@ -824,13 +814,7 @@ export class BatchStore {
         })
         if (!membersMatch) return null
         const digestCompatible = (() => {
-          if (expectedOptions === validatedOptions) {
-            if (storedDigest === selectionDigest || storedDigest === legacyV6Digest) return true
-          } else if (!distinctReasoning && storedDigest === computeBatchSelectionDigest({
-            projectId: input.projectId, schemaRevisionId: input.schemaRevisionId, strategy: input.strategy,
-            sourceRevisionIds: sortedSourceRevs, options: expectedOptions, targetId: input.target.id,
-            startPage, catalogConcurrency: effectiveConcurrency,
-          })) return true
+          if (storedDigest === selectionDigest || storedDigest === legacyV6Digest) return true
           if (origTargets.length === 0) return false
           const first = origTargets[0]!
           if (

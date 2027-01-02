@@ -10,7 +10,7 @@ export type PickerGroup = {
   note?: string
   options: PickerOption[]
   /** Offers the typed text as a value of this group: a model ID its connection did not list. */
-  freeText?: (typed: string) => string
+  freeText?: (typed: string) => string | null
 }
 
 type Row = { id: string; value: string; disabled: boolean }
@@ -99,10 +99,8 @@ export function ModelPicker({
     const options = group.options
       .map((option, index) => ({ ...option, id: `${baseId}-${groupIndex}-${index}`, disabled: option.disabled === true }))
       .filter((option) => !search || option.label.toLowerCase().includes(search))
-    const free: Row | null =
-      group.freeText && typed && !group.options.some((option) => option.label === typed)
-        ? { id: `${baseId}-${groupIndex}-typed`, value: group.freeText(typed), disabled: false }
-        : null
+    const manual = typed && !group.options.some((option) => option.label === typed) ? group.freeText?.(typed) : null
+    const free: Row | null = manual ? { id: `${baseId}-${groupIndex}-typed`, value: manual, disabled: false } : null
     if (search && options.length === 0 && !free) return []
     return [{ group, groupIndex, options, free }]
   })

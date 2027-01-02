@@ -1,20 +1,50 @@
-import { collectValueStrings } from './screening-strings.ts'
+import { collectDynamicJsonStrings, collectValueStrings } from './screening-strings.ts'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+import { fieldMeaning } from 'extraction/durable-feedback'
+import { PDF_READER } from 'extraction/extraction-method'
+import { isRecord, type SchemaNode } from 'extraction/schema'
+import { z } from 'zod'
 import type { LiveProgress, PlannedUnitProgress } from './durable.ts'
 import type { Job, Packet, Queue } from './queue.ts'
 import type { Source } from './library.ts'
 import { readReviewChecks, type ReviewModels } from './review-signals.ts'
 import { PreviewRound, type PreviewScreen } from './field-preview.ts'
 import { DESKTOP_PROVIDERS } from './connections.ts'
-
 import { isUnbilledFailure, type Request, type TokenCount, type TokenizeRequest } from './transport.ts'
+
+// Only these reproducible descriptors may cross the checkpoint boundary.
+const imageRef = z.strictObject({
+  page: z.int().positive(),
+  dpi: z.int().positive(),
+  format: z.enum(['png', 'jpeg']),
+  crop_norm: z.tuple([z.number(), z.number(), z.number(), z.number()]).nullable(),
+  width_px: z.int().positive(),
+  height_px: z.int().positive(),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+})
+const visionBudget = z.strictObject({
+  source: z.literal('desktop-vision-v1'),
+  indexDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  windowDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  counted: z.int().positive(),
+  context: z.int().positive(),
+  reserve: z.int().positive(),
+})
+const visionOmission = z.strictObject({
+  id: z.string(),
+  reason: z.enum(['stage', 'incompatible', 'budget']),
+})
 type PendingCall = Request & {
+  imageRefs?: z.infer<typeof imageRef>[]
+  splitOnLength?: true
   key: string
   role?: 'fields' | 'reasoning'
   entryOrdinal?: number
   record?: number
   promptDigest?: string
+  captureDigest?: string
   guidanceExamples?: unknown[]
   guidanceOmissions?: unknown[]
   budget?: Record<string, unknown>
@@ -39,8 +69,10 @@ export async function screenGuidance(
 ): Promise<GuidanceItem[]> {
   if (!items.length) return []
   const perItem = items.map(item => {
-    const texts: string[] = []
-    collectValueStrings(item.candidate, texts)
+    const texts = [item.id]
+    const { value, ...metadata } = item.candidate
+    collectValueStrings(metadata, texts)
+    collectDynamicJsonStrings(value, texts)
     return { item, texts }
   })
   const allTexts = perItem.flatMap(entry => entry.texts)
@@ -55,20 +87,81 @@ export async function screenGuidance(
 }
 const failures = new Set([
   'credential_missing', 'connection_changed', 'connection_missing', 'keyring_unavailable',
-  'provider_unavailable', 'model_not_found', 'credential_rejected', 'incompatible_schema',
+  'provider_unavailable', 'model_not_found', 'credential_rejected', 'incompatible_schema', 'vision_unsupported',
   'invalid_answer', 'invalid_budget', 'context_exceeded', 'stale_source', 'reader_failed',
   'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target',
   'codex_unsafe_path', 'codex_platform_blocked', 'claude_not_installed',
 ])
 
-function frame(decoded: ReturnType<typeof JSON.parse>, answers: Packet['answers'], generation: string): Frame {
+function compactGuidanceExample(ex: unknown) {
+  if (!isRecord(ex)) return ex
+  return Object.fromEntries(['id', 'fieldId', 'meaning', 'value', 'grounded']
+    .filter(key => Object.hasOwn(ex, key)).map(key => [key, ex[key]]))
+}
+
+function validateVisionGuidance(call: PendingCall, guidance: readonly GuidanceItem[]) {
+  const verification = call.stage === 'vision:verification'
+  const active = new Map(guidance.filter(({ included, candidate }) =>
+    included !== false && typeof candidate.fieldId === 'string' && isRecord(candidate.node),
+  ).map(item => [item.id, item.candidate]))
+  if ((active.size > 0) !== (call.captureDigest !== undefined) ||
+      (call.captureDigest !== undefined && (typeof call.captureDigest !== 'string' || !/^[a-f0-9]{64}$/.test(call.captureDigest))))
+    throw Error('reader_failed')
+  // Only previously screened examples may be written to history. Account for
+  // each correction exactly once, including every omission on a blind check.
+  for (const entry of call.guidanceOmissions ?? []) {
+    const omission = visionOmission.safeParse(entry)
+    if (!omission.success || (omission.data.reason === 'stage') !== verification || !active.delete(omission.data.id))
+      throw Error('reader_failed')
+  }
+  const expected = [...active].map(([id, candidate]) => compactGuidanceExample({
+    ...candidate, id: candidate.id ?? id, meaning: candidate.meaning ?? fieldMeaning(candidate.node as SchemaNode),
+  }))
+  if ((verification && expected.length) || !isDeepStrictEqual(call.guidanceExamples ?? [], expected))
+    throw Error('reader_failed')
+}
+
+function validateVisionCall(call: PendingCall, inputs: Job['inputs'], guidance: readonly GuidanceItem[]) {
+  if (inputs.replayKeyVersion !== 4) {
+    if (call.images !== undefined || call.imageRefs !== undefined || call.stage.startsWith('vision:') ||
+        call.preserveTruncatedText !== undefined || call.splitOnLength !== undefined ||
+        call.captureDigest !== undefined) throw Error('reader_failed')
+    return
+  }
+  const refs = z.array(imageRef).safeParse(call.imageRefs)
+  const budget = visionBudget.safeParse(call.budget)
+  const role = call.stage === 'vision:verification' ? 'reasoning' : 'fields'
+  const target = role === 'reasoning' ? inputs.reasoningTarget ?? inputs.target : inputs.target
+  if (!refs.success || !Array.isArray(call.images) || refs.data.length !== call.images.length ||
+      !/^vision:(extract|continue|verification)$/.test(call.stage) || !call.images.length || !call.promptDigest ||
+      call.role !== role ||
+      (call.splitOnLength !== undefined &&
+        (call.splitOnLength !== true || call.stage !== 'vision:extract' || refs.data.length < 2)) ||
+      call.nuextractMode || call.responseFormat !== undefined) throw Error('reader_failed')
+  validateVisionGuidance(call, guidance)
+  if (!budget.success || !isRecord(target) || budget.data.context !== target.contextTokens ||
+      typeof target.maxTokens !== 'number' || call.max_tokens > target.maxTokens ||
+      budget.data.reserve !== call.max_tokens || budget.data.counted + call.max_tokens > budget.data.context)
+    throw Error('invalid_budget')
+  for (const [i, ref] of refs.data.entries()) {
+    const image = call.images[i]
+    if (image?.mimeType !== 'image/' + ref.format || typeof image.base64 !== 'string' || !image.base64)
+      throw Error('reader_failed')
+    const bytes = Buffer.from(image.base64, 'base64')
+    if (bytes.toString('base64') !== image.base64 || createHash('sha256').update(bytes).digest('hex') !== ref.sha256)
+      throw Error('stale_source')
+  }
+}
+
+function frame(decoded: ReturnType<typeof JSON.parse>, answers: Packet['answers'], inputs: Job['inputs'],
+  guidance: readonly GuidanceItem[]): Frame {
   const {
     snapshot, pending, done, error, rejected = [], truncated = [],
     discovery, reading, recordsFinal, plannedUnits,
   } = decoded
   if (error) throw Error(error)
   if (!Array.isArray(rejected) || rejected.length > 4 || !Array.isArray(truncated) || !Array.isArray(pending) || done !== !pending.length ||
-      !Array.isArray(snapshot?.values) || !Array.isArray(snapshot.records) || snapshot.coverage?.sourceGeneration !== generation ||
+      !Array.isArray(snapshot?.values) || !Array.isArray(snapshot.records) || snapshot.coverage?.sourceGeneration !== inputs.generation ||
       typeof snapshot.coverage.processingComplete !== 'boolean' ||
       !done && snapshot.coverage.processingComplete ||
       (!done || snapshot.coverage.processingComplete) && truncated.length > 0) throw Error('reader_failed')
@@ -86,6 +179,7 @@ function frame(decoded: ReturnType<typeof JSON.parse>, answers: Packet['answers'
         (p.guidanceExamples !== undefined && !Array.isArray(p.guidanceExamples)) ||
         (p.guidanceOmissions !== undefined && !Array.isArray(p.guidanceOmissions)) ||
         (p.budget !== undefined && (!p.budget || typeof p.budget !== 'object' || Array.isArray(p.budget)))) throw Error('reader_failed')
+    validateVisionCall(p, inputs, guidance)
     keys.add(p.key)
   }
   if (rejected.some(key => !keys.has(key))) throw Error('reader_failed')
@@ -168,7 +262,8 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
   const output = child.stdout[Symbol.asyncIterator]()
   const { id, inputs } = job
   const concurrency = workerConcurrency(inputs)
-  const missing = Array.isArray(inputs.incompletePages) && inputs.incompletePages.length > 0
+  const vision = inputs.replayKeyVersion === 4
+  const missing = !vision && Array.isArray(inputs.incompletePages) && inputs.incompletePages.length > 0
   let cursor = job, sequence = 0, draining = false, unsaved = false
 
   function kill() {
@@ -202,7 +297,8 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
   async function exchange(message: unknown, preview = false) {
     const chunks: Buffer[] = []
     let bytes = 0
-    // Each reader exchange may include bounded tokenizer requests, never model inference.
+    // The local reader can flush JSON whitespace between pages while indexing a long scan.
+    // Every chunk refreshes the idle timer. Provider inference has a separate deadline.
     const timeout = setTimeout(kill, 120_000)
     try {
       if (child.stdout.readableLength) throw Error('reader_failed')
@@ -246,6 +342,7 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
 
   async function run() {
     if (intent() !== 'RUN') return
+    if (vision !== (isRecord(inputs.options) && inputs.options.reader === PDF_READER)) throw Error('reader_failed')
     const isCleanRestart = inputs.cleanRestart === true
     const inputsCleanFloor =
       typeof inputs.cleanRestartAfterVersion === 'number' &&
@@ -302,14 +399,14 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
       selectionRow &&
       selectionRow.ordinal > 1 &&
       job.version > 0 &&
-      inputs.replayKeyVersion === 3
+      (inputs.replayKeyVersion === 3 || vision)
     ) {
-      // Preserve committed answers from prior selections on replayKeyVersion 3 role switches
+      // Preserve committed answers from prior selections on role-bound replay key switches
       // (e.g. Engine.resume() switching only target or only reasoningTarget without adopting a snapshot),
       // while never resurrecting checkpoints from before a clean replacement restart (P4R4-13).
       priorAnswers = q.allPriorAnswers(id, job.version, inputs.selectionId, cleanFloor)
     }
-    const initialGuidance = options?.loadGuidance ? await options.loadGuidance() : options?.guidance
+    let guidance = options?.loadGuidance ? await options.loadGuidance() : options?.guidance ?? []
     let message: unknown = {
       inputs,
       directory: source.runDir,
@@ -324,22 +421,11 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
       ...(postAdoptionAnswers && Object.keys(postAdoptionAnswers).length
         ? { post_adoption_answers: postAdoptionAnswers }
         : {}),
-      ...(initialGuidance?.length ? { guidance: initialGuidance } : {}),
+      ...(guidance.length ? { guidance } : {}),
     }
     const answered = new Map<string, string>()
     let failure: string | undefined
     let guidanceFailure: string | undefined
-    const compactGuidanceExample = (ex: unknown) => {
-      if (!ex || typeof ex !== 'object' || Array.isArray(ex)) return ex
-      const rec = ex as Record<string, unknown>
-      return {
-        ...(rec.id !== undefined ? { id: rec.id } : {}),
-        ...(rec.fieldId !== undefined ? { fieldId: rec.fieldId } : {}),
-        ...(rec.meaning !== undefined ? { meaning: rec.meaning } : {}),
-        ...(Object.hasOwn(rec, 'value') ? { value: rec.value } : {}),
-        ...(rec.grounded !== undefined ? { grounded: rec.grounded } : {}),
-      }
-    }
     const entryOrdinalOf = (call: PendingCall): number | undefined =>
       typeof call.entryOrdinal === 'number'
         ? call.entryOrdinal
@@ -348,7 +434,7 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
           : undefined
     for (;;) {
       const { snapshot, pending, done, rejected, truncated, progress, reviewKinds, canPreview } =
-        frame(await exchange(message), answers, inputs.generation)
+        frame(await exchange(message), answers, inputs, guidance)
       failure ??= countingFailure
       const batch = pending.slice(0, concurrency)
       if (progress) {
@@ -458,7 +544,8 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
           if (!Number.isSafeInteger(inputTokens) || inputTokens < 0 ||
               !Number.isSafeInteger(outputTokens) || outputTokens < 0 || outputTokens > request.max_tokens)
             throw Error('invalid_answer')
-          if (request.budget?.source === 'vllm:/tokenize' && inputTokens !== request.budget.counted) {
+          if ((request.budget?.source === 'vllm:/tokenize' && inputTokens !== request.budget.counted) ||
+              (vision && (inputTokens < 1 || inputTokens > Number(request.budget?.counted)))) {
             // The provider did answer. Its usage cannot verify this plan, so do not publish its values.
             save(() => q.answered(cursor, call))
             throw Error('invalid_budget')
@@ -466,6 +553,7 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
           const auditMeta = request.promptDigest
             ? {
                 promptDigest: request.promptDigest,
+                ...(request.captureDigest ? { captureDigest: request.captureDigest } : {}),
                 stage: request.stage,
                 ...(request.guidanceExamples !== undefined ||
                 request.guidanceOmissions !== undefined ||
@@ -475,20 +563,24 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
                         examples: (request.guidanceExamples ?? []).map(compactGuidanceExample),
                         omissions: request.guidanceOmissions ?? [],
                         budget: request.budget ?? null,
+                        ...(vision ? { imageRefs: request.imageRefs } : {}),
                       },
                     }
                   : {}),
               }
             : undefined
           if (finish === 'length') {
-            if (text !== '') throw Error('invalid_answer')
-            replies[request.key] = { text: '', inputTokens, outputTokens, finish: 'length', ...auditMeta }
+            if (typeof text !== 'string' || (!vision && text !== '')) throw Error('invalid_answer')
+            // Only ordinary multi-page reads split. The reader validates all other
+            // cuts before publication, including continuations and independent checks.
+            replies[request.key] = { text: request.splitOnLength ? '' : text, inputTokens, outputTokens,
+              finish: 'length', ...auditMeta }
           } else if (finish === undefined) {
             const parsed = typeof text === 'string' && JSON.parse(text)
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
               throw Error('invalid_answer')
             replies[request.key] = { text, inputTokens, outputTokens, ...auditMeta,
-              ...(response.reviewTokens ? { reviewTokens: response.reviewTokens } : {}) }
+              ...(!vision && response.reviewTokens ? { reviewTokens: response.reviewTokens } : {}) }
           } else {
             throw Error('invalid_answer')
           }
@@ -517,8 +609,8 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
       // catch refresh failures, publish the paid replies first, and fail only if another round would dispatch.
       if (options?.loadGuidance && active === 'RUN' && !failure) {
         try {
-          const freshGuidance = await options.loadGuidance()
-          message = { answered: replies, guidance: freshGuidance }
+          guidance = await options.loadGuidance()
+          message = { answered: replies, guidance }
         } catch (error) {
           guidanceFailure =
             error instanceof Error && failures.has(error.message) ? error.message : 'keyring_unavailable'

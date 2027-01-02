@@ -1,5 +1,6 @@
-import { useCallback, useRef, useSyncExternalStore, type ReactNode } from 'react'
+import { useCallback, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react'
 import type { ParsedDocument, ParsedEvidenceAnchor } from 'extraction/parsed-document'
+import { withBoxEvidence } from './boxEvidence'
 import DocumentMarkdown from './DocumentMarkdown'
 import { markValueId } from './durableRailModel'
 import type { SourceEvidenceLink } from './evidenceNavigation'
@@ -73,7 +74,14 @@ export function useDocumentEvidence({
   historicalBanner?: string | null
   fallback?: ReactNode
 }) {
-  const selectedMark = useSyncExternalStore(selection.subscribe, () => selection.snapshot().marks?.selected ?? null)
+  const marks = useSyncExternalStore(selection.subscribe, () => selection.snapshot().marks)
+  const selectedMark = marks?.selected ?? null
+  const pdfDocument = useMemo(
+    () => parsedDocument && marks?.extractionId === extractionId
+      ? withBoxEvidence(parsedDocument, marks.savedLinks.map(entry => entry.link))
+      : parsedDocument,
+    [parsedDocument, marks, extractionId],
+  )
   const { marksShown, toggle } = useHighlights(selectedMark)
   const evidenceOverviewRef = useRef<HTMLDivElement>(null)
   const markdownContainerRef = useRef<HTMLDivElement>(null)
@@ -106,7 +114,7 @@ export function useDocumentEvidence({
   const selectPdfEvidence = useEvidenceOverlays({
     containerRef: reader.containerRef,
     viewer: reader.pdfViewer,
-    parsedDocument,
+    parsedDocument: pdfDocument,
     markdown,
     extractionId,
     selection,

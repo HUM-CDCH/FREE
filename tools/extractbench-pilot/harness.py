@@ -160,8 +160,14 @@ CRITICAL_V3_REPO_FILES = (
     "apps/parsing_service/src/kei_exp/transcription/types.py",
     "packages/extraction/src/extraction-method.ts",
 )
+LOCAL_OCR_FILES = (
+    "apps/parsing_service/src/kei_exp/kie/local_ocr.py",
+    "apps/parsing_service/src/kei_exp/kie/vision/rapid.py",
+    "apps/parsing_service/src/kei_exp/kie/vision/desktop_rapidocr.json",
+)
 CRITICAL_V4_REPO_FILES = (
     "apps/parsing_service/src/kei_exp/files.py",
+    *LOCAL_OCR_FILES,
 )
 CRITICAL_EVAL_FILES = (
     "artifacts/extractbench-pilot/harness.py",
@@ -391,6 +397,9 @@ def verify_freeze_manifest(
                     if v4_pilot not in files_map and f"artifacts/extractbench-pilot/{v4_pilot}" not in files_map:
                         raise PermissionError(f"Frozen v4 evaluation blocked: files_sha256 missing {v4_pilot}")
                 for v4_rel in CRITICAL_V4_REPO_FILES:
+                    # Offline rescoring accepts preserved v4 manifests from before the shared OCR reader.
+                    if not verify_disk_hashes and v4_rel in LOCAL_OCR_FILES:
+                        continue
                     if v4_rel not in files_map:
                         raise PermissionError(f"Frozen v4 evaluation blocked: files_sha256 missing {v4_rel}")
             for eval_rel in (*CRITICAL_EVAL_FILES, "harness.py", "historical_rescore.py"):

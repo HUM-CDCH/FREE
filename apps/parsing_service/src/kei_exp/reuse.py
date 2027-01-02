@@ -17,7 +17,7 @@ import json
 import logging
 import os
 import shutil
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
 from pathlib import Path
 
 from kei_exp import pagefile, result, runs
@@ -82,7 +82,8 @@ def _link(source: str, target: str) -> None:
 
 
 def adopt_result(fingerprint: str, directory: Path, *, source_sha256: str, source_name: str, page_count: int,
-                 pages: Collection[int], own: Path) -> pagefile.LoadedResult | None:
+                 pages: Collection[int], own: Path,
+                 check: Callable[[], None] | None = None) -> pagefile.LoadedResult | None:
     """Publish in `directory` another run's complete result of the recipe `fingerprint` names, as a new generation;
     return it as published, or None when no candidate's verifies.
 
@@ -92,6 +93,8 @@ def adopt_result(fingerprint: str, directory: Path, *, source_sha256: str, sourc
     tokens, effective settings), names this run's source, and says which run and generation it was copied from.
     """
     for run in candidates(source_sha256, own=own):
+        if check:
+            check()
         try:
             if pagefile.read_manifest(run / "result").fingerprint != fingerprint:
                 continue
@@ -101,10 +104,19 @@ def adopt_result(fingerprint: str, directory: Path, *, source_sha256: str, sourc
                 raise pagefile.ResultError(f"its recipe does not hash to the fingerprint {fingerprint}")
             if loaded.manifest.page_count != page_count:
                 raise pagefile.ResultError(f"it counts {loaded.manifest.page_count} pages, not this PDF's {page_count}")
+            # A page without words is usable for visual reads, but a transient local OCR failure must not
+            # suppress another attempt to obtain its text on a later conversion.
+            if loaded.manifest.recipe.get("transcriber") == "page_index" and any(
+                    not page.segments for page in loaded.pages.values()):
+                continue
+            if check:
+                check()
             generation = result.new_generation()
             rewritten = {number: page.model_copy(update={"generation": generation})
                          for number, page in loaded.pages.items()}
             entries = result.publish_pages(directory, rewritten.values())
+            if check:
+                check()
             adopted = loaded.manifest.model_copy(update={
                 "generation": generation, "pages": entries, "source_name": source_name,
                 "digest": pagefile.result_digest({number: entry.sha256 for number, entry in entries.items()}),

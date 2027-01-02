@@ -8,8 +8,10 @@ notes a prompt lists for described fields, and `conform`, which restricts a mode
 from __future__ import annotations
 
 import math
+import unicodedata
 
 from collections.abc import Iterator, Sequence
+from decimal import Decimal
 from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -97,6 +99,38 @@ class Node(BaseModel):
     def _children_differ_in_name(self) -> Self:
         _unique_names(self.children or [], f"field {self.name!r}")
         return self
+
+
+def _fold_text(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def reading_key(value, node: Node | dict | None = None):
+    """Compare typed readings without changing their spelling, order or multiplicity.
+
+    PDF windows, independent checks and saved contributions use the same schema.
+    Without a schema (historical list items and prefix checks) text stays exact.
+    """
+    if isinstance(node, Node):
+        node = node.model_dump(by_alias=True, exclude_none=True)
+    if isinstance(value, dict):
+        children = {c["name"]: c for c in node.get("children") or ()} if node else {}
+        return "object", frozenset((k, reading_key(v, children.get(k))) for k, v in value.items())
+    if isinstance(value, list):
+        return "array", tuple(reading_key(v, node) for v in value)
+    if type(value) in (int, float, Decimal):
+        return "number", Decimal(str(value)) if type(value) is float else value
+    if node and isinstance(value, str) and (node.get("recordIdentity") or (
+            (node.get("itemType") or node["type"]) == "string" and node.get("allowedValues") is None)):
+        value = _fold_text(value)
+    return type(value).__name__, value
+
+
+def identity_key(value):
+    """A missing or blank identifier never joins two Catalog records."""
+    if isinstance(value, str):
+        value = _fold_text(value)
+    return None if value is None or value == "" else reading_key(value)
 
 
 def _unique_names(nodes: Sequence[Node], where: str) -> None:

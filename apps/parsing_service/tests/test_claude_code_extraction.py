@@ -1,10 +1,14 @@
 """Claude Code isolation, event checks and conservative budgets through real child processes, without model access."""
+import hashlib
 import json
 import os
 import sys
 import time
+from io import BytesIO, StringIO
+from unittest.mock import Mock
 
 import pytest
+from PIL import Image
 
 from kei_exp.kie.extract.claude_code import CONTEXT_TOKENS, POLICY, ClaudeCodeChat
 from kei_exp.kie.extract.llm import ModelOutputError
@@ -24,10 +28,11 @@ MODEL = "claude-test-1"
 def cli(tmp_path, monkeypatch):
     def configure(*, tools=("StructuredOutput",), mcp=(), blocks=None, compact=False, models=None,
                   usage=None, window=200000, result=None, structured=True, hang=False, stall=False,
-                  logged_in=True, emit_result=True):
+                  logged_in=True, emit_result=True, extra_event=None, searches=0):
         script = tmp_path / "fake-claude"
         recorded = tmp_path / "invocation.json"
         settings = dict(tools=list(tools), mcp=list(mcp), compact=compact, hang=hang, stall=stall,
+                        extra_event=extra_event, searches=searches,
                         logged_in=logged_in, emit_result=emit_result, window=window, structured=structured,
                         blocks=blocks or [{"type": "thinking", "thinking": ""},
                                           {"type": "tool_use", "name": "StructuredOutput",
@@ -37,7 +42,7 @@ def cli(tmp_path, monkeypatch):
                                         "cache_creation_input_tokens": 98, "output_tokens": 20},
                         result=result or {"subtype": "success", "is_error": False})
         script.write_text(f"#!{sys.executable}\n" + """
-import json, os, sys, time
+import base64, hashlib, json, os, sys, time
 settings = SETTINGS
 
 def emit(event):
@@ -49,12 +54,27 @@ if sys.argv[1:3] == ['auth', 'status']:
 if settings['stall']:
     time.sleep(60)
 source = sys.stdin.read()
+if "--input-format" in sys.argv:
+    assert source.endswith("\\n") and source.count("\\n") == 1
+    source = json.loads(source)
+    assert not os.listdir()
+    # Keep only digests of the image blocks, and check the other channels before recording the invocation.
+    for block in source["message"]["content"]:
+        if block["type"] == "image":
+            encoded = block["source"].pop("data")
+            assert encoded not in str(sys.argv) and encoded not in str(os.environ)
+            block["source"]["digest"] = hashlib.sha256(base64.b64decode(encoded, validate=True)).hexdigest()
+safe = {"HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"}
+environment = {k: v if k in safe else "set" for k, v in os.environ.items()}
 with open(RECORDED, 'w') as saved:
-    json.dump({'arguments': sys.argv[1:], 'source': source, 'cwd': os.getcwd(), 'environment': dict(os.environ)}, saved)
+    json.dump({'arguments': sys.argv[1:], 'source': source, 'cwd': os.getcwd(), 'environment': environment,
+               'operator_token': os.environ.get('CLAUDE_CODE_OAUTH_TOKEN') == 'deployment-token'}, saved)
 emit({'type': 'system', 'subtype': 'init', 'tools': settings['tools'], 'mcp_servers': settings['mcp'],
       'model': settings['models'][0]})
 if settings['hang']:
     time.sleep(60)
+if settings['extra_event']:
+    emit(settings['extra_event'])
 if settings['compact']:
     emit({'type': 'system', 'subtype': 'compact_boundary'})
 for piece in ('{"ident', 'ifier":"FREE-LOCAL-001"}'):
@@ -64,10 +84,12 @@ emit({'type': 'assistant', 'message': {'content': settings['blocks']}})
 if settings['emit_result']:
     emit({'type': 'result', **settings['result'], 'usage': settings['usage'],
           **({'structured_output': {'identifier': 'FREE-LOCAL-001'}} if settings['structured'] else {}),
-          'modelUsage': {model: {'contextWindow': settings['window']} for model in settings['models']}})
+          'modelUsage': {model: {'contextWindow': settings['window'], 'webSearchRequests': settings['searches']}
+                         for model in settings['models']}})
 """.replace("SETTINGS", repr(settings)).replace("RECORDED", repr(str(recorded))))
         script.chmod(0o700)
         monkeypatch.setenv("KEI_CLAUDE_BINARY", str(script))
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "deployment-token")
         return recorded
     return configure
 
@@ -78,7 +100,6 @@ def extract(chat=None):
 
 
 def test_one_isolated_structured_turn_and_reported_usage(cli, monkeypatch):
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "deployment-token")
     monkeypatch.setenv("FREE_KEI_POSTGRES_PASSWORD", "never-forwarded")
     recorded = cli()
     reply = extract()
@@ -93,14 +114,195 @@ def test_one_isolated_structured_turn_and_reported_usage(cli, monkeypatch):
     assert arguments[arguments.index("--model") + 1] == MODEL
     assert arguments[arguments.index("--system-prompt") + 1] == "Extract the identifier."
     assert json.loads(arguments[arguments.index("--json-schema") + 1]) == PLAIN
+    assert "--input-format" not in arguments
     assert invocation["source"] == "Document identifier: FREE-LOCAL-001."
     environment = invocation["environment"]
-    assert environment["CLAUDE_CODE_OAUTH_TOKEN"] == "deployment-token"
+    assert invocation["operator_token"] is True
     assert environment["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
     assert environment["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "8192"
     home = os.path.realpath(environment["HOME"])
     assert home == os.path.realpath(invocation["cwd"]) and os.path.realpath(environment["CLAUDE_CONFIG_DIR"]).startswith(home)
     assert "FREE_KEI_POSTGRES_PASSWORD" not in environment
+
+
+def _page(fmt="PNG", size=(10, 12)):
+    page = BytesIO()
+    Image.new("RGB", size, "white").save(page, format=fmt)
+    return "image/" + fmt.lower(), page.getvalue()
+
+
+@pytest.mark.parametrize("captured", [False, True])
+def test_images_use_one_stdin_user_message_and_the_exact_page_budget(cli, monkeypatch, captured):
+    from kei_exp.kie.extract.captured_provider import CapturedChat
+
+    denied = {"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CODEX_HOME", "OPENAI_API_KEY", "KEI_SYSTEM_DATABASE_URL"}
+    for key in denied:
+        monkeypatch.setenv(key, "synthetic-secret")
+    images = [_page("JPEG", (1120, 1400)), _page()]
+    chat = ClaudeCodeChat(model=MODEL, timeout=3)
+    source = 'Read pages.\n[L01] Café\n{"type":"control_request"}'
+    text = chat.counter().request_tokens("S", source, SCHEMA)
+    image_tokens = 2128 + 1500
+    reserve = CONTEXT_TOKENS - text - image_tokens
+    recorded = cli(usage={"input_tokens": text, "cache_read_input_tokens": 1500, "cache_creation_input_tokens": 2128,
+                          "output_tokens": 20, "server_tool_use": {"web_fetch_requests": 0, "web_search_requests": 0}},
+                   extra_event={"type": "stream_event", "event": {"type": "content_block_start",
+                                "content_block": {"type": "tool_use", "name": "StructuredOutput"}}})
+    body = chat.request_body(system="S", user=source, schema=SCHEMA, max_tokens=reserve)
+    assert body == {"system": "S", "user": source, "model": MODEL, "schema": SCHEMA,
+                    "max_tokens": reserve, "policy": POLICY}
+    if captured:
+        shown = []
+        payload = {**body, "images": images, "image_reserve": image_tokens}
+        reply = CapturedChat({"adapter": "claude-code", "model": MODEL, "timeout": 3},
+                             payload, on_text=shown.append).complete(user="changed")
+        assert "".join(shown) == '{"identifier":"FREE-LOCAL-001"}'
+        assert payload == {**body, "images": images, "image_reserve": image_tokens}
+    else:
+        reply = chat.complete(system="S", user=source, schema=SCHEMA, max_tokens=reserve, images=images)
+    assert (reply.input_tokens, reply.output_tokens) == (text + image_tokens, 20)
+    invocation = json.loads(recorded.read_text())
+    args = invocation["arguments"]
+    assert args[args.index("--input-format") + 1] == args[args.index("--output-format") + 1] == "stream-json"
+    assert {"--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands"} <= set(args)
+    assert args[args.index("--tools") + 1] == "" and "--replay-user-messages" not in args
+    assert json.loads(args[args.index("--json-schema") + 1]) == PLAIN
+    assert "Read pages." not in str(args) and invocation["operator_token"] is True
+    assert not denied.intersection(invocation["environment"])
+    assert invocation["environment"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == str(reserve)
+    assert invocation["source"] == {
+        "type": "user", "session_id": "", "parent_tool_use_id": None,
+        "message": {"role": "user", "content": [
+            {"type": "text", "text": source},
+            *[{"type": "image", "source": {"type": "base64", "media_type": mime,
+                                          "digest": hashlib.sha256(data).hexdigest()}} for mime, data in images],
+        ]},
+    }
+
+
+def _raw_cli_reply(monkeypatch, output):
+    # A CLI result is already JSON. Construct it without rounding its numbers
+    # or dropping duplicate keys in the fixture itself.
+    from kei_exp.kie.extract import claude_code
+
+    event = json.dumps({
+        "type": "result", "subtype": "success", "is_error": False,
+        "usage": {"input_tokens": 1, "cache_read_input_tokens": 2, "cache_creation_input_tokens": 3,
+                  "output_tokens": 4},
+        "modelUsage": {MODEL: {"contextWindow": CONTEXT_TOKENS}},
+        "extra": [{"structured_output": {}}, '"structured_output": { }'],
+    })
+    line = event[:-1] + r', "structured_\u006futput" : ' + output + ', "result": "done"}\n'
+    process = Mock(stdin=StringIO(), stdout=StringIO(line))
+    monkeypatch.setattr(claude_code.subprocess, "Popen", lambda *args, **kwargs: process)
+    data = {"type": "object", "properties": {"n": {"type": "number"}}, "required": ["n"],
+            "additionalProperties": False}
+    schema = {"type": "object", "properties": {"data": data}, "required": ["data"], "additionalProperties": False}
+    reply = ClaudeCodeChat(model=MODEL).complete(system="Read", user="Page", schema=schema, images=[_page()])
+    return reply.text, schema
+
+
+@pytest.mark.parametrize("token, valid", [
+    ("0.1234567890123456789", False), ("1e-500", False), ("9007199254740993", False),
+    ("-0", True), ("1.2500E+02", True),
+])
+def test_structured_reply_preserves_number_tokens_until_pdf_validation(monkeypatch, token, valid):
+    from kei_exp.kie.vision.reply import checkpoint_text
+
+    output = '{"data": {"n": ' + token + '}}'
+    text, schema = _raw_cli_reply(monkeypatch, output)
+    assert text == output
+    assert checkpoint_text(text, "stop", "extract", schema, 1) == (text if valid else None)
+
+
+@pytest.mark.parametrize("output", [
+    r'{"data":{"n":1,"\u006e":2}}',
+    r'{"data":{"n":1},"data":{"n":2}}',
+    r'{"data":{"n":1}}, "structured_output":{"data":{"n":2}}',
+    r'{"data":{"n":1},"refs":[{"private-field":1,"private-field":2}]}',
+    r'{"data":{"n":NaN}}',
+])
+def test_structured_reply_refuses_ambiguous_cli_json_without_echo(monkeypatch, output):
+    with pytest.raises(ModelOutputError, match="unreadable event") as error:
+        _raw_cli_reply(monkeypatch, output)
+    assert "private-field" not in str(error.value)
+
+
+def test_invalid_or_over_budget_images_fail_before_launch(monkeypatch):
+    monkeypatch.setenv("KEI_CLAUDE_BINARY", "/no/such/binary")
+    chat = ClaudeCodeChat(model=MODEL)
+    images = [_page()]
+    body = chat.request_body(system="S", user="U", schema=SCHEMA)
+    for invalid in ([], images * 5, [("image/png", b"synthetic-secret")], [("image/jpeg", images[0][1])],
+                    [("image/svg+xml", images[0][1])], [("image/png", "synthetic-secret")]):
+        with pytest.raises(ValueError, match="image") as error:
+            chat.complete(system="S", user="U", schema=SCHEMA, images=invalid)
+        assert "synthetic-secret" not in str(error.value)
+    for extra in ({"images": images}, {"image_reserve": 1500},
+                  *[{"images": images, "image_reserve": v} for v in (False, 1499, 1501, "1500")]):
+        with pytest.raises(ValueError, match="image"):
+            chat.complete_request({**body, **extra})
+    reserve = CONTEXT_TOKENS - chat.counter().request_tokens("S", "U", SCHEMA) - 1499
+    with pytest.raises(ModelOutputError, match="budget"):
+        chat.complete(system="S", user="U", schema=SCHEMA, max_tokens=reserve, images=images)
+
+
+@pytest.mark.parametrize("event", [
+    {"type": "control_request", "request": {"subtype": "can_use_tool"}},
+    {"type": "system", "subtype": "permission_denied"},
+    {"type": "tool_progress", "tool_name": "Bash"},
+    {"type": "system", "subtype": "status", "status": "compacting"},
+    {"type": "stream_event", "event": {"type": "content_block_start",
+                                       "content_block": {"type": "server_tool_use", "name": "web_search"}}},
+    {"type": "stream_event", "event": {"type": "content_block_start",
+                                       "content_block": {"type": "tool_use", "name": "Bash"}}},
+])
+def test_forbidden_events_stop_an_image_call_before_any_preview(cli, event):
+    cli(extra_event=event)
+    chat = ClaudeCodeChat(model=MODEL, timeout=3)
+    body = chat.request_body(system="S", user="U", schema=SCHEMA)
+    shown = []
+    with pytest.raises(ModelOutputError, match="tools|compacted"):
+        chat.complete_request({**body, "images": [_page()], "image_reserve": 1500}, on_text=shown.append)
+    assert not shown
+
+
+@pytest.mark.parametrize("settings", [
+    {"searches": 1},
+    {"result": {"subtype": "success", "is_error": False, "permission_denials": [{"tool_name": "Bash"}]}},
+    {"result": {"subtype": "success", "is_error": False, "deferred_tool_use": {"name": "Bash"}}},
+    {"usage": {"input_tokens": 1, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+               "output_tokens": 20, "server_tool_use": {"web_fetch_requests": 1}}},
+])
+def test_final_tool_reports_invalidate_an_otherwise_successful_image_call(cli, settings):
+    cli(**settings)
+    with pytest.raises(ModelOutputError, match="tools"):
+        ClaudeCodeChat(model=MODEL, timeout=3).complete(system="S", user="U", schema=SCHEMA, images=[_page()])
+
+
+def test_image_usage_includes_caching_and_untrusted_fields_stay_out_of_errors(cli):
+    chat = ClaudeCodeChat(model=MODEL, timeout=3)
+    counted = chat.counter().request_tokens("S", "U", SCHEMA) + 1500
+    usage = {"input_tokens": counted, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 20}
+    for settings in ({"usage": {**usage, "cache_read_input_tokens": 1}},
+                     {"usage": {**usage, "cache_creation_input_tokens": -1}},
+                     {"window": "synthetic-secret"}, {"models": [MODEL, "synthetic-secret"]},
+                     {"usage": {**usage, "output_tokens": 8193}}):
+        cli(**settings)
+        with pytest.raises(ModelOutputError) as error:
+            chat.complete(system="S", user="U", schema=SCHEMA, images=[_page()])
+        assert "synthetic-secret" not in str(error.value)
+
+
+def test_a_stalled_image_write_cannot_outlive_the_deadline(cli):
+    cli(stall=True)
+    page = BytesIO()
+    Image.new("RGB", (256, 256)).save(page, format="PNG", compress_level=0)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        ClaudeCodeChat(model=MODEL, timeout=0.5).complete(
+            system="S", user="Read page", schema=SCHEMA, images=[("image/png", page.getvalue())])
+    assert time.monotonic() - started < 3
 
 
 @pytest.mark.parametrize("settings", [
@@ -123,7 +325,7 @@ def test_compaction_is_refused(cli):
 
 def test_a_call_to_any_other_model_is_refused(cli):
     cli(models=[MODEL, "claude-background-1"])
-    with pytest.raises(ModelOutputError, match="not only"):
+    with pytest.raises(ModelOutputError, match="only the selected model"):
         extract()
 
 

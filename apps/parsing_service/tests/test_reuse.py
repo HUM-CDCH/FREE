@@ -218,7 +218,7 @@ def test_a_copy_that_fails_part_way_is_removed_and_the_next_candidate_is_seeded(
     monkeypatch.setattr(reuse, "_link", second_link_fails)
     doc_dir = document(scanned, root)
     reuse.seed_ingest(doc_dir, sha256_file(scanned), SINGLE, own=root / "run-own")
-    assert "/run-a/" in calls[0] and "/run-a/" in calls[1]
+    assert "run-a" in Path(calls[0]).parts and "run-a" in Path(calls[1]).parts
     assert sorted(entry.name for entry in doc_dir.iterdir()) == ["ingest"]
     assert (doc_dir / "ingest" / "pages" / "001.png").samefile(second / "pages" / "001.png")
     assert ingest_step(root / "run-own" / "input.pdf", SINGLE, doc_dir)[0].skipped is True

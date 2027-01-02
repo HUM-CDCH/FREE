@@ -3,6 +3,8 @@
 No application tests connect unless the fixture's administrative target passes
 the repository disposable guard. The worker connects as the restricted role.
 """
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -78,33 +80,64 @@ def until(predicate,timeout=45):
     raise AssertionError('durable recovery condition timed out')
 
 
+def pdf_reading(source, pin, monkeypatch):
+    """Two calls on the same four synthetic pages, separated by a continuation."""
+    from experiments.catalog_quality.cases import reference
+    from kei_exp import result, runs
+    from kei_exp.kie.vision.projection import convert_pdf
+
+    doc, _, _ = next(reference())
+    source.mkdir(parents=True)
+    (source / "input.pdf").write_bytes(doc.pdf)
+    monkeypatch.setattr(runs, "RUNS", source.parent)
+    monkeypatch.setattr(result, "new_generation", lambda: pin["generation"])
+    convert_pdf(source, {"source_sha256": pin["sourceSha256"], "source_name": "catalog.pdf",
+                         "page_count": doc.pages}, lambda **kwargs: None)
+    names = [row["record_id"] for row in doc.records]
+    pages = [doc.locations[i, "record_id"][0][0] for i in range(len(names))]
+
+    def answer(system, user, schema):
+        assert len(user) == 1 + doc.pages and all(part["type"] == "image_url" for part in user[1:])
+        i = int(user[0]["text"].startswith("UNTRUSTED BOUNDARY CURSOR"))
+        return {"data": {"records": [{"name": names[i]}]}, "refs": [["records[0]", pages[i]]],
+                "more": i == 0, "cursor": None if i else "next", "continues_prev": False}
+
+    return answer, names
+
+
 @pytest.mark.parametrize('index',range(5))
-def test_checkpoint_recovery_across_native_process_death(tmp_path,index):
+def test_checkpoint_recovery_across_native_process_death(tmp_path,index,monkeypatch):
     fixture=json.loads(Path(FIXTURE).read_text())
     fields=checked_conninfo(fixture['admin'])  # before opening an admin connection
     case=fixture['cases'][index]
     source=tmp_path/'runs'/case['source']['runId']
-    catalogue.write({'transcriber':'native','pages':[{'page':1,'units':[{'index':0,
-      'segments':['1. Hill.','2. Valley.']}]}]},source,generation=case['source']['generation'])
-    (source/'params.json').write_text('{}')
-
     def entry(record, *_):
         name = 'Valley' if 'Valley' in record else 'Hill'
         return {'name': candidate(name, name)}
 
-    model = CatalogModel(load(source), entry=entry)
+    pdf = fixture['reader'] == 'vision-v1'
+    if pdf:
+        model, expected = pdf_reading(source, case['source'], monkeypatch)
+    else:
+        catalogue.write({'transcriber':'native','pages':[{'page':1,'units':[{'index':0,
+          'segments':['1. Hill.','2. Valley.']}]}]},source,generation=case['source']['generation'])
+        model, expected = CatalogModel(load(source), entry=entry), ['Hill','Valley']
+    (source/'params.json').write_text('{}')
     requests=[]
     class Model(BaseHTTPRequestHandler):
         def log_message(self,*_):pass
         def do_POST(self):
             body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             messages=body['messages']
-            counted=sum(len(message['content'].split()) for message in messages)+5
+            counted=sum(len((part if isinstance(part, str) else part[0]['text']).split())
+                        for part in (m['content'] for m in messages))+5
             if self.path=='/tokenize':
                 output={'count':counted,'max_model_len':32768}
             else:
-                requests.append(body)
                 system,user=messages[0]['content'],messages[-1]['content']
+                requests.append([hashlib.sha256(base64.b64decode(p['image_url']['url'].split(',', 1)[1],
+                                                               validate=True)).hexdigest()
+                                 for p in user[1:]] if pdf else [])
                 schema=body['response_format']['json_schema']['schema']
                 parsed=model(system,user,schema)
                 output={'choices':[{'message':{'content':json.dumps(parsed)},'finish_reason':'stop'}],
@@ -158,9 +191,19 @@ def test_checkpoint_recovery_across_native_process_death(tmp_path,index):
             head=admin.execute('SELECT acknowledgement,"leaseEpoch","snapshotVersion" FROM extraction_runtime.head WHERE id=%s',[case['id']]).fetchone()
             captures=admin.execute('SELECT count(*),count(o.id) FROM extraction_runtime.capture c LEFT JOIN extraction_runtime.checkpoint o ON o.id=c.id WHERE c."extractionId"=%s',[case['id']]).fetchone()
             snapshot=admin.execute('SELECT values FROM extraction_runtime.snapshot WHERE "extractionId"=%s ORDER BY version DESC LIMIT 1',[case['id']]).fetchone()[0]
+            if pdf:
+                inputs = admin.execute('''SELECT i.request FROM extraction_runtime.input i
+                    JOIN extraction_runtime.capture c ON c.id=i.id WHERE c."extractionId"=%s''',[case['id']]).fetchall()
+                assert len(inputs) == len(requests) == 2
+                assert {r['body']['stage'] for (r,) in inputs} == {'extract','continue'}
+                assert len(requests[0]) == 4 and requests[0] == requests[1]
+                for (request,) in inputs:
+                    assert request['composer'] == 2 and 'data:image/' not in json.dumps(request)
+                    assert [ref['sha256'] for ref in request['body']['imageRefs']] == requests[0]
+                assert all(v['evidence'][0]['producer']['boxes_pt'] for v in snapshot)
         assert head[0]=='COMPLETED' and head[1]>=(1 if case['fault']=='acknowledge' else 2) and head[2]>0
         assert captures[0]==captures[1]==len(requests)
-        assert saved<=before and sorted(value['modelValue'] for value in snapshot)==['Hill','Valley']
+        assert saved<=before and sorted(value['modelValue'] for value in snapshot)==sorted(expected)
         if index==4:
             # Execute the new worker-owned cleanup against real DBOS history.
             # The app graph and source references stay until the worker proves

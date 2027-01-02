@@ -77,7 +77,7 @@ const STRATEGY_HELP = `${RECORD_SCOPE_WORDS.document.long}: ${RECORD_SCOPE_WORDS
 const control =
   'rounded-md border border-line bg-surface px-3 py-2 text-xs text-ink outline-none focus-visible:border-accent'
 
-/** Refusals said with the saved-method summary: the saved advanced settings changed after it was shown, or the
+/** Refusals said with the saved-method summary: the saved extraction settings changed after it was shown, or the
  *  strategy is not the schema's saved Article/Catalog scope. Nothing started. */
 const METHOD_REFUSALS: ReadonlySet<string> = new Set([
   'method_changed',

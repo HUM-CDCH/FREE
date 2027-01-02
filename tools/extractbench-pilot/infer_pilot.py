@@ -23,7 +23,8 @@ from typing import Any
 import requests
 
 os.environ["KEI_NO_DOTENV"] = "1"
-from kei_exp.kie.extract import retained, run, scan_mark, tokens
+from kei_exp.kie import local_ocr
+from kei_exp.kie.extract import retained, run, tokens
 from kei_exp.kie.extract.article import RootUnanswered
 from kei_exp.kie.extract.llm import COMPATIBLE_FRAMING, EXTRACT_TIMEOUT, OpenAIChat, _reply
 from kei_exp.kie.passages import project as project_evidence
@@ -130,8 +131,14 @@ CRITICAL_V3_REPO_FILES = (
     "apps/parsing_service/src/kei_exp/transcription/types.py",
     "packages/extraction/src/extraction-method.ts",
 )
+LOCAL_OCR_FILES = (
+    "apps/parsing_service/src/kei_exp/kie/local_ocr.py",
+    "apps/parsing_service/src/kei_exp/kie/vision/rapid.py",
+    "apps/parsing_service/src/kei_exp/kie/vision/desktop_rapidocr.json",
+)
 CRITICAL_V4_REPO_FILES = (
     "apps/parsing_service/src/kei_exp/files.py",
+    *LOCAL_OCR_FILES,
 )
 CRITICAL_EVAL_FILES = (
     "artifacts/extractbench-pilot/harness.py",
@@ -1344,7 +1351,7 @@ def _build_startup_binding(
         if strategy_mode in ("auto", "article")
         else {}
     )
-    req_uni_payload = run.Options(strategy="catalog").dumped()["unified"]
+    req_uni_payload = run.historical_options("catalog")["unified"]
     if row_blocks is not None:
         req_uni_payload["row_blocks"] = row_blocks
     requested_unified_dumped = (
@@ -1431,10 +1438,10 @@ def run_case(
     if scan_marks not in VALID_SCAN_MARKS:
         raise ValueError(f"Invalid scan_marks={scan_marks!r}; expected 'off' or 'on'")
     with _scan_marks_scope(scan_marks):
-        scan_marks_available = bool(scan_mark.available())
+        scan_marks_available = local_ocr.available()
     if scan_marks == "on" and not scan_marks_available:
         print(
-            "WARNING: --scan-marks on requested, but scan_mark.available() is False; scan_mark will not run.",
+            "WARNING: --scan-marks on requested, but local RapidOCR is unavailable. Scan marks will not run.",
             file=sys.stderr,
             flush=True,
         )
@@ -1780,7 +1787,7 @@ def run_case(
             strategy_mode=strategy_mode,
         )
 
-        opts_dict: dict[str, Any] = {"strategy": strategy}
+        opts_dict = run.historical_options(strategy)
         effective_article = None
         if strategy == "article":
             effective_article = dict(article_options or {})
@@ -2167,7 +2174,7 @@ def run_batch_cases(
             if item_sm not in VALID_SCAN_MARKS:
                 raise ValueError(f"Invalid scan_marks={item_sm!r}; expected 'off' or 'on'")
             with _scan_marks_scope(item_sm):
-                item_sma = bool(scan_mark.available())
+                item_sma = local_ocr.available()
             _, _, _, _, startup_binding = _build_startup_binding(
                 model=str(kw.get("model", DEFAULT_MODEL)),
                 ocr_model=str(kw.get("ocr_model", DEFAULT_OCR_MODEL)),
@@ -2282,7 +2289,7 @@ def run_batch_cases(
     })
     if not avail_values:
         with _scan_marks_scope(str(shared_kwargs.get("scan_marks", "off"))):
-            summary_scan_marks_available: bool | str = bool(scan_mark.available())
+            summary_scan_marks_available: bool | str = local_ocr.available()
     elif len(avail_values) == 1:
         summary_scan_marks_available = avail_values[0]
     else:
@@ -2344,7 +2351,7 @@ def main(argv: list[str] | None = None) -> int:
         "--scan-marks",
         choices=["off", "on"],
         default="off",
-        help="Explicitly disable or enable scan_mark OCR word localization (default: off for 4A baseline parity)",
+        help="Disable or enable RapidOCR word localization (default: off for 4A baseline parity)",
     )
     parser.add_argument("--frozen", action="store_true")
     parser.add_argument("--freeze-manifest", type=Path, default=None)

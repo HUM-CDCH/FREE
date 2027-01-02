@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { strToU8 } from 'fflate'
 import type { WorkflowStatus } from '@dbos-inc/dbos-sdk'
-import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import { KEI_EXTRACT_CONCURRENCY, KEI_PRIORITY, KEI_QUEUE } from 'extraction/kei-handoff'
 import { batchSelectionId, type ExtractionWorkflowMetadata } from 'extraction/durable'
 import { describe, expect, it, vi } from 'vitest'
@@ -113,7 +112,7 @@ const selection = {
   schemaRevisionId: REVISION,
   strategy: 'ARTICLE',
   sourceDocumentIds: [DOCUMENT],
-  method: { models: null, settings: { article: REFERENCE_ARTICLE } },
+  method: { models: null, settings: { reader: 'vision-v1' as const } },
 }
 
 describe('/api/batch-extractions transport', () => {
@@ -138,21 +137,20 @@ describe('/api/batch-extractions transport', () => {
       repetition: 'create-new',
     })
 
-    const generic = { models: null, settings: { unified: { defaults: 12 } } }
-    const catalog = await handle(open({ ...selection, strategy: 'CATALOG', method: generic }))
+    const pdf = { models: null, settings: { reader: 'vision-v1' } }
+    const catalog = await handle(open({ ...selection, strategy: 'CATALOG', method: pdf }))
     expect(catalog.status).toBe(202)
     expect(module.scheduleBatch).toHaveBeenLastCalledWith({
       ...selection,
       strategy: 'CATALOG',
-      method: generic,
+      method: pdf,
       repetition: 'reuse-equal-selection',
     })
   })
 
   it('hands the submitted method to admission unchanged; the handler never reads the account', async () => {
     const module = extractionModule()
-    const article = { context: 'bounded', context_tokens: 12288, overlap_passages: 0, grounding: 'spans', evidence_policy: 'schema' }
-    const method = { models: { fields: 'instruct' }, settings: { article } }
+    const method = { models: { fields: 'instruct' }, settings: { reader: 'vision-v1' } }
     expect((await handlerFor(module)(open({ ...selection, method }))).status).toBe(202)
     expect(module.scheduleBatch).toHaveBeenCalledWith(expect.objectContaining({ method }))
   })
@@ -185,7 +183,7 @@ describe('/api/batch-extractions transport', () => {
     const broken = await handle(open({ ...selection, method: { models: null, settings: { article } } }))
     expect(broken.status).toBe(422)
     expect((await broken.json()).error.details.issues).toContainEqual({
-      path: 'method.settings.article.overlap_passages', message: 'This choice requires bounded source units.',
+      path: 'method.settings', message: 'New extractions read PDF pages. Refresh the extraction method and try again.',
     })
     expect(module.scheduleBatch).not.toHaveBeenCalled()
   })
@@ -843,7 +841,7 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
       schemaRevisionId: REVISION,
       strategy: 'ARTICLE',
       sourceDocumentIds: [DOCUMENT],
-      method: { models: null, settings: { article: REFERENCE_ARTICLE } },
+      method: { models: null, settings: { reader: 'vision-v1' as const } },
     })
     const replayRes = await handlers.POST!(
       estimateReq({

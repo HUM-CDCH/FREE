@@ -25,10 +25,7 @@ function sourceIndex({ runDir: directory, generation, readPage }: Source & { rea
   const pages = new Map<number, Page | null>()
   const glyphs = new Map<string, string[]>()
 
-  function anchor(id: string, cellId?: string | null, boxes: number[][] = []) {
-    const match = /^p([1-9]\d*)_s(0|[1-9]\d*)$/.exec(id)
-    requireValid(match)
-    const page = Number(match[1])
+  function loadPage(page: number) {
     if (!pages.has(page)) {
       if (readPage) pages.set(page, null) // Do not retry a damaged page for each quote in a review.
       const raw = readPage ? readPage(page) : readFileSync(join(directory, 'result', 'pages', page + '.json'), 'utf8')
@@ -36,7 +33,21 @@ function sourceIndex({ runDir: directory, generation, readPage }: Source & { rea
       requireValid(saved.generation === generation && saved.page === page)
       pages.set(page, saved)
     }
-    const { segments, size_pt: [width, height] } = pages.get(page)!
+    return pages.get(page)!
+  }
+
+  function pageSize(page: number): [number, number] {
+    requireValid(Number.isInteger(page) && page >= 1)
+    const { size_pt: [width, height] } = loadPage(page)
+    requireValid(Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0)
+    return [width, height]
+  }
+
+  function anchor(id: string, cellId?: string | null, boxes: number[][] = []) {
+    const match = /^p([1-9]\d*)_s(0|[1-9]\d*)$/.exec(id)
+    requireValid(match)
+    const page = Number(match[1])
+    const { segments, size_pt: [width, height] } = loadPage(page)
     const block = segments[Number(match[2])]
     requireValid(block?.status === 'ok' && block.text.trim())
     const cell = cellId ? block.table?.cells.find(c => c.cell_id === cellId) : undefined
@@ -62,7 +73,22 @@ function sourceIndex({ runDir: directory, generation, readPage }: Source & { rea
     for (const span of spans) slice(span)
   }
 
+  function verifyBox(link: Extract<Link, { kind: 'box' }>, value: NonNullable<ReturnType<typeof scalar>>) {
+    const [width, height] = pageSize(link.page)
+    if (link.boxes_pt?.length) {
+      for (const [a, b, c, d] of link.boxes_pt)
+        requireValid(a >= 0 && b >= 0 && c <= width && d <= height && a < c && b < d)
+      if (link.support === 'literal') requireValid(link.text.trim() && printed(value, link.text))
+    } else {
+      requireValid(link.text === '')
+    }
+  }
+
   function verify(link: Link, value: NonNullable<ReturnType<typeof scalar>>, scope?: Span[]) {
+    if ('kind' in link) {
+      verifyBox(link, value)
+      return []
+    }
     const { page, bbox, precision, cell, table, chars } = anchor(link.segment, link.cell, link.value_boxes_pt)
     requireValid(link.page === page && same(link.bbox_pt, bbox) && link.precision === precision)
     const inside = (s: Span) => !scope || link.linked_by === 'verification' || scope.some(r => r.segment === s.segment && r.start <= s.start && s.end <= r.end)
@@ -109,7 +135,7 @@ function sourceIndex({ runDir: directory, generation, readPage }: Source & { rea
     }
     return chars
   }
-  return { ranges, verify, anchor, failed: (page: number) => pages.get(page) === null }
+  return { ranges, verify, verifyBox, anchor, pageSize, failed: (page: number) => pages.get(page) === null }
 }
 
 // Optional display context only. A single saved printing must fit its own short, single-line range.
@@ -118,6 +144,7 @@ export function reviewExcerpts(values: DisplayValue[], source: () => ReturnType<
   for (const value of values) {
     if (value.grounding !== 'grounded' || value.disagreement || value.evidence.length !== 1) continue
     const { producer: link } = value.evidence[0]
+    if ('kind' in link) continue
     if (index?.failed(link.page) || link.precision !== 'segment' || link.alternative_boxes_pt || link.context?.length !== 1) continue
     const location = 'spans' in link ? link : link.location
     if (location?.spans.length !== 1 || location.alternatives?.length) continue
@@ -147,8 +174,15 @@ export function validator(source: Source, q?: Queue) {
     requireValid(recordScope && inputs.strategy === strategyOf(recordScope) && coverage.recordScope === recordScope &&
       source.id === inputs.sourceRevisionId && source.projectId === inputs.projectId && source.name === inputs.sourceName &&
       source.digest === inputs.sourceDigest && source.sha256 === inputs.sourceSha256 && source.generation === inputs.generation &&
-      coverage.sourceGeneration === source.generation && same(source.info.incompletePages ?? [], inputs.incompletePages) &&
-      same(coverage.incompletePages, inputs.incompletePages) && (!coverage.processingComplete || same(inputs.incompletePages, [])))
+      coverage.sourceGeneration === source.generation && same(source.info.incompletePages ?? [], inputs.incompletePages))
+    if (inputs.replayKeyVersion === 4) {
+      // The pinned conversion can be incomplete even when the PDF was read in full.
+      requireValid(Array.isArray(coverage.incompletePages))
+      for (const page of coverage.incompletePages) index.pageSize(page)
+    } else {
+      requireValid(same(coverage.incompletePages, inputs.incompletePages))
+    }
+    requireValid(!coverage.processingComplete || same(coverage.incompletePages, []))
     requireValid(isRecord(recordScopes) && Object.keys(recordScopes).length === records.length)
     const buildFields = (nodes: typeof schemaNodes) =>
       new Map(nodes.map(node => [node.id, { node, shape: schemaNodesToZod([node]) }]))
@@ -201,6 +235,13 @@ export function validator(source: Source, q?: Queue) {
       const scope = recordScopes[row]
       if (recordScope === 'document') requireValid(row === 0 && scope === 'document')
       else if (isRecord(scope) && Array.isArray(scope.ranges)) index.ranges(scope.ranges)
+      else if (
+        isRecord(scope) && typeof scope.page === 'number' && Number.isInteger(scope.page) && scope.page >= 1
+        && typeof scope.line === 'number' && Number.isInteger(scope.line) && scope.line >= 1
+        && typeof scope.row === 'number' && Number.isInteger(scope.row) && scope.row >= 0
+      ) {
+        index.pageSize(scope.page)
+      }
       else index.ranges(scope)
       const scopeRanges = Array.isArray(scope)
         ? scope
@@ -228,13 +269,24 @@ export function validator(source: Source, q?: Queue) {
       requireValid((processing === 'saved') === (modelValue !== null || !!disagreement) &&
         (!coverage.processingComplete || processing === 'saved' || processing === 'absent') &&
         (value.grounding !== 'grounded' || value.evidence.length > 0))
+      if (
+        value.grounding === 'grounded'
+        && value.evidence.length > 0
+        && value.evidence.every(({ producer }) => 'kind' in producer && producer.kind === 'box')
+      ) {
+        requireValid(value.evidence.some(({ producer }) => 'kind' in producer && producer.kind === 'box' && Boolean(producer.boxes_pt?.length)))
+      }
       for (const conflict of disagreement ?? []) {
         const part = cellNode(node, schemaPathNames(node, conflict.path)!)
         requireValid(part)
         const shape = schemaNodesToZod([part])
         for (const alternative of conflict.alternatives) {
           shape.parse({ [part.name]: alternative.value })
-          for (const segment of alternative.segments) index.anchor(segment)
+          for (const segment of alternative.segments) {
+            const pageMatch = /^p([1-9]\d*)$/.exec(segment)
+            if (pageMatch) index.pageSize(Number(pageMatch[1]))
+            else index.anchor(segment)
+          }
         }
       }
       for (const { producer } of value.evidence) {

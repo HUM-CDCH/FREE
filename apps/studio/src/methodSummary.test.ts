@@ -25,3 +25,14 @@ it('shows the heading candidate ceiling as the service default and with saved ov
   expect(unifiedLines({ defaults: 12, candidates: 1 })).toContainEqual({ label: 'Heading excerpts measured', value: '1 excerpt' })
   expect(settingsHeadline({ unified: { defaults: 12 } })).toBe('Many records per document, defaults version 12')
 })
+
+it('names both PDF destinations and uses the right role default on each host', () => {
+  const listing = {
+    defaults: { fields: 'instruct', reasoning: 'instruct' },
+    models: [{ key: 'instruct', repo: 'PDF reader', roles: ['fields' as const, 'reasoning' as const], serving: true, reachable: true }],
+  }
+  expect(modelsLine({ fields: 'other' }, listing)).toBe('Field values: other · Reasoning: PDF reader')
+  const host = { reasoningFollowsFields: true, labelForKey: (key?: string) => key === 'opaque-a' ? 'Local reader' : 'Checker' }
+  expect(modelsLine({ fields: 'opaque-a' }, null, host)).toBe('Field values: Local reader · Reasoning: Local reader')
+  expect(modelsLine({ fields: 'opaque-a', reasoning: 'opaque-b' }, null, host)).toBe('Field values: Local reader · Reasoning: Checker')
+})

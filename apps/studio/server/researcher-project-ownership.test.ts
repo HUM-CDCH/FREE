@@ -1,6 +1,5 @@
 import * as documentSearch from '../../../packages/db/src/document-search.js'
 import { createResearcherApiHandlers as createDocumentSearchHandlers } from '../api/source_document_search.js'
-import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import {
   emptyProjectContextActivitySummary,
   type DocumentReopenSnapshot,
@@ -1348,7 +1347,7 @@ describe('two-account reopen, extraction, result, review, and batch isolation', 
             sourceRepresentationRevisionId,
             schemaRevisionId,
             strategy: 'ARTICLE',
-            method: { models: null, settings: { article: REFERENCE_ARTICLE } },
+            method: { models: null, settings: { reader: 'vision-v1' } },
           }),
         ),
         forbiddenB,
@@ -1382,7 +1381,7 @@ describe('two-account reopen, extraction, result, review, and batch isolation', 
             schemaRevisionId,
             strategy: 'ARTICLE',
             sourceDocumentIds,
-            method: { models: null, settings: { article: REFERENCE_ARTICLE } },
+            method: { models: null, settings: { reader: 'vision-v1' } },
           }),
         ),
         forbiddenB,

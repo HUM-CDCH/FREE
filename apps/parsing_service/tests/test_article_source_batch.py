@@ -164,7 +164,7 @@ def test_mixed_article_verifies_derived_premises_and_keeps_only_supported_occurr
                 if claim["sources"] == [3, 4] else {"basis": "values conflict", "value": 99, "sources": ["5", "6"]}
                 for key, claim in data["claims"].items()}
     reason = Instruct(verify)
-    result = run.dispatch(None, doc, run.ExtractRequest(schema=schema, options={"strategy": "article"}),
+    result = run.dispatch(None, doc, run.ExtractRequest(schema=schema, options=run.historical_options("article")),
                           Router(fields, reason), counter={role: WordCounter() for role in ("fields", "reasoning")})
     assert result["records"] == [{"title": "Annual inventory", "groups": [{"area": "West", "delta": 5},
         {"area": "East", "delta": None}], "rates": [25], "conclusion": None, "summary": "West gained five items"}]
@@ -217,7 +217,7 @@ def test_mixed_article_with_verbatim_duplicate_pointers_resolves_without_fallbac
                 for key, claim in data["claims"].items()}
 
     reason = Instruct(verify)
-    result = run.dispatch(None, doc, run.ExtractRequest(schema=schema, options={"strategy": "article"}),
+    result = run.dispatch(None, doc, run.ExtractRequest(schema=schema, options=run.historical_options("article")),
                           Router(fields, reason), counter={role: WordCounter() for role in ("fields", "reasoning")})
     assert result["records"] == [{"title": "Annual inventory", "groups": [{"area": "West", "delta": 5},
         {"area": "East", "delta": None}], "summary": "West gained five items"}]
@@ -240,7 +240,7 @@ def test_incomplete_source_falls_back_without_accepting_an_unchecked_derived_val
         {"id": "d", "name": "delta", "type": "integer", "evidencePolicy": "derived"}]}
     from kei_exp.kie.extract.models import admitted_article
     source = evidence(passages(["Q1"]))
-    request = run.ExtractRequest(schema=schema, options={"strategy": "article"})
+    request = run.ExtractRequest(schema=schema, options=run.historical_options("article"))
     for adapter, doc in [(Instruct, replace(source, withheld=tuple(passages(["Missing source text"], 2)))),
                          (CountingChat, source)]:
         fields = adapter(lambda *_: {"period": "Q1", "delta": 19})
@@ -342,7 +342,7 @@ def test_exact_single_block_and_cell_substrings_over_anchor_limit_are_accepted()
         ambig_doc = evidence(passages(blocks))
         ambig_schema = {"recordDescription": "Doc", "schemaNodes": [{"id": "t", "name": "title", "type": "verbatim-string"}]}
         ambig_res = run.dispatch(
-            None, ambig_doc, run.ExtractRequest(schema=ambig_schema, options={"strategy": "article"}),
+            None, ambig_doc, run.ExtractRequest(schema=ambig_schema, options=run.historical_options("article")),
             Router(_Instruct(lambda *_: {"title": "@1..3|BEGIN|END"}), _Instruct(lambda *_: {})),
             counter={"fields": WordCounter(), "reasoning": WordCounter()},
         )

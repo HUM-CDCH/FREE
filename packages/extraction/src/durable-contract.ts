@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { schemaNodeSchema, schemaPathNames, isRecord } from './schema.js'
-import { evidenceAnchorIdOf, evidenceSchema, unifiedEvidenceSchema } from './kei-evidence.js'
+import { boxEvidenceSchema, evidenceAnchorIdOf, evidenceSchema, unifiedEvidenceSchema } from './kei-evidence.js'
 import { segmentPage } from './parsed-document.js'
 
 export const DURABLE_EXTRACTION_PROTOCOL = 1 as const
@@ -56,7 +56,7 @@ export const durableValueSchema = z.object({
   selectionId: z.uuid(), schemaRevisionId: z.uuid(), node: schemaNodeSchema,
   modelValue: z.unknown(), evidence: z.array(z.object({
     anchorId: z.string().min(1), occurrenceIds: z.array(z.string()),
-    producer: z.union([unifiedEvidenceSchema, evidenceSchema]),
+    producer: z.union([boxEvidenceSchema, unifiedEvidenceSchema, evidenceSchema]),
   }).strict()),
   grounding: z.enum(['grounded', 'ungrounded', 'provisional']),
   processing: z.enum(['saved', 'absent', 'unprocessed', 'failed']),
@@ -102,6 +102,17 @@ export const durableValueSchema = z.object({
       !value.path.every((step,at)=>evidence.producer.path[at]===step))
       context.addIssue({code:'custom',path:['evidence',index],message:'Model Evidence must name this producing value and anchor.'})
   })
+  const hasBoxEvidence = value.evidence.some(entry => 'kind' in entry.producer && entry.producer.kind === 'box')
+  if (value.grounding === 'grounded' && hasBoxEvidence) {
+    if (value.modelValue === null) {
+      context.addIssue({ code: 'custom', path: ['grounding'], message: 'A null value cannot be grounded by box Evidence.' })
+    } else if (
+      value.evidence.every(entry => 'kind' in entry.producer && entry.producer.kind === 'box')
+      && !value.evidence.some(entry => 'kind' in entry.producer && entry.producer.kind === 'box' && Boolean(entry.producer.boxes_pt?.length))
+    ) {
+      context.addIssue({ code: 'custom', path: ['grounding'], message: 'Grounded box Evidence requires at least one verified box.' })
+    }
+  }
 })
 export type DurableValue = z.infer<typeof durableValueSchema>
 export type ResultPath = z.infer<typeof resultPathSchema>
@@ -167,6 +178,28 @@ export function plannedRecords(
   const raw = units.map(unit => scopeRanges(unit.scope))
   const scopes = raw.map(list => list && list.length > 0 && list.every(sourceRange) ? list as SourceRange[] : null)
   return units.map((unit, index) => {
+    const scope = unit.scope
+    if (
+      typeof scope === 'object' && scope !== null && !Array.isArray(scope)
+      && typeof (scope as { page?: unknown }).page === 'number'
+      && Number.isInteger((scope as { page: number }).page)
+      && (scope as { page: number }).page >= 1
+      && typeof (scope as { line?: unknown }).line === 'number'
+      && Number.isInteger((scope as { line: number }).line)
+      && (scope as { line: number }).line >= 1
+      && typeof (scope as { row?: unknown }).row === 'number'
+      && Number.isInteger((scope as { row: number }).row)
+      && (scope as { row: number }).row >= 0
+      && !Array.isArray((scope as { ranges?: unknown }).ranges)
+    ) {
+      return {
+        ordinal: unit.ordinal,
+        segment: null,
+        page: (scope as { page: number }).page,
+        ...(typeof unit.recordId === 'string' ? { recordId: unit.recordId } : {}),
+        ...(typeof unit.entryOrdinal === 'number' ? { entryOrdinal: unit.entryOrdinal } : {}),
+      }
+    }
     const segment = raw[index] ? (raw[index]![0] as { segment?: unknown } | undefined)?.segment : undefined
     return { ordinal: unit.ordinal, segment: typeof segment === 'string' ? segment : null, page: segmentPage(segment),
       ...(scopes[index] ? { ranges: scopes[index]!.map(range => ({ ...range })) } : {}),

@@ -5,7 +5,7 @@ from dataclasses import replace
 from experiments.article_candidates.reader import extract
 from kei_exp.kie.extract.llm import NuExtractChat, Reply
 from kei_exp.kie.extract.models import Router
-from kei_exp.kie.extract.run import ExtractRequest
+from kei_exp.kie.extract.run import ExtractRequest, historical_options
 from kei_exp.kie.extract.schema import Schema
 from kei_exp.pagefile import PageTable, TableCell
 from tests.helpers.chat import FakeChat
@@ -15,7 +15,7 @@ from tests.test_extract_stages import FixedCounter, evidence, passages
 def request(*fields):
     nodes = [dict(id=field["name"], **field) for field in fields]
     return ExtractRequest(schema=Schema(recordDescription="One document", recordScope="document", schemaNodes=nodes),
-                          options={"strategy": "article"})
+                          options=historical_options("article"))
 
 
 def run(source, plan, read, resolve, counter=None):

@@ -2,13 +2,16 @@ import { z } from 'zod'
 import { ExtractionError } from './errors.js'
 
 /** `GET /api/extraction-models` (kei-exp `api.py` `list_extraction_models`). */
+const modelDefaultsSchema = z.object({ fields: z.string().min(1), reasoning: z.string().min(1) })
 const modelListingSchema = z.object({
-  defaults: z.object({ fields: z.string().min(1), reasoning: z.string().min(1) }),
+  defaults: modelDefaultsSchema,
+  textDefaults: modelDefaultsSchema.optional(),
   models: z.array(z.object({
     key: z.string().min(1),
     repo: z.string().min(1),
     roles: z.array(z.enum(['fields', 'reasoning'])),
     reachable: z.boolean(),
+    images: z.boolean().optional(),
     serving: z.boolean(),
   })),
 })

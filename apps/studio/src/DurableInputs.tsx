@@ -13,6 +13,7 @@ import { useDurableApi } from './durableApi'
 import { beginDurableInputEdit } from './durableInputEditing'
 import { AdvancedTab } from './providerConfig/AdvancedTab'
 import { resolvedExtractionMethod } from './providerConfig/advancedSettings'
+import { pdfModelChoices, pdfModelDefault, textOnlyModel } from './providerConfig/pdfModels'
 import { ListingPicker } from './providerConfig/ChoicePickers'
 import { useProviderConfigDraft } from './providerConfig/useProviderConfigDraft'
 import Button from './ui/Button'
@@ -88,6 +89,8 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
   const initialized=useRef<typeof baseline|null>(null)
   const selection=baseline.read.pendingSelection??baseline.read.selection
   const used=selection.method
+  const pdfReader='reader' in used.settings
+  const localTextCatalog=localSelectionControls && !pdfReader && attempt.strategy==='CATALOG'
   const resolvedMeta=(selection.resolved??{}) as { startPage?: number | null; catalogConcurrency?: number | null }
   const selectionTarget=(selection as { target?: SelectionTargetMeta | null }).target ?? null
   const selectionReasoningTarget=(selection as { reasoningTarget?: SelectionTargetMeta | null }).reasoningTarget ?? null
@@ -107,29 +110,27 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
   useEffect(()=> {
     if(initialized.current===baseline)return
     initialized.current=baseline
-    // An Extraction recorded without Article settings ran the whole source: the draft starts from it, never from
-    // today's service defaults, so saving other inputs keeps its method.
+    // Populate historical controls from the selection alone. PDF selections carry no text-reader preferences.
     const config:ModelConfig={connections:[],routes:{interaction:null,schemaSuggestion:null},ingestionModels:{},
-      extractionModels:used.models??{},extractionSettings:canonicalExtractionSettings(attempt.strategy==='ARTICLE'
-        ? ('article' in used.settings ? {article:used.settings.article} : {})
-        : {catalog:used.settings})}
+      extractionModels:used.models??{},extractionSettings:canonicalExtractionSettings(
+        'article' in used.settings ? used.settings : 'unified' in used.settings ? {catalog:used.settings} : {})}
     editor.initialize(config)
     setSchemaId(selection.schemaRevisionId)
     setTargetId(initialTargetId)
     setReasoningTargetId(initialReasoningTargetId)
     setStartPageText(resolvedMeta.startPage != null ? String(resolvedMeta.startPage) : '')
     setConcurrencyText(resolvedMeta.catalogConcurrency != null ? String(resolvedMeta.catalogConcurrency) : '')
-  },[baseline,selection.schemaRevisionId,initialTargetId,initialReasoningTargetId,used.models,used.settings,resolvedMeta.startPage,resolvedMeta.catalogConcurrency,attempt.strategy,editor])
+  },[baseline,selection.schemaRevisionId,initialTargetId,initialReasoningTargetId,used.models,used.settings,resolvedMeta.startPage,resolvedMeta.catalogConcurrency,editor])
   useEffect(()=> {
     const controller=new AbortController()
     void api.readExtractionModels(controller.signal).then(next=>{if(!controller.signal.aborted)setListing(next)})
       .catch(()=>{}) // Deployment defaults and the captured model keys remain visible.
     return()=>controller.abort()
   },[api])
-  const parsedStartPage = localSelectionControls && attempt.strategy === 'CATALOG'
+  const parsedStartPage = localTextCatalog
     ? parseOptionalPositiveInt(startPageText)
     : { valid: true, value: null }
-  const parsedConcurrency = localSelectionControls && attempt.strategy === 'CATALOG'
+  const parsedConcurrency = localTextCatalog
     ? parseOptionalConcurrency(concurrencyText)
     : { valid: true, value: undefined }
   const effectiveTargetForLimits = localSelectionControls
@@ -152,7 +153,7 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
     ? combineTargetLimits(fieldsLimits, reasoningLimits)
     : null
   const catalogBudgetIssues: string[] = []
-  if (localSelectionControls && attempt.strategy === 'CATALOG' && editor.draft && activeTargetLimits) {
+  if (localTextCatalog && editor.draft && activeTargetLimits) {
     const unified = canonicalUnified(editor.draft.extractionSettings.catalog?.unified)
     const outputTokens = unified.output_tokens
     const inputTokens = unified.input_tokens
@@ -177,6 +178,12 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
     ...(!parsedStartPage.valid ? ['Start page must be a whole number (1 or higher).'] : []),
     ...(!parsedConcurrency.valid ? ['Concurrent requests must be between 1 and 4.'] : []),
     ...catalogBudgetIssues,
+    ...(pdfReader && localSelectionControls && listing?.models.some(model =>
+      model.images === false && (model.key === effectiveTargetForLimits || model.key === effectiveReasoningForLimits))
+      ? ['Choose a model that can read PDF page images.'] : []),
+    ...(pdfReader && !localSelectionControls && (textOnlyModel(editor.draft?.extractionModels.fields ?? pdfModelDefault(listing, 'fields'), listing)
+      || textOnlyModel(editor.draft?.extractionModels.reasoning ?? pdfModelDefault(listing, 'reasoning'), listing))
+      ? ['Choose a model that can read PDF page images.'] : []),
   ]
   const showModelPickers = !localSelectionControls || listing !== null
   // Every command moves the control version: a read past the baseline means these inputs were adopted, discarded or
@@ -209,7 +216,7 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
         ...(reasoningChanged
           ? { reasoningTargetId: reasoningTargetId ? reasoningTargetId : null }
           : {}),
-        ...(localSelectionControls && attempt.strategy==='CATALOG'
+        ...(localTextCatalog
           ? {
               startPage:parsedStartPage.value,
               ...(parsedConcurrency.value!==undefined?{catalogConcurrency:parsedConcurrency.value}:{}),
@@ -234,7 +241,7 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
               <ListingPicker ariaLabel="Field values model" group="Saved model connections" value={targetId}
                 defaultKey={listing.defaults.fields}
                 choices={[
-                  ...listing.models.map(model=>({key:model.key,name:model.repo,serving:model.serving})),
+                  ...listing.models.map(model=>({key:model.key,name:model.repo,serving:model.serving && (!pdfReader || model.images !== false)})),
                   ...(initialTargetId && !listing.models.some(model=>model.key===initialTargetId)
                     ? [{key:initialTargetId,name:labelOfHistoricalTarget(selectionTarget,initialTargetId),serving:true}]
                     : []),
@@ -246,7 +253,7 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
                 defaultKey={effectiveTargetForLimits ?? listing.defaults.fields}
                 resetLabel="Follow field values model"
                 choices={[
-                  ...listing.models.map(model=>({key:model.key,name:model.repo,serving:model.serving})),
+                  ...listing.models.map(model=>({key:model.key,name:model.repo,serving:model.serving && (!pdfReader || model.images !== false)})),
                   ...(initialReasoningTargetId && !listing.models.some(model=>model.key===initialReasoningTargetId)
                     ? [{key:initialReasoningTargetId,name:labelOfHistoricalTarget(selectionReasoningTarget,initialReasoningTargetId),serving:true}]
                     : []),
@@ -256,10 +263,11 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
           </div>
         ) : (['fields','reasoning'] as const).map(role=><label key={role} className="block text-secondary">{role==='fields'?'Field values model':'Reasoning model'}
           <ListingPicker ariaLabel={role==='fields'?'Field values model':'Reasoning model'} group="Models this deployment runs" value={editor.draft!.extractionModels[role]??''}
-            defaultKey={listing?.defaults[role]} choices={listing?.models.filter(model=>model.roles.includes(role)).map(model=>({key:model.key,name:model.repo,serving:model.serving}))??null}
+            defaultKey={pdfReader ? pdfModelDefault(listing,role) : (listing?.textDefaults ?? listing?.defaults)?.[role]}
+            choices={pdfReader ? pdfModelChoices(listing,role) : listing?.models.filter(model=>model.roles.includes(role)).map(model=>({key:model.key,name:model.repo,serving:model.serving}))??null}
             unserved="Not serving" onChange={(key:string)=>editor.setExtractionModel(role,key)}/>
         </label>))}
-        {localSelectionControls && attempt.strategy==='CATALOG' && (
+        {localTextCatalog && (
           <div className="grid gap-2 sm:grid-cols-2">
             <label className="block text-secondary">
               Start page (optional)
@@ -287,17 +295,21 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
             </label>
           </div>
         )}
-        {localSelectionControls && attempt.strategy==='CATALOG' && activeTargetLimits && (
+        {localTextCatalog && activeTargetLimits && (
           <p className="m-0 text-compact text-ink-muted">
             Connection limits: up to {activeTargetLimits.maxTokens.toLocaleString('en-US')} reply tokens, {activeTargetLimits.contextTokens.toLocaleString('en-US')} total context tokens.
           </p>
         )}
-        {localSelectionControls && attempt.strategy==='ARTICLE' ? (
+        {pdfReader ? (
+          <p className="m-0 text-compact text-ink-muted">
+            This extraction reads images of the original PDF pages. The reasoning model also receives page images to check derived values.
+          </p>
+        ) : localSelectionControls && attempt.strategy==='ARTICLE' ? (
           <p className="m-0 text-compact text-ink-muted">
             Local document extractions use full-source semantic reading. Change the template or extraction model above to revise this run.
           </p>
         ) : (
-          <AdvancedTab draft={editor.draft} saved={editor.saved} editor={editor} focusIssue={false} onIssueFocused={noProbe}
+          <AdvancedTab draft={editor.draft} saved={editor.saved} editor={editor}
             extractionStrategy={attempt.strategy==='ARTICLE'?'article':'catalog'} previousSettings={used.settings}/>
         )}
       </>}

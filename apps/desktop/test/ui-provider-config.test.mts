@@ -33,7 +33,6 @@ const {
   ClaudeCodeRuntimePanel,
   computeProviderDestinationDiff,
   createDesktopProviderConfigApi,
-  desktopArticleIssue,
   desktopBaseUrlIssue,
   formatDesktopExtractionModelKey,
   isLoopbackHttpUrl,
@@ -418,7 +417,7 @@ test('main.tsx seals all 4 Studio default HTTP guards and ProviderConfigApi fail
   }
 })
 
-test('desktopProviderConfigApi helpers enforce official hosts, source_spans Article gate, loopback probing, and destination diff', () => {
+test('desktopProviderConfigApi helpers enforce official hosts, loopback probing, and destination diff', () => {
   // Base URL validation matches Desktop security policy.
   assert.equal(desktopBaseUrlIssue('openai', 'https://api.openai.com/v1'), null)
   assert.match(desktopBaseUrlIssue('openai', 'https://evil-proxy.example/v1') ?? '', /official API endpoint/i)
@@ -428,19 +427,6 @@ test('desktopProviderConfigApi helpers enforce official hosts, source_spans Arti
   assert.equal(desktopBaseUrlIssue('codex-cli', ''), null)
   assert.equal(desktopBaseUrlIssue('claude-code', ''), null)
   assert.match(desktopBaseUrlIssue('openai-compatible', 'https://auth.openai.com/v1') ?? '', /Auth URLs/i)
-
-  // Active options and both historical reader shapes must still open in Advanced.
-  const { row_blocks, ...beforeRowBlocks } = REFERENCE_ARTICLE
-  const { batches_version, ...legacy } = beforeRowBlocks
-  assert.equal(row_blocks, 'auto')
-  assert.equal(batches_version, 2)
-  assert.equal(desktopArticleIssue({ article: beforeRowBlocks }), null)
-  assert.equal(desktopArticleIssue({ article: legacy }), null)
-  assert.match(desktopArticleIssue({ article: { ...legacy, row_blocks } }) ?? '', /source-spans/i)
-  assert.equal(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, grounding_overflow: 'windows' } }), null)
-  assert.equal(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, grounding_overflow: 'skip' } }), null)
-  assert.match(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, reading: 'source_batch' } }) ?? '', /source-spans/i)
-  assert.match(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, context: 'bounded' } }) ?? '', /source-spans/i)
 
   // Loopback & auto-probe gating: CLI + loopback + saved unchanged endpoints auto-probe; new/changed remote hosts do not.
   assert.equal(isLoopbackHttpUrl('http://127.0.0.1:11434'), true)
@@ -490,7 +476,7 @@ test('desktopProviderConfigApi helpers enforce official hosts, source_spans Arti
   )
 })
 
-test('Desktop <Connections /> mounts Studio ProviderConfigPage over IPC with zero fetch/localStorage, all 8 providers, manual remote probe, session-only key default, CLI runtimes, dual routes, and Advanced gate', async () => {
+test('Desktop <Connections /> mounts Studio ProviderConfigPage over IPC with zero fetch/localStorage, all 8 providers, manual remote probe, session-only key default, CLI runtimes, dual routes, and PDF model guidance', async () => {
   const dom = await setupJsdom()
   dom.trapFetchAndStorage()
   setDefaultProviderConfigApiForbidden(true)
@@ -664,19 +650,13 @@ test('Desktop <Connections /> mounts Studio ProviderConfigPage over IPC with zer
     assert.equal(appliedRoutes?.fields?.connectionId, CONN_OPENAI)
     assert.equal(appliedRoutes?.reasoning?.connectionId, CONN_ANTHROPIC)
 
-    // Advanced tab & How this works guide reflect Desktop's source_spans Article capability gate.
-    const advancedTab = [...dom.container.querySelectorAll('button[role="tab"]')].find(b => b.textContent?.includes('Advanced')) as HTMLButtonElement
-    assert.ok(advancedTab)
-    await act(async () => { advancedTab.click() })
+    const tabs = [...dom.container.querySelectorAll('button[role="tab"]')]
+    assert.ok(!tabs.some(tab => tab.textContent?.includes('Advanced')))
+    const models = tabs.find(tab => tab.textContent?.includes('Models')) as HTMLButtonElement
+    assert.ok(models)
+    await act(async () => { models.click() })
     await flushTicks(4)
-    const helpBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('How this works')) as HTMLButtonElement
-    assert.ok(helpBtn, 'Expected How this works button in Advanced tab')
-    await act(async () => { helpBtn.click() })
-    await flushTicks(4)
-    const guideText = dom.container.textContent ?? ''
-    assert.match(guideText, /Desktop supports the source-spans reader only/i)
-    const useSettingsBtns = [...dom.container.querySelectorAll('button')].filter(b => b.textContent?.includes('Use these settings')) as HTMLButtonElement[]
-    assert.ok(useSettingsBtns.some(btn => btn.disabled), 'Unsupported Article starting points must be disabled in AdvancedGuide')
+    assert.match(dom.container.textContent ?? '', /accept PDF page images/i)
   } finally {
     await act(async () => { root.unmount() })
     setDefaultProviderConfigApiForbidden(false)
@@ -942,6 +922,23 @@ test('P4-8: effectiveRoleTarget, assignedTarget, and destination resolve distinc
     effectiveRoles: { extract: CONN_OPENAI, chat: CONN_OPENAI, schema: CONN_OPENAI },
   })
   assert.equal(effectiveRoleTarget(wsFallback, 'schema')?.model, 'gpt-5-chat')
+})
+
+test('Change inputs keeps a historical vLLM template visible and ineligible for PDF pages', async () => {
+  const historical: Target = { ...TARGET_FIELDS, provider: 'vllm', model: 'NuExtract3-FP8' }
+  const compatible: Target = { ...TARGET_ALT, provider: 'openai-compatible', model: historical.model }
+  const ws = makeWorkspace({
+    connections: [historical, compatible],
+    roles: { extract: historical, fields: historical, reasoning: compatible },
+  })
+  const api = createDesktopDurableApi(undefined, { getWorkspace: () => ws })
+  const listing = await api.readExtractionModels()
+  assert.ok(listing)
+  const fields = listing.models.find(model => model.key === listing.defaults.fields)
+  const reasoning = listing.models.find(model => model.key === listing.defaults.reasoning)
+  assert.ok(fields && reasoning)
+  assert.equal(fields.images, false)
+  assert.notEqual(reasoning.images, false)
 })
 
 test('P4-9 & P4-18: desktopDurableApi uses model-specific keys, preserves reasoning on settings-only saves, and combines dual-role limits', async () => {

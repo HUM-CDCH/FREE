@@ -1,4 +1,4 @@
-import type { ProviderDescriptor, ProviderKind } from './modelConfig.contract.js'
+import { usesNuextractProtocol, type ProviderDescriptor, type ProviderKind } from './modelConfig.contract.js'
 
 /** Public metadata only. CLI access and credential policies belong to the respective host. */
 export const providerDescriptors = {
@@ -67,6 +67,11 @@ export const providerDescriptors = {
     supportsNuextract: true,
   },
 } as const satisfies { [K in ProviderKind]: ProviderDescriptor & { kind: K } }
+
+// Both PDF roles need the instruction protocol. A model name alone cannot identify its adapter.
+export function supportsPageInstructions(provider: ProviderKind, modelId: string): boolean {
+  return !usesNuextractProtocol(providerDescriptors[provider], modelId)
+}
 
 export const PROVIDERS: readonly ProviderDescriptor[] = Object.values(providerDescriptors)
 export const PROVIDER_LABELS: Record<ProviderKind, string> = Object.fromEntries(

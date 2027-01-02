@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { SchemaNode } from "extraction/schema";
 import {
+  buildDurableDisagreementsTable,
   buildDurableEvidenceTable,
   buildDurableExportTable,
   conform,
@@ -311,4 +312,43 @@ test("exports both individual decisions beside a chosen reading and keeps the or
     ["entry.finds.0.name", "Approved", "Ring", null, "a_p1_s1", "a_p1_s1"],
     ["entry.finds.0.count", "Edited", 2, 3, null, "a_p1_s2"],
   ]);
+});
+
+test("exports direct box Evidence anchors and p-page disagreement segments", () => {
+  const anchorId = "b_p2_1000_2000_8000_3200";
+  const boxed = saved(0, title, "Catalogue item", {
+    grounding: "grounded",
+    links: [{ resultPath: ["records", 0, "title"], evidenceAnchorId: anchorId }],
+  });
+  const disputed = saved(0, year, null, {
+    disagreement: [{
+      path: [],
+      alternatives: [
+        { value: 1850, segments: ["p2"] },
+        { value: 1852, segments: ["p3"] },
+      ],
+    }],
+  });
+  const exported = buildDurableExportTable([boxed, disputed], root);
+  assert.equal(exported.rows[0]?.title, "Catalogue item");
+  const evidenceTable = buildDurableEvidenceTable([boxed, disputed]);
+  assert.equal(evidenceTable.rows[0]?.["Evidence anchors"], anchorId);
+  assert.equal(evidenceTable.rows[0]?.Evidence, "Evidence linked");
+  const disagreements = buildDurableDisagreementsTable([boxed, disputed]);
+  assert.deepEqual(
+    disagreements.rows.map((row) => [row.Value, row["Read in"]]),
+    [[1850, "p. 2"], [1852, "p. 3"]],
+  );
+  const multiPage = buildDurableDisagreementsTable([
+    saved(0, year, null, {
+      disagreement: [{
+        path: [],
+        alternatives: [
+          { value: 1850, segments: ["p2", "p3"] },
+          { value: 1852, segments: ["p4"] },
+        ],
+      }],
+    }),
+  ]);
+  assert.equal(multiPage.rows[0]?.["Read in"], "pp. 2–3");
 });

@@ -65,7 +65,7 @@ def test_every_contract_artifact_is_published_or_refused_at_dispatch(row, monkey
     monkeypatch.setattr({"article": article, "catalog": unified}[strategy], "extract",
                         fake_implementation(row["records"], calls))
     request = run.ExtractRequest.model_validate({"schema": definition(row["recordScope"]),
-                                                 "options": {"strategy": strategy}})
+                                                 "options": run.historical_options(strategy)})
     if row["accepted"]:
         assert len(run.dispatch(None, evidence(), request, FakeChat(dict))["records"]) == row["records"]
     else:
@@ -80,7 +80,7 @@ def test_zero_or_several_article_roots_are_a_record_scope_violation_not_a_result
     """The cardinality holds for an undeclared (CLI, harness) Article too: its scope derives from the selection."""
     monkeypatch.setattr(article, "extract", fake_implementation(count, []))
     for schema in (definition("document"), definition(None)):
-        request = run.ExtractRequest.model_validate({"schema": schema, "options": {"strategy": "article"}})
+        request = run.ExtractRequest.model_validate({"schema": schema, "options": run.historical_options("article")})
         with pytest.raises(run.RecordScopeViolation, match=r"^record_scope_violation: .*document.*" + str(count)):
             run.dispatch(None, evidence(), request, FakeChat(dict))
 
@@ -146,7 +146,7 @@ def test_an_article_with_nested_arrays_is_one_root_with_evidence_for_every_leaf(
         return grounded_by_first_label(system, user, schema)
     request = run.ExtractRequest.model_validate({"schema": {**NESTED.model_dump(by_alias=True, exclude_none=True),
                                                             "recordScope": "document"},
-                                                 "options": {"strategy": "article"}})
+                                                 "options": run.historical_options("article")})
     result = run.dispatch(None, evidence(source), request, CountingChat(script),
                           counter={role: WordCounter() for role in ("fields", "reasoning")})
     assert result["records"] == [reply] and result["schema"]["recordScope"] == "document"

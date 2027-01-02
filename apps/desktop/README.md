@@ -43,7 +43,7 @@ Open setup wizard**):
    **OCR — Surya 2** (default local OCR engine), **OCR — Granite Docling v2 2B**
    (alternative local OCR engine), optional **Native tables — TableFormer**,
    **Unusual values — Multilingual E5**, **Catalog evidence — mDeBERTa**,
-   **Word highlights on scans — Tesseract 5**, and optional **NVIDIA GPU
+   **Word highlights on scans — RapidOCR**, and optional **NVIDIA GPU
    Acceleration (CUDA)** (when a signed runtime
    offer is present; pre-selected only on compatible NVIDIA GPUs with at least
    5.5 GiB dedicated VRAM and still requiring explicit **Download selected**
@@ -51,7 +51,7 @@ Open setup wizard**):
 
 Choose **Create your first project** to begin locally, or **Configure Codex**
 (or **Local archive → Configure models**) to manage connections. Import a PDF,
-generate or build an Article or Unified Catalog template, and run single-document
+generate or build an Article or Catalog template, and run single-document
 or pilot extractions directly before approving the template for full batch runs.
 
 For **Codex CLI**, the runtime binaries are **not** bundled in the installer.
@@ -101,13 +101,17 @@ any remote key (loopback HTTP is permitted for local servers). Named
 connections are decoupled from model selection and persisted in SQLite v10
 (`connection` + `route`), allowing separate **Interaction** (Chat), **Schema
 Suggestion**, **Extraction Fields**, and **Extraction Reasoning** routes with
-realistic per-model token limits and saved **Advanced** extraction settings in
-`preference` (`extractionSettings`). Desktop's Article reader currently runs
-the `source_spans` batched regime (`grounding_overflow` configurable; non-`source_spans`
-Article controls are clearly gated in the UI and validated on Apply), while all
-Unified Catalog settings are supported. New Article selections pin automatic
-table row blocks. Resuming a selection or changing just its models keeps the
-original reader settings, including any omitted pins.
+per-model token limits.
+
+Every new Article and Catalog extraction uses the same PDF reader
+(`reader: "vision-v1"`). Choose models that accept page images for both
+Extraction Fields and Extraction Reasoning. All eight provider types support
+sending pages, including Codex CLI and Claude Code. The selected model
+must also support images. Saved Advanced preferences do not change the
+PDF reader. Resuming an earlier extraction or changing just its models
+keeps the original reader settings, including any omitted pins.
+When a start page is supplied, the reader begins with the nearest page
+window. It still reads the whole PDF and combines results in page order.
 
 For Claude Code, FREE searches `~/.local/bin` and absolute directories on
 `PATH`. Windows requires the native `claude.exe` for automatic discovery.
@@ -132,11 +136,19 @@ validation errors), while Claude Code CLI runs its inherently stdin prompt-only
 JSON probe with the same random challenge. It verifies a real save and readback using
 an isolated in-memory SQLite database. This test precedes every extraction,
 including a resumed one (testing both `fields` and `reasoning` destinations when
-configured separately).
+configured separately). The writer also rejects PDF requests for an HTTP
+model explicitly listed as text-only in this session for the same endpoint
+and credential. Refresh the model catalog after changing what the server
+offers. If the server omits its input modalities, the text probe alone
+cannot establish that the model accepts images.
 Once a connection is configured and assigned, explicit researcher-triggered chat,
 template generation/edit, result-correction, and extraction actions send directly
-to the assigned provider (matching the web UX). A remote model receives extracted
-text and source excerpts and provider fees can apply. **Resume** immediately
+to the assigned provider. For new extractions the provider receives rendered
+PDF pages and any available numbered text lines, including content visible on
+a page that the local conversion missed. The Fields model may also receive
+correction examples with excerpts from other documents in the same project.
+Other actions can send text and source excerpts. Provider fees can apply.
+**Resume** immediately
 retries outstanding requests, including ones that may have been billed.
 If a model assignment changed, use **Restart with current models** on the
 document or restore the original assignments. Batch resume skips changed
@@ -202,17 +214,21 @@ Open any PDF to work in the same docked right rail as the web Studio:
   `ExtractionCompareView` workspace components backed by the local SQLite v10
   archive and `parsed_document.v2` projection (including incomplete-page
   `completed_with_warnings` diagnostics).
-  - **Mid-run input changes (`Change inputs`)**: pause an extraction to edit its
-    template revision, `fields` / `reasoning` model targets, `startPage`, or
-    Catalog concurrency, then adopt the staged selection with optional selective
-    value reprocessing while preserving untouched values and reusing prior
-    committed answers per unchanged role (`replayKeyVersion: 3`, with verified
-    legacy `v2` alias lookup on upgrades).
-  - **Project correction guidance**: researcher edits marked as included supply
-    immutable field-scoped correction examples (`sourceContext` anchored to the
-    parsed document, stripped of display marks, and screened against active and
-    remembered secrets/auth URLs before dispatch) to subsequent calls without
-    invalidating already-answered units.
+  - **Mid-run input changes**. Pause an extraction to change the template
+    revision or the Fields and Reasoning models. Adopt the staged selection
+    and choose which values to reprocess. Unchanged, compatible calls can
+    reuse saved replies. Explicitly reprocessing a value can reread all PDF
+    windows, including windows containing other records. Earlier text-reader
+    Catalog selections also retain their scheduling and budget controls.
+  - **Project correction guidance**. Each new reading or continuation can
+    use active edits you included as examples. Desktop screens them for
+    credentials and sign-in links, checks that the field still has the
+    same meaning and reserves room for the pages and reply first. Examples
+    guide interpretation. Evidence must come from the PDF being read.
+    Independent checks of derived values use the Reasoning model and receive
+    no examples. History records the examples used and why other eligible
+    edits were omitted. Later edits leave saved replies intact. An explicit
+    reread uses the current examples.
   - **First-class Batch Extractions, Compare & Export**: open pilot (up to 5
     documents on an unapproved template) or full batches (up to 50 documents on
     an approved template) persisted in `batch_extraction` and
@@ -248,16 +264,17 @@ Open any PDF to work in the same docked right rail as the web Studio:
     NFKC normalization. Excel cells longer than 32,000 characters end with a
     note pointing to the full value in FREE.
 
-While a supported HTTP model fills in fields, Results can show a read-only
-preview. Text grows as the model writes, and a source selection appears as
+For text-reader jobs with replay keys v3 and a supported HTTP model, Results
+can show a read-only preview. Text grows as the model writes, and a source selection appears as
 text once it is complete. These previews are temporary. Review and export use
 saved results. CLI models, older replay keys and servers returning a single
 JSON reply continue to show progress without partial fields.
 
-Select a value or a cell to inspect the supporting passage across both the
-parsed Markdown view and the PDF viewer (with intermediate value-mark boxes
-placed on committed snapshots). Only a literal match on the selected path is
-shown as an exact citation. A highlighted area may cover more than the quoted
+For PDF readings, select a value to inspect the original page. A verified
+word match can highlight the supporting words. A page reference alone leaves
+the value ungrounded. Earlier text readings can also point to a passage in
+the parsed Markdown view and show value marks in the PDF viewer. Only a
+literal match on the selected path is shown as an exact citation. A highlighted area may cover more than the quoted
 text. In that case the review can show the exact match in a short, unambiguous
 excerpt of the saved text. It verifies the original page and keeps the reader's
 PDF coordinates. For conflicting readings choose a value for every disputed part
@@ -267,32 +284,69 @@ directly (matching web Studio). In a field containing both a table and other
 data, use a whole-field decision to finish the review. Open the results and decisions header to read or export an
 earlier version.
 
-For precise word highlights on scans, select **Tesseract 5** in Step 2
-or download it later from **PDF models**. This optional download includes
-the native engine (PyPI `tesserocr` 2.13.0) and English, Danish, German
-and French `tessdata_fast` files from GitHub. It is offered on Windows x64,
-Linux x64 with glibc 2.27+ and Apple Silicon with macOS 15+. FREE verifies
-the files with SHA-256 before use. The download stays in FREE's model cache
-and does not change the system installation or selected OCR engine.
-Without a verified download, FREE can use a verified system Tesseract 5
-with the same languages. Tesseract receives only a local crop to locate words.
-The original block stays highlighted if verification or matching fails.
+To locate words on scans, select **Word highlights on scans — RapidOCR**
+in Step 2 and choose **Download selected**, or confirm the download later
+in **PDF models**. This option starts unchecked. The PDF reader can still
+read page images without it. A page reference alone leaves a value
+ungrounded. For earlier text extractions, the reader can refine a block
+highlight using a local crop. If matching fails, the block stays highlighted.
 Existing snapshots keep their highlights.
+
+FREE downloads one [pinned RapidOCR 3.10.1 wheel](../parsing_service/src/kei_exp/kie/vision/desktop_rapidocr.json)
+from PyPI without credentials or redirects. It checks the size and SHA-256
+before publishing the wheel to the cache and before each reader starts. The cache directory
+is `<profile>-models/<first 40 SHA-256 digits>/pypi--rapidocr/`. The reader
+checks the archive again and uses only three verified ONNX model files.
+It never installs or imports code from the download. Missing or invalid
+files disable RapidOCR. FREE leaves earlier components untouched
+and never looks for a system installation or starts a download on its own.
 
 ### Extraction, timing and review
 
-Article can send up to two independent requests concurrently when both roles
-use HTTP and the selection uses replay keys v3. CLI and older replay formats
-run Article serially. Pause saves replies already in flight before stopping.
+Desktop verifies the pinned PDF and conversion manifest on each reading.
+The shared reader processes page windows in sequence, even if a page failed
+local conversion. Completion depends on coverage of the PDF itself. Each
+request reserves context for text, images and the model's reply. Reported
+usage above the reservation stops the run. The text-only vLLM tokenizer and
+live partial field previews do not apply to page images.
 
-For a vLLM extraction, Desktop sends a synthetic probe and then the actual
-messages to the selected server's `/tokenize` endpoint. Counts include the
-chat template and any schema instructions. Exact sizing enables the shared
-long-document Article planner when its page, size and context conditions
-hold. If the route is absent or the probe lacks token IDs, Desktop uses a
-conservative budget. Other providers and older saved byte budgets keep their
-existing policies. Changed tokenizer fingerprints or inconsistent reported
-usage stop the run. Check the serving model and its context before resuming.
+CLI calls keep their own conservative text and schema budgets, plus a
+reserve for each rendered page. FREE sends pages in order over stdin.
+It creates no image files and puts no document content in command-line
+arguments. There is no automatic retry as a text-only request.
+
+- **Codex CLI** uses the verified `codex-app-server` 0.178.0 runtime.
+  Before sending the prompt it checks the selected model in the signed-in
+  session's `model/list` catalog for image input. It starts an ephemeral,
+  read-only thread with history disabled. The v2 `turn/start` request
+  carries the output schema, the text and one `image` data URL per page.
+- **Claude Code** uses the locally installed CLI. It must support
+  `--input-format stream-json --output-format stream-json --verbose`.
+  FREE writes one user message with the instructions, schema and numbered
+  lines followed by base64 image blocks. Tools and session persistence are
+  disabled. FREE checks the event stream for tools, permissions, compaction
+  and model changes before accepting a single reply. Cached input tokens
+  count toward the same reservation.
+
+Desktop keeps rendered images in memory while sending a request. SQLite
+stores the reply, usage, budget and image descriptors, including dimensions
+and SHA-256 digests. The replay key (v4) binds the source, model role,
+window, image descriptors, base prompt and budget before adding examples.
+The checkpoint pairs each logical window with its paid request. A change to
+the word index, window settings, render or prompt stops Resume before the
+worker can charge again. Changing one role preserves matching reads from
+the other role. The checkpoint separately binds the final prompt digest, actual reservation
+and compact correction audit. It excludes the original example excerpts.
+Pause saves in-flight replies.
+On Resume, the reader verifies the saved metadata and can continue a
+truncated reply. For an ordinary multi-page cut only the split marker is
+needed. The worker preserves usable data from a single-page cut. Invalid
+replies remain retryable. Stop cancels the active call immediately.
+
+Earlier text-reader jobs keep their replay keys and budgeting rules. With
+replay keys v3 and two HTTP routes, Article can issue two independent calls
+at once. Eligible vLLM jobs can use the server's `/tokenize` endpoint.
+Changed tokenizer fingerprints or inconsistent reported usage stop the run.
 
 Before a batch starts, Desktop estimates time using the median elapsed time
 per page from up to 50 uninterrupted first attempts in this project with
@@ -329,6 +383,9 @@ wizard**) to select and download local PDF parsing models in one batch, or open
 - **OCR · Granite Docling v2 2B**: [Granite Docling v2 2B](https://huggingface.co/ibm-granite/granite-docling-v2-2b)
   (5.38 GB), an alternative local OCR engine (also executed via `transformers`
   using pinned weights downloaded on explicit confirmation).
+- **Word highlights on scans · RapidOCR** (27.3 MB) uses PP-OCRv6 small
+  locally on CPU. This optional component works independently of the OCR
+  engine selected for imports and reprocessing.
 
 Check the source, revision and size (expand **Source & version details** in the
 wizard or inspect each card in **PDF models**), then confirm each download. Repeat a download
@@ -340,8 +397,9 @@ bundled list before using these files (including full SHA-256 tree verification
 for installed CUDA runtimes even when no GPU is attached). Weights live beside
 the archive, outside backups. A compatible existing Docling or Hugging Face
 cache also works when its files satisfy the bundled SHA-256 manifest, while
-TableFormer is enabled only when its independent verified snapshot is
-installed. The reader itself runs offline.
+TableFormer and RapidOCR each require their own verified cache entry.
+The reader runs offline. During extraction, the local writer sends rendered
+pages and available text to the assigned provider.
 
 ### Local hardware detection, VRAM guidance & AMD support
 
@@ -349,8 +407,9 @@ FREE checks GPU and memory locally in an isolated native helper process (no
 external CLIs, no network, no telemetry; hardware facts stay in memory and never
 enter SQLite, backups, archives, exports, or AI requests). Both **Easy setup**
 and **PDF models** display a **This computer** summary (with **Check again** in
-**PDF models**) and provisional fit badges. **Surya 2** always remains the
-default OCR engine:
+**PDF models**) and provisional fit badges. A fresh setup recommends **Surya 2**. With no
+saved preference, FREE uses **Granite Docling v2 2B** if it is the only
+installed import OCR engine. Hardware advice leaves that choice unchanged.
 
 - **NVIDIA GPUs (CUDA 13.0, compute capability ≥ 7.5, driver API ≥ 13000)**:
   - `< 3.5 GiB` VRAM (or pre-Turing / `nouveau`): CUDA not advised; Surya 2 on CPU.
@@ -359,7 +418,7 @@ default OCR engine:
   - `7.5–11.5 GiB` (8–10 GB class): CUDA recommended; Granite tight on GPU (dense pages may fall back to CPU).
   - `>= 11.5 GiB` (12+ GB class): CUDA recommended; both Surya 2 and Granite fit on GPU.
 - **Apple Silicon (macOS arm64)**: Metal/MPS GPU acceleration is built into the bundled PyTorch wheels (no accelerator download needed). Unified memory tiers: `8 GiB` (Surya 2 tight, Granite not recommended), `16–23 GiB` (Surya 2 recommended, Granite tight), `>= 24 GiB` (both fit on GPU).
-- **AMD & Intel GPUs (Phase 1)**: detected and shown honestly; FREE uses CPU processing on AMD and Intel GPUs in this release and recommends Surya 2. Optional Linux ROCm support is deferred to a future Phase 2 gated on locked PyTorch 2.14 ROCm wheels, `/dev/kfd` validation, MIOpen cache isolation, and 0-`GAP` license audits; Windows ROCm, DirectML, ONNX Runtime, Vulkan, and ZLUDA are out of scope.
+- **AMD & Intel GPUs (Phase 1)**: detected and shown honestly; FREE uses CPU processing on AMD and Intel GPUs in this release and recommends Surya 2. Optional Linux ROCm support is deferred to a future Phase 2 gated on locked PyTorch 2.14 ROCm wheels, `/dev/kfd` validation, MIOpen cache isolation, and 0-`GAP` license audits; Windows ROCm, DirectML, Vulkan, and ZLUDA are out of scope. RapidOCR uses ONNX Runtime on CPU.
 - **CPU-only / RAM tiers**: `< 8 GiB` RAM (Surya 2 recommended, Granite not recommended), `8–16 GiB` and `>= 16 GiB` (Surya 2 recommended, Granite runs slower on CPU).
 
 During PDF conversion, FREE releases GPU/MPS memory after layout before starting
@@ -395,7 +454,7 @@ the verified ZIP and the partial files left by a crash.
 
 FREE stores an independent PDF copy. Reading, reviewing and exporting existing
 results need no weights or network. For offline extraction, supply a local
-OpenAI-compatible model and select its loopback endpoint. No extraction model
+image-capable model with an OpenAI-compatible loopback endpoint. No extraction model
 is bundled. Open the project page and choose **Run extraction** after approving
 the template to run a batch over the remaining PDFs. Each document has
 independent pause, stop and resume controls. Pause waits for pending answers.
@@ -403,8 +462,8 @@ Stop is permanent. Open **Local archive** and choose **Quit FREE** to suspend
 active work and close the application.
 
 Desktop executes **Surya 2** and **Granite Docling v2 2B** locally via
-`transformers`. Scans use OCR. Spread splitting (`layout: "spread"`) applies
-to 1-bit scanned spreads.
+`transformers` when you enable **Local OCR** for import or reprocessing.
+Spread splitting (`layout: "spread"`) applies to 1-bit scanned spreads.
 
 For Surya 2, a Desktop conversion records the local OCR rules in `text_rules`
 on scans and `text_rules.surya` on hybrid PDFs. Version 3 checks for repeated
@@ -585,8 +644,8 @@ grant release approval.
 Test the built installer inside a clean **Windows Sandbox** (no Node, no Python,
 no Codex CLI, and no MSVC toolchain on `PATH`; networking enabled for the WebView2
 bootstrapper if absent, optional Codex CLI download from GitHub Releases,
-Hugging Face PDF model downloads and optional Tesseract downloads from
-PyPI and GitHub):
+Hugging Face PDF model downloads and the optional RapidOCR download from
+PyPI):
 
 1. Map a folder containing
    `apps/desktop/src-tauri/target/release/bundle/nsis/FREE_<version>_x64-setup.exe`
@@ -620,9 +679,10 @@ PyPI and GitHub):
    and remove**) in **Configure models** and verify the binaries are deleted.
 6. Advance to **Easy setup** Step 2 (**PDF parsing models**): confirm and
    download **Layout · Heron-101** and **OCR · Surya 2**, and verify SHA-256
-   completion. Confirm **Tesseract 5** starts unchecked. Select it to test
-   the optional download, verify it in **PDF models**, and check that
-   **Surya 2** remains the selected OCR engine.
+   completion. Confirm **RapidOCR** starts unchecked and no PyPI request
+   occurs. Confirm its separate download in **PDF models**, check the single
+   file with **Verify** offline, and check that **Surya 2** remains the
+   selected OCR engine.
 7. Create a project, import a PDF with **Local OCR** enabled (exercising Surya 2),
    verify page rendering/reading, and quit cleanly via **Local archive → Quit FREE**
    (or the tray menu).

@@ -6,6 +6,7 @@ import {
   type TextProducerObservation,
 } from 'extraction/parsed-document'
 import type { EvidenceLink, ValueBox } from 'extraction/durable-types'
+import { boxEvidenceAnchor } from './boxEvidence'
 
 export type TextSpan = NonNullable<EvidenceLink['location']>['textSpans'][number]
 export type EvidenceOccurrence = TextProducerObservation | ProducerObservation
@@ -32,6 +33,21 @@ export type ValueOccurrence = Readonly<{
 
 export function anchorOccurrences(anchor: ParsedEvidenceAnchor): EvidenceOccurrence[] {
   return anchor.producer_observations
+}
+
+/** Review and Compare must focus the same selected occurrences, including on a pinned source. */
+export function selectedEvidenceAnchor(
+  document: ParsedDocument | null | undefined, anchorId: string, occurrenceIds?: readonly string[], link?: EvidenceLink,
+): ParsedEvidenceAnchor | null {
+  if (!document) return null
+  const anchor = document.evidence_index.anchors.find(each => each.anchor_id === anchorId)
+    ?? (link?.evidenceAnchorId === anchorId ? boxEvidenceAnchor(document, link) : null)
+  if (!anchor || !occurrenceIds) return anchor
+  const selected = (obs: EvidenceOccurrence) => occurrenceIds.includes(obs.occurrence_id)
+  if (!anchor.producer_observations.some(selected)) return null
+  return anchor.kind === 'text'
+    ? { ...anchor, producer_observations: anchor.producer_observations.filter(selected) }
+    : { ...anchor, producer_observations: anchor.producer_observations.filter(selected) }
 }
 
 export function sameCanonicalSpans(
@@ -256,7 +272,7 @@ export function valueOccurrences(
       continue
     }
 
-    const anchor = anchorsById.get(link.evidenceAnchorId)
+    const anchor = anchorsById.get(link.evidenceAnchorId) ?? boxEvidenceAnchor(document, link)
     if (!anchor) continue
     const pos = positionOf(anchor)
     const observations = anchor.producer_observations

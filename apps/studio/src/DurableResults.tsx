@@ -27,7 +27,7 @@ import { ResultSchemaNotice } from './ResultSchemaNotice'
 import { quietRevision, resultSchemaLabel, type CurrentResultSchema } from './resultSchema'
 import { useSchemaRevisionDiff } from './useSchemaRevisionDiff'
 import type { CompareOpenRequest } from './ExtractionCompareView'
-import { decidedCells, durableRailModel, durableRailRow, reviewState, evidenceColorVars, fieldColor, markValueId, statusLine, valueEvidenceLink, valueParts, type ReviewEvidenceLink, type RunProgress, type ValuePart } from './durableRailModel'
+import { correctionEvidenceLink, decidedCells, durableRailModel, durableRailRow, reviewState, evidenceColorVars, fieldColor, markValueId, statusLine, valueEvidenceLink, valueParts, type ReviewEvidenceLink, type RunProgress, type ValuePart } from './durableRailModel'
 import { provisionalMarks } from './provisionalMarks'
 import { recordBlocks, type RecordBlock } from './recordBlocks'
 import type { MarkInfo, MarkOccurrence } from './useEvidenceOverlays'
@@ -37,6 +37,7 @@ import { fieldWords, passesFilter, shownValue, stateLabel, type RailRecord, type
 import type { EvidenceLink } from 'extraction/durable-types'
 import type { SelectionChannel } from './selectionChannel'
 import { matchValueOccurrence, sourceEvidenceLinks, valueOccurrences } from './evidenceNavigation'
+import { boxAnchorPage, withBoxEvidence } from './boxEvidence'
 import { scrollWithinPane } from './scrollWithinPane'
 import {savedCorrectionHref,type SavedCorrectionLink,type SavedReviewCut} from './durableReviewLinks'
 import { keyAction } from './reviewKeys'
@@ -251,13 +252,23 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   })
   // Linking Evidence to an edit is offered where the edit already has a line (beside Save and Cancel in the list, under
   // the card one by one) and opens only when asked: starting an edit moves nothing.
-  const linkEvidence=(className:string)=>editing&&!readOnly&&document?<details className={className}>
+  const pickerDocument=useMemo(()=>{
+    if(!document)return null
+    const sources=value.evidence.flatMap(entry=>{
+      const p=entry.producer
+      if('kind' in p&&p.kind==='box'&&p.boxes_pt?.length)
+        return [{evidenceAnchorId:entry.anchorId,valueBoxes:p.boxes_pt.map(([x0,y0,x1,y1])=>({x0,y0,x1,y1}))}]
+      return []
+    })
+    return sources.length?withBoxEvidence(document,sources):document
+  },[document,value.evidence])
+  const linkEvidence=(className:string)=>editing&&!readOnly&&pickerDocument?<details className={className}>
         <summary className="cursor-pointer truncate text-compact text-ink-muted">Link Evidence (optional)</summary>
         <label className="mt-1 block">Link correction Evidence from this source
           <select disabled={busy||locked} className={`${inputClass} mt-1`} value={state.context.draft.evidence[0]?JSON.stringify([state.context.draft.evidence[0].anchorId,state.context.draft.evidence[0].occurrenceIds[0]]):''} onChange={event=> {
             const selected=event.target.value?JSON.parse(event.target.value) as [string,string]:null
             send({type:'edit',draft:{...state.context.draft,evidence:selected?[{anchorId:selected[0],occurrenceIds:[selected[1]]}]:[]}})
-          }}><option value="">No correction Evidence linked</option>{document.evidence_index.anchors.flatMap(anchor=>anchor.producer_observations.map(occurrence=><option key={`${anchor.anchor_id}:${occurrence.occurrence_id}`} value={JSON.stringify([anchor.anchor_id,occurrence.occurrence_id])}>Page {occurrence.page_number} · {anchor.anchor_id} · {occurrence.occurrence_id}</option>))}</select>
+          }}><option value="">No correction Evidence linked</option>{pickerDocument.evidence_index.anchors.flatMap(anchor=>anchor.producer_observations.map(occurrence=><option key={`${anchor.anchor_id}:${occurrence.occurrence_id}`} value={JSON.stringify([anchor.anchor_id,occurrence.occurrence_id])}>Page {occurrence.page_number} · {anchor.anchor_id} · {occurrence.occurrence_id}</option>))}</select>
         </label>
       </details>:null
   return <section aria-label={`Review ${fieldWords(value.node.name)}`} className="space-y-2">
@@ -934,9 +945,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       return matched.length?matched:[chosen.link]
     }
     if(value.correction?.decision?.action==='EDITED'){
-      return (value.correction.decision.evidence??[]).map((ev:{anchorId:string;occurrenceIds:string[]})=>({
-        resultPath:value.path,evidenceAnchorId:ev.anchorId,occurrenceIds:ev.occurrenceIds,
-      }))
+      return (value.correction.decision.evidence??[]).map((ev:{anchorId:string;occurrenceIds:string[]})=>correctionEvidenceLink(value,ev))
     }
     const primary=valueEvidenceLink(value)
     if(!primary)return []
@@ -965,7 +974,8 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   const activeOccurrences=useMemo(()=>valueOccurrences(document,activeTargetLinks),[document,activeTargetLinks])
   const clampedOccurrenceIndex=activeOccurrences.length?Math.min(occurrenceIndex,activeOccurrences.length-1):0
   const showEvidence=useCallback((link:ReviewEvidenceLink)=> {
-    if(link.occurrenceIds)onEvidence(link.evidenceAnchorId,link.occurrenceIds)
+    if(link.occurrenceIds&&boxAnchorPage(link.evidenceAnchorId)===null)onEvidence(link.evidenceAnchorId,link.occurrenceIds)
+    else if(link.occurrenceIds)onEvidence(link.evidenceAnchorId,link.occurrenceIds,link)
     else onEvidence(link.evidenceAnchorId,undefined,link)
   },[onEvidence])
   const stepOccurrence=(delta:-1|1)=>{
@@ -1159,9 +1169,9 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
         return sourceEvidenceLinks(link,anchors).map(each=>({key,link:each}))
       }),
       ...own.map((evidence:{anchorId:string;occurrenceIds:string[]})=>{
-        const correctionLink={resultPath:value.path,evidenceAnchorId:evidence.anchorId}
+        const correctionLink=correctionEvidenceLink(value,evidence)
         const key=`${value.id}#correction`
-        addRaw(key,{...correctionLink,occurrenceIds:evidence.occurrenceIds})
+        addRaw(key,correctionLink)
         return {key,link:correctionLink,occurrenceIds:evidence.occurrenceIds}
       }),
     ]})]

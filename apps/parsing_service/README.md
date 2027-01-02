@@ -67,7 +67,7 @@ and operators never edit lease timestamps. `deleteDurableHistoryV1` deletes a
 deleted graph's history only once every linked attempt and call is quiescent by
 this worker's boot clock; cancellation alone never proves that.
 
-A schema-constrained instruction-model record reply that loops on whitespace
+A historical schema-constrained instruction-model record reply that loops on whitespace
 gets one separate durable recovery call with at most 16 whitespace characters
 between JSON tokens. A first call streaming for field preview is closed at 256
 consecutive whitespace characters between JSON tokens instead of letting the
@@ -89,12 +89,13 @@ generation of this run whose manifest names it in `reused_from`, and for
 `page_source=ingest` it hard-links the other run's proven ingest of the same
 recipe. Every candidate is verified first, anything less is passed over and
 the work is done; a run asking for a debug report reuses nothing. Reuse is as
-fresh as the recipe, which names the settings, the docling, surya-ocr,
-pypdfium2 and pillow versions, and the transcriber's text rules. Anything else
-that changes the output for the same inputs must change the recipe, or later
-runs keep the earlier output:
+fresh as the recipe. A page index records the source digest, PDF and image
+libraries, OCR package versions, backend availability and revision. Advanced
+transcribers record their own libraries and text rules. Update the recipe
+whenever the same input would produce different output.
 
-- a code change to what a transcriber kind writes: add or bump its entry in
+- For the page index bump `PAGE_INDEX_RULES` in `kie/vision/projection.py`.
+- For a change to an advanced transcriber add or bump its entry in
   `TEXT_RULES` (`transcription/types.py`);
 - a new image or new weights for the OCR model server under the same repo name:
   set a new `KEI_OCR_REVISION`;
@@ -113,30 +114,33 @@ run would lose its result.
 | `KEI_SOURCE_INBOX` | Staged source PDFs, written by Studio, read by the worker |
 | `KEI_SLOT` | The worker's slot: its lock file and its DBOS executor `kei-<slot>`. A deployment runs one slot: `deleteRuns` trusts its own process's boot timestamp, which says nothing about another slot's running steps |
 | `KEI_LOG_LEVEL` | Worker only: log level; default `INFO` |
-| `KEI_VLLM_URL` | OCR chat-completions endpoint, normally the `ocr_model` service |
-| `KEI_OCR_MODEL` | Default OCR model of a parse that names none (default `surya`) |
-| `KEI_OCR_REVISION` | Optional label of the OCR server's image and weights, named in the recipe of every parse that runs an OCR model; change it when they change, so earlier output is not reused |
-| `KEI_EXTRACT_URL`, `KEI_EXTRACT_MODEL` | Extraction's instruction model server and the model it serves |
-| `KEI_NUEXTRACT_URL`, `KEI_NUEXTRACT_MODEL` | NuExtract template extractor server and model; unset, every call goes to the instruction model |
-| `KEI_GLIFORMER_URL` | Optional native GLiFormer service base URL; fields only, never selected by default. [Capabilities and deployment](model_servers/gliformer/README.md) |
+| `KEI_VLLM_URL` | OCR endpoint for advanced and historical transcription jobs |
+| `KEI_OCR_MODEL` | Default for an advanced transcription that omits its OCR model (default `surya`) |
+| `KEI_OCR_REVISION` | Optional revision in OCR and page index recipes. Change it when replacing server images or weights. |
+| `KEI_EXTRACT_URL`, `KEI_EXTRACT_MODEL` | Multimodal instruction model endpoint and model for both extraction roles |
+| `KEI_NUEXTRACT_URL`, `KEI_NUEXTRACT_MODEL` | NuExtract server and model for historical text selections |
+| `KEI_GLIFORMER_URL` | Optional historical GLiFormer fields endpoint. [Capabilities and deployment](model_servers/gliformer/README.md) |
 | `KEI_EXTRACT_TIMEOUT` | Timeout of one extraction model call, seconds; default 1800 |
-| `KEI_CATALOG_CHUNKS` | Worker only: how many Catalog entries a durable attempt runs at once, how many unified Catalog discovery windows it asks at once, and how many calls of each role (Catalog and Article) it runs at once, 1 to 64; unset means 1 (the GPU overlay sets NuExtract's `--max-num-seqs`); a bad value stops the worker at boot |
+| `KEI_CATALOG_CHUNKS` | Per-attempt concurrency per role for both strategies, also used to plan independent windows. Range 1 to 64, default 1. An invalid value prevents startup. |
 | `KEI_MAX_INFLIGHT_TOKENS` | Worker and local scheduler budget per endpoint. Each call reserves its prompt (estimated without a counter) plus the full output allowance. Queue hints affect ordering only. An idle endpoint admits one oversized request. Set `0` to disable the token limit. |
 | `KEI_MAX_ENDPOINT_INFLIGHT` | Worker / local scheduler: max concurrent requests per endpoint URL (`0` = default `CATALOG_CHUNKS` / `chunks`, 1 to 64) |
 | `KEI_MAX_UPLOAD_BYTES`, `KEI_MAX_PAGES` | Limits `convert` enforces on a staged source; default 200 MiB and 2000 pages |
-| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `FREE_TRACE_CAPTURE` | Worker only: Compose always exports model-call traces to Phoenix; content capture is optional ([development](../../docs/operations/local-development.md#model-call-traces-phoenix), [production](../../docs/operations/deployment.md#model-call-traces-phoenix)). Standalone processes trace only when an endpoint is set |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `FREE_TRACE_CAPTURE` | Worker only: Compose always exports model-call traces to Phoenix; PDF extraction spans contain only metadata, even when content capture is enabled for text calls ([development](../../docs/operations/local-development.md#model-call-traces-phoenix), [production](../../docs/operations/deployment.md#model-call-traces-phoenix)). Standalone processes trace only when an endpoint is set |
 | `KEI_NO_DOTENV` | Standalone / benchmark processes: set to `1` (`true`/`yes`) to skip automatic `.env` discovery in `kei_exp.files.load_dotenv()` without enabling Desktop mode. Desktop skips discovery too. Explicit paths and inherited variables remain available. |
-| `FREE_SCAN_MARKS` | Optional scan word-mark toggle (`scan_mark.py`, [ADR 0031](../../docs/adr/0031-a-value-mark-is-placed-from-the-source-pdf.md)): in the worker environment, leave unset or use `1`/`on`/`true`/`yes` for Tesseract crop marks when the four languages are available. All other values, including `0`/`off`/`false`/`no` and empty strings, disable them. Desktop requires exactly `1` and a trusted or verified installation with verified language files. |
+| `FREE_SCAN_MARKS` | RapidOCR recovers missing page words and locates values in historical text blocks ([ADR 0031](../../docs/adr/0031-a-value-mark-is-placed-from-the-source-pdf.md)). In the worker, leave unset or use `1`/`on`/`true`/`yes` to enable it. All other values, including empty strings, disable it. Desktop sets exactly `1` only with the verified model download. |
 
-Root Compose runs the model servers. A configured model server is required for
-scanned OCR and Extraction; native parsing uses Docling locally.
+Ordinary PDF imports use PDFium and local RapidOCR on CPU. Advanced
+transcription uses the selected OCR and layout models. Extraction requires
+a multimodal server or one of the supported CLI providers. Configure the
+final model and tokenizer URLs directly. The clients reject redirects,
+including during format fallback.
 
 ## Granite Docling v2 OCR
 
 The optional `granite_docling_v2_2b` record uses
 [IBM Granite Docling v2 2B](https://huggingface.co/ibm-granite/granite-docling-v2-2b)
 and Docling's DocLang preset. The older `granite_docling` still names the 258M
-DocTags model. The deployment defaults to Surya. See the
+DocTags model. Advanced transcription defaults to Surya. See the
 [GPU configuration](../../docs/operations/deployment.md#granite-docling-v2-ocr)
 for the model server, including how to use it alongside Qwen4.
 
@@ -273,8 +277,8 @@ the support judgment is `unavailable` if there are Evidence links and
 - `convert` takes `{source, source_sha256, source_name, page_source, ingest,
   model, layout_model, cut, debug}`: the staged PDF's path relative to
   `KEI_SOURCE_INBOX`, the SHA-256 `prepare_run` verifies its copy against, and
-  the optional Ingestion Model Choice (`model` for OCR, `layout_model`; kei's
-  defaults otherwise). `page_source` is `pdf` (single pages, the default) or
+  the optional Ingestion Model Choice (`model` for OCR and `layout_model`).
+  `page_source` is `pdf` (single pages, the default) or
   `ingest` (two-page spreads), whose optional `ingest` object carries splitter
   settings such as gutter overrides; both are recorded in the parse recipe. It
   returns `{ok: true, run_id, generation, page_count, source_sha256,
@@ -284,7 +288,13 @@ the support judgment is `unavailable` if there are Evidence links and
   and `deleteDurableHistoryV1` returns `{removed}`.
 - A completed parse exposes `/result` and `/pages/{page}` below `/api/runs/{id}`.
   The canonical result is version 5: a manifest plus hashed page files bound to
-  one generation. Native Docling tables retain cells with row/column spans, raw
+  one generation. Ordinary PDF imports use the same local page index as
+  extraction. Visible lines become canonical text segments, separated at
+  column gaps. The manifest records per-page word sources. A page without
+  verified words retains its image and an explicit warning. A page that
+  cannot be loaded fails conversion. Specifying an OCR or layout model, a
+  nondefault cut, debug output or spread processing uses the advanced
+  transcription path. Its native Docling tables retain cells with row/column spans, raw
   parent-text offsets, and measured page boxes when available. Tables read by
   OCR stay coarse, without cells.
   Since native text rule 5, a learned grid is checked against positioned PDF words: words on
@@ -294,7 +304,7 @@ the support judgment is `unavailable` if there are Evidence links and
   consistent multiline cells and spans are preserved. If the columns cannot be
   separated, or a continuation line is ambiguous, the table takes the existing
   unreadable-table path below.
-- A PDF with text on every selected nonblank page parses natively. For this
+- In advanced transcription, a PDF with text on every selected nonblank page parses natively. For this
   route decision, a non-whitespace character counts when its box meets the
   displayed page and its render mode is not 3 (invisible, such as a scan's
   search layer or a hidden note); clipping-only text (mode 7) still counts. A
@@ -365,52 +375,96 @@ the support judgment is `unavailable` if there are Evidence links and
   recognition holds no text at all, read before artwork ownership filtering, is
   incomplete: lost text and a textless input are indistinguishable there. Text
   lost while other text survives is not detected.
-- `GET /api/ingestion-models` lists the OCR and layout models a new parse may
-  run on, and the default per role (`KEI_OCR_MODEL`, default `surya`, and
+- `GET /api/ingestion-models` lists the advanced transcription choices
+  for OCR and layout, and the default per role (`KEI_OCR_MODEL`, default `surya`, and
   `layout_heron_101`); it is shaped like `/api/extraction-models`. An OCR model
   is `serving` only while the OCR server has it loaded, which is what the
   listing observed, not a promise. Layout detectors run inside this service and
   are always selectable. `GET /api/models` lists the OCR model records; Compose
   probes it as the API's health check.
-- Extraction Evidence names canonical segments `p{page}_s{index}`: the
-  physical, one-based PDF page and the zero-based segment position. Geometry
-  uses PDF points measured from the top-left; coarse input boxes are marked
-  explicitly.
-- Extraction runs only as durable attempts: the attempt reads its pinned
-  selection and source from the coordination schema, and its saved values are
-  retained there, never published beside the run or served by this API. A
-  request may name `start_page`, the page the researcher is reading: the unified
-  Catalog reads the records nearest it first and Article its bounded value
-  contexts, the admitted source range unchanged. Each call also asks its model
-  server (when `KEI_PRIORITY_URLS` names it) with a vLLM priority: its page's
-  distance from `start_page` in steps of 8 pages, 0 to 3; a call that reads no
-  one page (discovery, the document's root) 0, and every call of a run without
-  `start_page` (a batch member) 3. Changing the schema reruns Extraction
-  without rerunning OCR.
-- Extraction calls take one of two roles. `fields` reads values off the source
-  (document, record and grounded entry calls); `reasoning` decides over labelled
-  text (discovery, grounding, arbitration). `GET /api/extraction-models` lists
-  the deployment's models (`instruct`; `nuextract` when `KEI_NUEXTRACT_URL` is
-  set; `gliformer`, fields only and never a default, when `KEI_GLIFORMER_URL`
-  is set), the roles each may take, whether its server serves it now, and the
-  default per role: NuExtract fills fields when configured, the instruction
-  model reasons. `options.models = {fields?, reasoning?}` chooses per run; a
-  model that cannot take a role (NuExtract cannot reason) is refused before any
-  call.
-- A result keeps ungrounded values explicit, and its `calls` lists every model
-  call. Catalog entry calls can retry a whitespace loop between JSON tokens once
-  with a bounded grammar. Durable recovery preserves the original source,
-  guidance and budgets. Retry reuses the saved recovery and completed entries.
-- The task scope is the schema's `recordScope` (`document` for Article,
-  `records` for a Catalog; `tests/fixtures/contracts/record-scope.json`). A
-  declared scope must match `options.strategy`; an undeclared one (CLI,
-  harness) is the strategy's. A `document` result that is not exactly one
-  record fails (`record_scope_violation: ...`) and is never retained; so does an
-  Article whose root no value context answered (or, for metadata-only Articles with
-  required document calls, none of whose document calls answered without carried values:
-  `article_root_unanswered: ...`) rather than retain an all-null root.
-- Article extracts the document as one object, which may contain arrays; `options.article` holds its settings.
-  New full-source semantic methods on instruction models pin `reading: "source_spans"`. The body and eligible
+
+### PDF extraction
+
+Every new Article and Catalog uses `reader: "vision-v1"` ([ADR 0050](../../docs/adr/0050-vision-first-extraction-and-box-evidence.md)).
+The worker reads the pinned PDF, verifies its source digest and page count
+and keeps the canonical representation available for review. The local
+CLI can also read a file directly. It writes the result to standard output
+and does not create durable captures.
+
+```sh
+uv run --no-sync python -m kei_exp.kie.extract.run document.pdf schema.json
+uv run --no-sync python -m kei_exp.kie.extract.run path/to/run schema.json --strategy catalog
+```
+
+- A declared `recordScope` determines the strategy and must agree with
+  `--strategy`. Article (`document`) has exactly one object. Catalog
+  (`records`) returns zero or more records and can retain document fields
+  even for an empty list. Set `recordIdentity` for a printed key shared
+  by fragments of the same record. A better word match in a continuation
+  can move the highlight without creating a second Catalog record.
+  Article lists preserve separate occurrences across windows, including
+  reprints. Instructions in a field description apply to each window.
+  For one row per printed key across the PDF, use Catalog and mark its
+  top-level key with `recordIdentity`.
+- Each independent window carries one to four rendered pages and an
+  untrusted line index when available. Each page offers whole lines up to a
+  5,500-character budget, counting line labels and newlines. The image
+  covers the entire page. Only offered lines can support a derived answer.
+  `start_page` affects scheduling.
+  Final ordinals follow source order. Oversized windows split. The reader
+  allows up to three continuations per window. If the last reply adds rows
+  but still requests more, keep those rows and report an incomplete page.
+  Later saved Catalog rows remain visible once that limit is final. A
+  recoverable gap still delays later rows to keep their ordinals stable.
+  Retry reuses those calls and does not increase the limit. Change inputs
+  can select a different model. A missing value on an incomplete page stays
+  unprocessed. A malformed complete reply fails its durable call.
+- The service uses PDFium geometry and fits embedded OCR against ink.
+  Its fallback is RapidOCR on CPU with the locked PP-OCRv6 small weights.
+  The isolated worker checks the three model digests before inference.
+  A timeout or failed OCR prevents the durable reader from caching or
+  pinning a degraded index. A successful empty read can still use images.
+  Import reports OCR failure on the affected page. Reimport to try it again.
+  Test it offline with `uv run --no-sync python -I src/kei_exp/kie/vision/rapid.py --check`.
+  Desktop uses the same reader with separately verified local weights.
+  Low-contrast and invalid marks
+  are discarded. Only the local grounder computes `kind: "box"` Evidence
+  in displayed PDF points. Page-only links cannot ground a value.
+- `fields` reads and continues windows. `reasoning` independently checks
+  derived answers and the operands of declared calculations. It cannot
+  see the first reading or Project examples. The default for both roles
+  is the image-capable instruction model. `GET /api/extraction-models`
+  also exposes models needed for historical selections. NuExtract and
+  GLiFormer cannot serve new PDF requests. An optional `images` boolean
+  reports an HTTP model's declared image input support. At first selection
+  the worker and CLI refuse an explicit text-only declaration. Servers
+  without this metadata must be checked by the operator.
+- Durable `composer = 2` inputs retain the prompt, schema, budget,
+  corrections and checked render descriptors. The transport renders and
+  verifies each image in memory. A stable prefix can be reviewed during
+  processing. On Pause, drain admitted calls and retain their checkpoints.
+  On Resume, reuse paid replies and saved window splits even if the server
+  reports a different context size. Saved child windows preserve a budget
+  split even when the parent has no checkpoint. A durable rendering error
+  stops the attempt before any new split. A single-page cut is reusable only
+  with recoverable data. Retry repeats the invalid call, including a stalled
+  continuation. Change inputs preserves the reader and
+  reconciles the new reading against the saved Snapshot before publication.
+  Review, Compare and export keep the same value and occurrence identities.
+
+See the [offline and loopback Catalog benchmark](experiments/catalog_quality/README.md)
+for independent measures of value recall, identity, coverage and placement.
+
+### Historical text selections
+
+The following settings describe previously admitted and experimental text
+methods only. Canonical segment IDs `p{page}_s{index}` contain the one-based
+page and zero-based segment. Geometry uses displayed PDF points. Text
+calls retain their original priority, whitespace recovery and verification
+rules. An Article with no answered root fails with `article_root_unanswered`.
+
+- Article extracts the document as one object and `options.article` holds its settings.
+  Full-source semantic methods on instruction models can pin `reading: "source_spans"`. The body and eligible
   repeated-list passages can be read in parallel. The reader materializes accepted selections from canonical text and
   keeps their evidence. A closed selection can display its text during streaming. After batch acceptance, selected
   links are saved while other values pass through semantic verification. For record fields of type
@@ -421,7 +475,7 @@ the support judgment is `unavailable` if there are Evidence links and
   Invalid or ambiguous addresses can be retried in counted windows and then abstain. A window only accepts addresses
   it actually offered. Other record fields keep their own value and verification protocols. The earlier
   `source_batch` reader retains its printed-text joining and literal fallback on replay.
-  New admissions also pin `document_overflow: "batches"` and, on `source_spans`, `batches_version: 2`. Under
+  Later text methods pin `document_overflow: "batches"` and, on `source_spans`, `batches_version: 2`. Under
   `batches_version: 2` on `source_spans`, an eligible non-derived document with at least three nonblank pages, no bulk
   `@rows` list, an exact token counter, both role contexts at least `8192` tokens (`2 * REPLY_TOKENS`), prompt and
   schema overhead at most half of the window's usable input capacity (`min(limit // 2, limit - REPLY_TOKENS)`), and
@@ -462,7 +516,7 @@ the support judgment is `unavailable` if there are Evidence links and
   unmasked document-window planning (except on wholly masked canonical sources, which preflight canonical metadata),
   batch eligibility, and pointer semantics (and non-`source_spans` readers under `batches_version: 2` keep their own
   record readers while inheriting v2's independent metadata preflight). Under `document_overflow: "batches"`, Article
-  partitions oversized metadata and record requests separately between top-level fields. New selections also pin
+  partitions oversized metadata and record requests separately between top-level fields. Later text methods also pin
   `object_batches: "split"` to divide oversized objects recursively between children, preserving their paths.
   An array and its item schema stay together. When both schema and source require partitioning,
   field groups target half of the input budget after reserving 4,096 reply tokens. This leaves space
@@ -493,13 +547,13 @@ the support judgment is `unavailable` if there are Evidence links and
   budgeted before admission.
   Oversized batches split without truncating source evidence. Unanswered claims and malformed context replies remain
   incomplete; NONE is a completed rejection.
-  Every Catalog uses unified (result version 3). An omitted Catalog settings object uses defaults version 12.
+- Historical Catalog uses Unified (result version 3) with defaults version 12.
   `options.unified = {defaults, input_tokens?, output_tokens?, overlap?, candidates?, headings?, entry_version?, row_blocks?, document_links?}` runs the unified
   Catalog: result version 3, no recipe and no character limits (a request naming either is refused). Only defaults
   version 12 is accepted. Experimental `row_blocks?: "auto"` gating on `options.unified` (`UnifiedOptions`) accepts
   only `"auto"` when present (omit by default; explicit `null` is rejected by validation), gating non-durable,
   non-GLiFormer Catalog runs without `recordIdentity` and recording `effective.row_blocks = "auto"` in
-  `unified-execution.json`. Unlike distributed Studio selection pins (`ARTICLE_PIN_KEYS` and `UNIFIED_KEYS`, `packages/extraction/src/extraction-method.ts`, where `options.article.row_blocks = "auto"` is promoted for full-source `source_spans` admissions), experimental Parsing Service flags (`options.article`: `form_layout`, `field_localization`, `allow_partial_localization`, `reply_budget`; `options.unified`: `row_blocks`) are research/direct-request controls (`form_layout_version`, `field_localization_version`, `reply_budget_version`, and `row_blocks_version` enter `assembly.fingerprint()` and emit their top-level version keys on the Article artifact; `options.article.row_blocks = "auto"`, with `null` or omitted excluded by `ArticleOptions.serialized`, enables row-block reading on regular table-list batches). New selections pin `entry_version: 13`, keeping version 12's quoted reader and cross-page
+  `unified-execution.json`. Unlike historical Studio selection pins (`ARTICLE_PIN_KEYS` and `UNIFIED_KEYS`, `packages/extraction/src/extraction-method.ts`, where `options.article.row_blocks = "auto"` is promoted for full-source `source_spans` admissions), experimental Parsing Service flags (`options.article`: `form_layout`, `field_localization`, `allow_partial_localization`, `reply_budget`; `options.unified`: `row_blocks`) are research/direct-request controls (`form_layout_version`, `field_localization_version`, `reply_budget_version`, and `row_blocks_version` enter `assembly.fingerprint()` and emit their top-level version keys on the Article artifact; `options.article.row_blocks = "auto"`, with `null` or omitted excluded by `ArticleOptions.serialized`, enables row-block reading on regular table-list batches). The last text selections pin `entry_version: 13`, keeping version 12's quoted reader and cross-page
   aligned table-row continuation while excluding repeated top/bottom-margin `SectionHeader` running banners after their
   first observed page from discovery windows (classified on the original unmasked canonical passages before historical
   filtering, only when corroborated by parser-labelled `PageHeader`/`PageFooter` at the same slot and text, or
@@ -613,7 +667,7 @@ the support judgment is `unavailable` if there are Evidence links and
   the admitted heading. The verification reserve (2048 tokens) can cut off a long inherited value's reading, which
   then stays an unresolved proposal.
   There is no verification switch: Studio's Pro mode (every value judged again) is retired, unmeasured on this
-  version, and a request naming `verification` is refused. Studio admits defaults 12 for every new Catalog. The
+  version, and a request naming `verification` is refused. The
   [pipeline map](docs/extraction-experiments.md#pipeline-map) traces each method's calls.
 
 Limitations:
@@ -660,10 +714,11 @@ specifications. `kie/runner.py` orchestrates ingest and OCR;
 `kie/ingest_cache.py` owns ingest generation reuse, recovery and publication;
 `reuse.py` finds another run's result and ingest of the same recipe.
 `result.py` publishes canonical pages and manifests; `pagefile.py` validates
-their identities and hashes. `kie/passages.py` reads those artifacts as the
-`Evidence`/`Passage` view used by extraction; it imports
-neither. `kie/extract/` performs record discovery, structured extraction,
-grounding and result publication; its
+their identities and hashes. `kie/vision/` owns PDF indexing, canonical
+projection, page-window planning, response validation, derived checks
+and grounding. `kie/passages.py` reads canonical passages for text readers.
+`kie/extract/` handles dispatch, the historical algorithms and durable
+publication. Its
 [ownership table](docs/extraction-experiments.md#ownership) names each
 module's responsibility.
 The designs under `docs/design/` are the contracts that code cites as
@@ -676,13 +731,15 @@ For a deployment-owned Chat Completions server without `/tokenize`, set
 `/chat/completions`, without credentials, query or fragment), `KEI_EXTRACT_MODEL` and
 `KEI_EXTRACT_CONTEXT_TOKENS` (the actual context size). The launcher uses
 `compose.openai-compatible.yaml` with `FREE_GPU=off`. Both roles use the same endpoint.
-Keep authentication at the gateway. The server must list the model at the sibling
+Keep authentication at the gateway. The server must accept image inputs and list the model at the sibling
 `/models` endpoint for Studio and return prompt and completion usage, including on streams.
 
 Policy `openai-compatible:utf8-budget-v1` reserves the UTF-8 bytes of the input payload
 including the response schema, plus 1,024 tokens for framing. Set a context large enough
-for this reservation and the reply. The worker refuses missing or excessive usage.
-The deployment and CLI default remains vLLM with exact tokenization.
+for this reservation, the images and the reply. The worker refuses missing
+or excessive usage. The default vLLM route counts the text request with
+`/tokenize`. Every PDF adapter reserves at least 1,500 additional tokens
+per page, increasing with pixel area.
 
 ## Codex extraction
 
@@ -691,23 +748,26 @@ The deployment and CLI default remains vLLM with exact tokenization.
 `KEI_CODEX_MODEL` to it and shares Studio's login volume. Use `FREE_GPU=off` so the default GPU extraction
 servers do not start. The image contains the pinned standalone Codex executable; `KEI_CODEX_BINARY` can
 select another executable for diagnostics. The extraction selectors discover the login's current Codex catalog
-and offer every visible model that supports the low reasoning effort each call requests, for both roles. `KEI_EXTRACT_MODEL` remains the deployment default; explicit choices
-are saved as `codex:<model-id>` and pinned by the normal durable execution path. Discovery runs only for the
-listing, never inside a planning round.
+and offer models with both image input and low reasoning effort. `KEI_EXTRACT_MODEL` remains the deployment default. Explicit choices
+are saved as `codex:<model-id>` and pinned by the normal durable execution path.
+The planner does not query the catalog. Before sending images the transport
+checks all catalog pages in the same app-server process. An explicit refusal
+of image input on any page rules out the selected model. The server must
+confirm the model, OpenAI provider and an ephemeral read-only session with
+network access disabled for tools. A rerouted call fails.
 
 Each captured call starts one ephemeral app-server thread in an empty directory, with its exact saved instructions,
 source and JSON schema. Shell, network tools, apps, MCP servers and delegation are disabled; any tool request or
 context compaction fails the call. There is no separate extraction, result or review path.
 
 Codex does not provide preflight tokenization or a hard per-turn output limit. Policy `codex:utf8-budget-v1`
-reserves the UTF-8 bytes of the request plus 12,288 tokens for framing, within a 65,536-token planning ceiling.
+reserves the UTF-8 bytes of the request plus 12,288 tokens for framing and the image allowance within 65,536 tokens.
 The capture labels this as `input_counting: upper_bound`, never an exact count. Returned input usage must fit the
 reservation, the reported model window must cover the planning ceiling, and reported output usage must fit the
 saved reply reserve; otherwise the call fails before publishing values. Output limits are checked after inference.
-Small explicit method budgets may therefore be refused: use a bounded Article context of at least 32,768 and
-increase counted Catalog input budgets beyond the framing allowance, or keep the default full Article mode.
-The policy is pinned with every capture, so later changes require a new policy version. Discovery text may be
-shown while generated, but only a validated completed reply becomes a checkpoint.
+Historical text budgets and captures retain their original policies.
+Only a validated completed reply or an explicitly recoverable checkpoint
+can supply a later reading.
 
 ## Claude Code extraction
 
@@ -725,21 +785,21 @@ token, locale, proxy and certificate variables. Built-in tools, MCP servers, set
 non-essential traffic are disabled; the structured-output tool is the only one accepted. Any other tool, server
 tool, compaction, or a usage report naming another model fails the call.
 
-Policy `claude:utf8-budget-v1` reserves the UTF-8 bytes of the request plus 4,096 tokens for framing, within a
-65,536-token planning ceiling, labelled `input_counting: upper_bound`. Reported input usage is the sum of
+Policy `claude:utf8-budget-v1` reserves the UTF-8 bytes of the request plus 4,096 tokens for framing
+and the image allowance within 65,536 tokens, labelled `input_counting: upper_bound`. Reported input usage is the sum of
 uncached, cache-read and cache-creation tokens. It must fit the reservation, the reported context window must cover
 the ceiling, and output usage must fit the reply reserve. The CLI receives the reserve as
 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` but continues a cut-off reply before failing, so the output check after inference
-is what holds. Discovery streams the structured reply's partial JSON while it is generated.
+is what holds. Historical discovery may stream partial JSON.
 
 ## Verification
 
 From the FREE root, install once with `pnpm --filter parsing-service install:python`.
-All commands use this directory's locked Python environment. The service never runs
-torch on a GPU (layout and native parsing use the CPU, OCR is a model server), so
-on Linux x86_64, the image's platform, the lock takes torch and torchvision
-from PyTorch's CPU index, without CUDA libraries; other platforms,
-Linux aarch64 included, keep PyPI's wheels.
+All commands use this directory's locked Python environment. PDFium, RapidOCR
+and layout analysis run on CPU. Advanced transcription can contact a separate
+model server. The service image runs on Linux x86_64, where the lock takes
+torch and torchvision from PyTorch's CPU index without CUDA libraries.
+Other platforms, including Linux aarch64, keep PyPI's wheels.
 
 | Command after `pnpm --filter parsing-service` | Requirements and effects |
 | --- | --- |
@@ -747,7 +807,7 @@ Linux aarch64 included, keep PyPI's wheels.
 | `test:postgres` | Creates and drops guarded `free_test_parsing_*` databases on caller-provisioned PostgreSQL 17, including those for the durable replay mutation checks |
 | `test:durable-replay` | Replays six recorded extractions offline on disposable PostgreSQL 17 and compares SQL histories, snapshots and Studio exports byte for byte. Requires the locked Node workspace dependencies. |
 | `test:live-model` | Real Docling/layout conversions; model weights may download; no PostgreSQL |
-| `test:service` | A real native PDF through a `kei-worker` process and DBOS, read back over HTTP; PostgreSQL and Docling models |
+| `test:service` | A real native PDF through a `kei-worker` process and DBOS, read back over HTTP. Requires PostgreSQL 17 and uses the local page index. |
 | `test:recovery` | Worker process recovery (kill and restart, SIGSTOP, publication crashes); PostgreSQL |
 
 Database tiers require `PARSING_TEST_DATABASE_URL` naming an existing disposable

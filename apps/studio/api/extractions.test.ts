@@ -1,4 +1,3 @@
-import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import { describe, expect, it, vi } from 'vitest'
 import type { ResearcherProjectStore } from 'db'
 import {
@@ -36,7 +35,7 @@ const attemptSnapshot: ExtractionAttemptSnapshot = {
   schemaRevisionNumber: 4,
   strategy: 'ARTICLE',
   requestedModels: null,
-  requestedSettings: { article: REFERENCE_ARTICLE },
+  requestedSettings: { reader: 'vision-v1' as const },
   executionStatus: 'QUEUED',
   finalizedReview: null,
   batchExtractionId: null,
@@ -80,7 +79,7 @@ const fresh = {
   sourceRepresentationRevisionId: REPRESENTATION,
   schemaRevisionId: REVISION,
   strategy: 'ARTICLE',
-  method: { models: null, settings: { article: REFERENCE_ARTICLE } },
+  method: { models: null, settings: { reader: 'vision-v1' as const } },
 }
 
 describe('/api/extractions transport', () => {
@@ -100,7 +99,7 @@ describe('/api/extractions transport', () => {
         sourceRepresentationRevisionId: REPRESENTATION,
         schemaRevisionId: REVISION,
         strategy: 'ARTICLE',
-        method: { models: null, settings: { article: REFERENCE_ARTICLE } },
+        method: { models: null, settings: { reader: 'vision-v1' as const } },
         startPage: null,
       },
     )
@@ -138,7 +137,7 @@ describe('/api/extractions transport', () => {
 
   it('hands the submitted method to admission unchanged; the handler never reads the account', async () => {
     const module = extractionModule()
-    const method = { models: { fields: 'instruct' }, settings: { article: REFERENCE_ARTICLE } }
+    const method = { models: { fields: 'instruct' }, settings: { reader: 'vision-v1' as const } }
     expect((await handlerFor(module)(request({ ...fresh, method }))).status).toBe(201)
     expect(module.runSingle).toHaveBeenCalledWith(expect.objectContaining({ method }))
   })
@@ -159,20 +158,20 @@ describe('/api/extractions transport', () => {
     expect(await response.json()).toMatchObject({ error: { code } })
   })
 
-  it('refuses an incompatible method field by field, before admission', async () => {
+  it('refuses historical settings before admission', async () => {
     const module = extractionModule()
     const article = { context: 'full', context_tokens: 12288, overlap_passages: 0, grounding: 'off', grounding_overflow: 'windows' }
     const response = await handlerFor(module)(request({ ...fresh, method: { models: null, settings: { article } } }))
     expect(response.status).toBe(422)
     expect((await response.json()).error.details.issues).toContainEqual({
-      path: 'method.settings.article.grounding_overflow', message: 'Choose a verification method to check large claims in windows.',
+      path: 'method.settings', message: 'New extractions read PDF pages. Refresh the extraction method and try again.',
     })
     expect(module.runSingle).not.toHaveBeenCalled()
   })
 
-  it('hands a unified Catalog method to admission; a recipe never travels with it', async () => {
+  it('hands the PDF reader to Catalog admission and refuses recipes', async () => {
     const module = extractionModule()
-    const method = { models: null, settings: { unified: { defaults: 12, overlap: 0 } } }
+    const method = { models: null, settings: { reader: 'vision-v1' } }
     const catalog = { ...fresh, strategy: 'CATALOG', method }
     expect((await handlerFor(module)(request(catalog))).status).toBe(201)
     expect(module.runSingle).toHaveBeenCalledWith(expect.objectContaining({ kind: 'fresh', strategy: 'CATALOG', method }))
@@ -189,14 +188,14 @@ describe('/api/extractions transport', () => {
   })
 
   it('runs a fresh Extraction on the submitted Extraction Model Choice and echoes the admitted choice', async () => {
-    const models = { fields: 'nuextract', reasoning: 'instruct' }
+    const models = { fields: 'instruct', reasoning: 'instruct' }
     const module = extractionModule({
       runSingle: vi.fn<ExtractionModule['runSingle']>(async () => ({
         disposition: 'created',
         extraction: { ...attemptSnapshot, requestedModels: models },
       })),
     })
-    const method = { models, settings: { article: REFERENCE_ARTICLE } }
+    const method = { models, settings: { reader: 'vision-v1' as const } }
     const response = await handlerFor(module)(request({ ...fresh, method }))
     expect(response.status).toBe(201)
     expect(module.runSingle).toHaveBeenCalledWith(expect.objectContaining({ kind: 'fresh', method }))

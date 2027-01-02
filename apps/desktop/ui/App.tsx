@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { EvidenceLink } from 'extraction/durable-types'
+import { evidenceAnchorIdOf } from 'extraction/kei-evidence'
 import type { ParsedDocument, ParsedEvidenceAnchor } from 'extraction/parsed-document'
 import type { BatchExtraction } from '../../studio/shared/batchExtraction.contract'
+import { boxAnchorPage } from '../../studio/shared/compareValueHelpers'
 import { MAX_NAMED_INGESTIONS, type SourceIngestion } from '../../studio/shared/sourceDocumentIngestion.contract'
 import type { BatchActionConfirmation } from '../../studio/src/batchApi'
 import { BatchApiProvider } from '../../studio/src/BatchApiProvider'
@@ -10,6 +12,7 @@ import { DurableApiProvider } from '../../studio/src/DurableApiProvider'
 import type { PinnedExtractionSource } from '../../studio/src/durableExtractionApi'
 import type { ReviewEvidenceLink } from '../../studio/src/durableRailModel'
 import { reviewDocumentRoute, type SavedReviewCut } from '../../studio/src/durableReviewLinks'
+import { selectedEvidenceAnchor } from '../../studio/src/evidenceNavigation'
 import type { CompareEvidenceContext } from '../../studio/src/ExtractionCompareView'
 import { ProjectApiProvider } from '../../studio/src/ProjectApiProvider'
 import { ProviderConfigApiProvider } from '../../studio/src/ProviderConfigApiProvider'
@@ -409,13 +412,18 @@ export function dispatchCompareEvidence(
   deps.abortRef.current?.abort()
   deps.abortRef.current = null
 
+  const selected = occurrenceIds ?? link?.occurrenceIds
+  if (anchorId.startsWith('b_p')) {
+    const page = boxAnchorPage(anchorId)
+    if (!page || link?.evidenceAnchorId !== anchorId || !link.valueBoxes?.length || (link.page !== undefined && link.page !== page)) return
+    const boxes = link.valueBoxes.map(({ x0, y0, x1, y1 }): [number, number, number, number] => [x0, y0, x1, y1])
+    if (evidenceAnchorIdOf({ kind: 'box', page, boxes_pt: boxes }) !== anchorId) return
+    const allowed = link.occurrenceIds
+    if (allowed && selected?.some(id => !allowed.includes(id))) return
+  }
   const filterAnchor = (doc: ParsedDocument | null): ParsedEvidenceAnchor | null => {
-    const anchor = doc?.evidence_index.anchors.find(entry => entry.anchor_id === anchorId)
-    if (!anchor) return null
-    if (!occurrenceIds) return anchor
-    return anchor.kind === 'text'
-      ? { ...anchor, producer_observations: anchor.producer_observations.filter(occ => occurrenceIds.includes(occ.occurrence_id)) }
-      : { ...anchor, producer_observations: anchor.producer_observations.filter(occ => occurrenceIds.includes(occ.occurrence_id)) }
+    const anchor = selectedEvidenceAnchor(doc, anchorId, selected, link)
+    return selected && anchor?.producer_observations.length !== selected.length ? null : anchor
   }
 
   const targetId = context?.extractionId

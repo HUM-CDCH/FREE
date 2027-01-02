@@ -145,6 +145,21 @@ function suryaRun(segments: KeiExpSegment[], warnings: string[] = []) {
 }
 
 describe('kei-exp translation', () => {
+  it.each([
+    { sources: ['pdf', 'none'], native: true },
+    { sources: ['ocr', 'pdf'], native: true },
+    { sources: ['ocr', 'none'], native: false },
+    { sources: ['none', 'none'], native: false },
+  ])('derives the PDF text layer from page index word sources $sources', ({ sources, native }) => {
+    const { manifest, pages } = suryaRun([])
+    const indexed = keiExpManifestSchema.parse({
+      ...manifest,
+      recipe: { source_sha256: manifest.recipe.source_sha256, transcriber: 'page_index', model: null },
+      effective: { word_sources: sources },
+    })
+    expect(translate(indexed, pages).document.document.input_profile.has_text_layer).toBe(native)
+  })
+
   it('keeps native and image OCR evidence on a hybrid page', () => {
     const { manifest, pages } = suryaRun([
       segment({ label: 'Text', text: 'Native prose', crop: null, bbox_pt: [72, 50, 400, 80] }),

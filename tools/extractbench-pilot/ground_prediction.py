@@ -185,7 +185,7 @@ def annotate(pdf, prediction, deadline, *, use_ocr=False):
                 extra, _ = locate({k: targets[k] for k in absent}, ocr(page, deadline), anchors[page_no] | hits)
                 for key, word in extra.items():
                     citations[fields[key]]["bbox"] = word.box
-                    methods[fields[key]] = "tesseract"
+                    methods[fields[key]] = "rapidocr"
         finally:
             page.close()
     result = prediction | {"field_citations": citations}
@@ -226,7 +226,7 @@ def replay(document, folder, output, *, expected=None, use_ocr=False):
     delta = time.monotonic() - start
     check_time(deadline)
     audit = dict(prior=parent.key, key=output_key, sources=dict(Counter(methods)),
-                 parent_sha256=parent.metadata_digest, methods=[11] if use_ocr else [],
+                 parent_sha256=parent.metadata_digest, methods=["rapidocr"] if use_ocr else [],
                  ground_seconds=delta, duration=parent.duration + delta)
     if visual:
         name = "sealed.json"
@@ -251,7 +251,7 @@ def main():
     parser.add_argument("--input", type=Path, required=True, help="One pilot case with run.json or sealed.json")
     parser.add_argument("--prediction-sha256", help="Original prediction.json digest, required for run.json")
     parser.add_argument("--output", type=Path, required=True, help="A fresh directory outside both inputs")
-    parser.add_argument("--ocr", action="store_true", help="Use single-threaded Tesseract for missing text")
+    parser.add_argument("--ocr", action="store_true", help="Use local RapidOCR on CPU for missing text")
     args = parser.parse_args()
     os.umask(0o077)
     audit = replay(args.document, args.input, args.output, expected=args.prediction_sha256, use_ocr=args.ocr)

@@ -24,8 +24,8 @@ PRIORITY_INTERACTIVE, PRIORITY_BATCH = 1, 10  # kei-extract (durable attempts); 
 # its page priority (`durable.CapturePlanner.complete`); another provider may refuse a field it does not know.
 PRIORITY_URLS = frozenset(url for url in os.environ.get("KEI_PRIORITY_URLS", "").split(",") if url)
 MAX_RECOVERY_ATTEMPTS = 5  # a PDF that kills the worker must not crash-loop every lane
-# Each Catalog chunk is a thread with one model request in flight. Compose sets the count to NuExtract's --max-num-seqs
-# (default 4); a value past this bound is a typo, and would open that many threads and connections per Catalog.
+# Both strategies use this per-role bound for concurrent calls and pending windows.
+# Reject configuration mistakes before they open too many provider connections.
 MAX_CATALOG_CHUNKS = 64
 # Developer tracing to Phoenix (docs/operations/local-development.md): DBOS exports its workflow and step spans and the
 # extraction model calls under them; unset, nothing is traced. Traces only: logs keep their redacting filter.

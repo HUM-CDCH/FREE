@@ -23,14 +23,16 @@ import {
   type ParsedEvidenceAnchor,
 } from 'extraction/parsed-document'
 import { createSelectionChannel } from './selectionChannel'
+import { boxAnchorPage } from './boxEvidence'
 import { useDocumentEvidence } from './useDocumentEvidence'
-import type { SourceEvidenceLink } from './evidenceNavigation'
+import { selectedEvidenceAnchor, type SourceEvidenceLink } from './evidenceNavigation'
 import { durableRequest, durableRoot, type PinnedExtractionSource, type DurableReviewProgress } from './durableExtractionApi'
 import { latestReviewedMenuItems, reviewDocumentRoute, type SavedReviewCut } from './durableReviewLinks'
 import { createDurableReader, useKeyedController, type ControlReceipt } from './durableReader'
 import { ADMISSION_UNCERTAIN, METHOD_CHANGED, isActive, useExtraction } from './useExtraction'
 import { useToast } from './useToast'
 import { savedMethodFor, useSavedMethod } from './savedMethod'
+import { modelsLine } from './methodSummary'
 import type { ExtractionStrategy } from '../shared/extraction.contract'
 import { Toast } from './ui'
 import type { DocumentSnapshot, ProjectContextActivitySummary } from './projectContexts/transport'
@@ -515,9 +517,19 @@ export function DocumentWorkspace({
   // The document pane shows the PDF or the parsed Markdown.
   const [documentView, setDocumentView] = useState<'pdf' | 'markdown'>('pdf')
 
-  // The account's saved method: a run re-reads it at the click and submits that, and admission refuses it if an Apply
-  // changed it since.
   const saved = useSavedMethod()
+  // Keep the PDF recipients visible at the click, including through a method_changed retry.
+  const displayedModels = saved.state.status === 'ready' ? saved.state.config.extractionModels : null
+  async function refreshRunSettings() {
+    // An Apply can interrupt a read in flight.
+    const current = (await saved.refresh()) ?? (await saved.refresh())
+    if (!current) throw new Error('Saved extraction settings could not be read. Nothing was started.')
+    const { fields, reasoning } = current.config.extractionModels
+    if (!displayedModels || fields !== displayedModels.fields || reasoning !== displayedModels.reasoning) {
+      throw new Error('Check the updated extraction models and start again. Nothing was started.')
+    }
+    return current
+  }
   // The last refusal useExtraction reported for the run in flight; runExtraction reads it after a null acknowledgement.
   const refusalRef = useRef<RunRefusal | null>(null)
   const reviewTarget = sourceRepresentationId
@@ -673,6 +685,7 @@ export function DocumentWorkspace({
   const pendingCompareHighlightRef = useRef<{
     extractionId: string | null
     anchorId: string
+    occurrenceIds?: readonly string[]
     link?: EvidenceLink
   } | null>(null)
   const [durableReviewProgress,setDurableReviewProgress]=useState<DurableReviewProgress|null>(null)
@@ -711,11 +724,11 @@ export function DocumentWorkspace({
   }, [selectPdfEvidence, selectMarkdownEvidence])
 
   const locateCompareAnchor = useCallback(
-    (doc: ParsedDocument | null, anchorId: string, link?: EvidenceLink) => {
-      const anchor = doc?.evidence_index.anchors.find((entry) => entry.anchor_id === anchorId)
+    (doc: ParsedDocument | null, anchorId: string, occurrenceIds?: readonly string[], link?: EvidenceLink) => {
+      const anchor = selectedEvidenceAnchor(doc, anchorId, occurrenceIds, link)
       if (!anchor) return false
       const currentMarkdown = inspectionSource?.markdown ?? documentMarkdown
-      if (documentView === 'markdown' && currentMarkdown && anchor.kind === 'text') {
+      if (documentView === 'markdown' && currentMarkdown && anchor.kind === 'text' && boxAnchorPage(anchor.anchor_id) === null) {
         setCompareFocusAnchorId(anchor.anchor_id)
         return true
       }
@@ -746,31 +759,30 @@ export function DocumentWorkspace({
           : null
     if (!targetDoc) return
     pendingCompareHighlightRef.current = null
-    locateCompareAnchor(targetDoc, pending.anchorId, pending.link)
+    locateCompareAnchor(targetDoc, pending.anchorId, pending.occurrenceIds, pending.link)
   }, [comparePinnedSource, locateCompareAnchor, parsedDocument, railView])
 
   const handleCompareEvidence = useCallback(
     (
       anchorId: string,
-      _occurrenceIds?: readonly string[],
+      occurrenceIds?: readonly string[],
       link?: EvidenceLink,
       context?: CompareEvidenceContext,
     ) => {
       const reqSeq = ++compareSourceSeqRef.current
       compareSourceRequestRef.current?.controller.abort()
+      const hasAnchor = (doc: ParsedDocument | null) => Boolean(selectedEvidenceAnchor(doc, anchorId, occurrenceIds, link))
       const needsHistoricalSource =
         Boolean(context?.extractionId) &&
         (context?.currentSource === false ||
-          (parsedDocument !== null && !parsedDocument.evidence_index.anchors.some((entry) => entry.anchor_id === anchorId)))
+          (parsedDocument !== null && !hasAnchor(parsedDocument)))
 
       if (!needsHistoricalSource || !context?.extractionId) {
         compareSourceRequestRef.current = null
         if (comparePinnedSource !== null) {
-          const existsInCurrent = Boolean(
-            parsedDocument?.evidence_index.anchors.some((entry) => entry.anchor_id === anchorId),
-          )
+          const existsInCurrent = hasAnchor(parsedDocument)
           pendingCompareHighlightRef.current = existsInCurrent
-            ? { extractionId: null, anchorId, link }
+            ? { extractionId: null, anchorId, occurrenceIds, link }
             : null
           setComparePinnedSource(null)
           if (!existsInCurrent) {
@@ -779,7 +791,7 @@ export function DocumentWorkspace({
           return
         }
         pendingCompareHighlightRef.current = null
-        if (!locateCompareAnchor(parsedDocument, anchorId, link)) {
+        if (!locateCompareAnchor(parsedDocument, anchorId, occurrenceIds, link)) {
           showToast('Could not locate that passage in the document.', { durationMs: 5000 })
         }
         return
@@ -788,7 +800,7 @@ export function DocumentWorkspace({
       const cached = compareSourceCacheRef.current.get(context.extractionId)
       if (cached) {
         compareSourceRequestRef.current = null
-        pendingCompareHighlightRef.current = { extractionId: context.extractionId, anchorId, link }
+        pendingCompareHighlightRef.current = { extractionId: context.extractionId, anchorId, occurrenceIds, link }
         setComparePinnedSource({ extractionId: context.extractionId, source: cached })
         return
       }
@@ -807,7 +819,7 @@ export function DocumentWorkspace({
             document: decodeParsedDocument(raw.document),
           }
           compareSourceCacheRef.current.set(context.extractionId, decoded)
-          pendingCompareHighlightRef.current = { extractionId: context.extractionId, anchorId, link }
+          pendingCompareHighlightRef.current = { extractionId: context.extractionId, anchorId, occurrenceIds, link }
           setComparePinnedSource({ extractionId: context.extractionId, source: decoded })
         },
         () => {
@@ -869,11 +881,10 @@ export function DocumentWorkspace({
     ],
   )
 
-  /** Saves pending schema edits as the Current Schema Revision, reads the account's saved method again, then admits the
-   *  run over the whole document: what admission pins is what was saved at the click (ADR 0015). A `method_changed` refusal
-   *  re-reads once and retries; a second refusal starts nothing. A failed admission leaves the revision saved. */
+  /** Save pending edits and pin the displayed PDF recipients. Retry a method refusal at most once
+   *  with unchanged recipients (ADR 0015). A failed admission leaves the revision saved. */
   async function runExtraction() {
-    if (savingForRun || !extraction.canRun || !sourceRepresentationCurrent) return
+    if (!displayedModels || savingForRun || !extraction.canRun || !sourceRepresentationCurrent) return
     const priorExtractionId = latestAttempt?.extractionId ?? null
     admissionOrigin.current=routeExtractionId
     setSavingForRun(true)
@@ -889,16 +900,8 @@ export function DocumentWorkspace({
       const strategy = strategyOf(revision.recordScope)
       const target = { sourceRepresentationId: targetSourceRepresentationId, schemaRevisionId: revision.schemaRevisionId }
       for (let round = 0; round < 2; round += 1) {
-        // An Apply elsewhere aborts a read in flight, which then resolves null although the settings are ready: read
-        // once more before saying they could not be read.
-        let savedState = await saved.refresh()
+        const savedState = await refreshRunSettings()
         if (!stillHere()) return
-        if (!savedState) {
-          savedState = await saved.refresh()
-          if (!stillHere()) return
-        }
-        if (!savedState) throw new Error('Saved advanced settings could not be read. Nothing was started.')
-        // The unified Catalog has no recipe: one Catalog method for every new Catalog Extraction.
         refusalRef.current = null
         admittingRef.current = true
         let acknowledged: Awaited<ReturnType<typeof extraction.runExtraction>>
@@ -986,7 +989,7 @@ export function DocumentWorkspace({
   /** Saves the schema, re-reads the saved method and opens a Batch Extraction over the ticked documents, as a run
    *  does (ADR 0015): a `method_changed` refusal re-reads once. A pilot then opens its first document to review. */
   async function startProjectBatch(kind: 'pilot' | 'batch', sourceDocumentIds: readonly string[]) {
-    if (projectBusy || !project) return
+    if (!displayedModels || projectBusy || !project) return
     setProjectBusy(true)
     setProjectError(null)
     try {
@@ -995,8 +998,7 @@ export function DocumentWorkspace({
       const strategy = strategyOf(revision.recordScope)
       let opened: Awaited<ReturnType<typeof openBatchExtraction>> | null = null
       for (let round = 0; round < 2 && !opened; round += 1) {
-        const savedState = (await saved.refresh()) ?? (await saved.refresh())
-        if (!savedState) throw new Error('Saved advanced settings could not be read. Nothing was started.')
+        const savedState = await refreshRunSettings()
         try {
           opened = await openBatchExtraction({ projectContextId, schemaRevisionId: revision.schemaRevisionId, strategy,
             sourceDocumentIds, method: savedMethodFor(savedState, strategy) })
@@ -1061,6 +1063,7 @@ export function DocumentWorkspace({
 
   const schemaBlocker = templateRunBlocker(schemaSnap)
   const runExtractionUnavailable =
+    !displayedModels ||
     schemaBlocker !== null ||
     savingForRun ||
     !extraction.canRun ||
@@ -1181,7 +1184,14 @@ export function DocumentWorkspace({
       schemaName={schemaName}
       recordScope={{ value: schemaSnap.recordScope, onChange: (scope) => schema.setRecordScope(scope), disabled: isActive(latestAttempt) || savingForRun || schemaSnap.editingBlockedReason !== null }}
       // Run, and Pause, Resume, Retry or Stop of the latest run, are the chat's steps alone.
-      run={fromSchemaBuilder ? null : { start: () => void runExtraction(), available: !runExtractionUnavailable, restartUnavailableReason }}
+      pdfRecipients={saved.state.status === 'ready' ? {
+        label: modelsLine(saved.state.config.extractionModels, saved.state.listing),
+        binding: JSON.stringify([displayedModels?.fields, displayedModels?.reasoning]),
+      } : null}
+      onRetryModels={saved.state.status === 'error' ? () => void saved.refresh() : undefined}
+      run={fromSchemaBuilder ? null : {
+        start: () => void runExtraction(), available: !runExtractionUnavailable, restartUnavailableReason,
+      }}
       control={fromSchemaBuilder ? null : { command: (action) => void controlExtraction(action), busy: controlling }}
       project={project && sourceDocumentId ? {
         guide: { summary: project.summary, documents: project.documents, currentDocumentId: sourceDocumentId, batches: projectBatches, latest: projectLatestRead,

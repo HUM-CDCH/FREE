@@ -1,7 +1,9 @@
 import {
   canonicalArticle, REFERENCE_ARTICLE, UNIFIED_CATALOG_DEFAULTS, UNIFIED_PREFERENCE_KEYS, type ActiveSettings, type UnifiedCatalogSettings,
 } from 'extraction/extraction-method'
-import type { ExtractionModelChoice } from '../shared/extraction.contract'
+import type { ExtractionModelChoice, ExtractionModelListing, ExtractionModelRole } from '../shared/extraction.contract'
+import type { ProviderConfigExtractionModelCopy } from './providerConfigApi'
+import { pdfModelDefault } from './providerConfig/pdfModels'
 import {
   ARTICLE_SECTIONS, CONTROL_LABELS, describeArticleValue, effectiveSummary,
 } from './providerConfig/advancedSettings'
@@ -12,6 +14,11 @@ export type MethodLine = Readonly<{ label: string; value: string }>
 const amount = (value: number | undefined, unit: string) => (value === undefined ? 'service default' : `${value.toLocaleString('en-US')} ${unit}`)
 
 export function methodLines(settings: ActiveSettings): readonly MethodLine[] {
+  if ('reader' in settings) return [
+    { label: 'Input', value: 'Page images from the original PDF' },
+    { label: 'Reasoning', value: 'The reasoning model receives pages for independent checks of derived values.' },
+    { label: 'Evidence', value: 'Matching words are highlighted on the page when they can be located.' },
+  ]
   if ('article' in settings) {
     const article = settings.article
     return ARTICLE_SECTIONS.flatMap(({ keys }) => keys)
@@ -41,6 +48,7 @@ export const UNIFIED_LABELS = {
 } as const
 
 export function settingsHeadline(settings: ActiveSettings): string {
+  if ('reader' in settings) return 'PDF page reader'
   if ('unified' in settings) {
     const custom = UNIFIED_PREFERENCE_KEYS.some(key => settings.unified[key] !== undefined)
     return `Many records per document, defaults version ${settings.unified.defaults}${custom ? ' with custom settings' : ''}`
@@ -49,6 +57,17 @@ export function settingsHeadline(settings: ActiveSettings): string {
   return `${defaults ? 'Service defaults · ' : ''}${effectiveSummary(settings.article)}`
 }
 
-export function modelsLine(models: ExtractionModelChoice | null): string {
-  return `Field values: ${models?.fields ?? 'deployment default'} · Reasoning: ${models?.reasoning ?? 'deployment default'}`
+export function modelsLine(
+  models: ExtractionModelChoice | null,
+  listing: ExtractionModelListing | null = null,
+  host?: ProviderConfigExtractionModelCopy,
+): string {
+  const name = (role: ExtractionModelRole) => {
+    const key = models?.[role] ?? pdfModelDefault(listing, role)
+    if (host?.labelForKey) return host.labelForKey(key, listing, { role })
+    return listing?.models.find(model => model.key === key)?.repo ?? key ?? 'deployment default'
+  }
+  const fields = name('fields')
+  const reasoning = host?.reasoningFollowsFields && !models?.reasoning ? fields : name('reasoning')
+  return `Field values: ${fields} · Reasoning: ${reasoning}`
 }

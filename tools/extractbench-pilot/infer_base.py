@@ -31,7 +31,8 @@ os.environ["KEI_NO_DOTENV"] = "1"
 import kei_exp
 from adapter_base import prepare
 from adapter_base import project as project_output
-from kei_exp.kie.extract import retained, run, scan_mark, tokens
+from kei_exp.kie import local_ocr
+from kei_exp.kie.extract import retained, run, tokens
 from kei_exp.kie.extract.llm import OpenAIChat, _reply
 from kei_exp.kie.passages import project as project_evidence
 from kei_exp.kie.runner import convert
@@ -71,6 +72,7 @@ ALLOWED_FREEZE_CONFIG_KEYS = frozenset((*REQUIRED_FREEZE_CONFIG_KEYS, *OPTIONAL_
 ALLOWED_FREEZE_PREP_MODES = frozenset(("cold", "cold_overlapped", "warm_shared_prep", "docling_surya"))
 
 
+LOCAL_OCR_MODULES = ("kie/local_ocr.py", "kie/vision/rapid.py", "kie/vision/desktop_rapidocr.json")
 CONTROL_PROVENANCE_MODULES = (
     "convert.py",
     "canonical.py",
@@ -83,6 +85,7 @@ CONTROL_PROVENANCE_MODULES = (
     "transcription/native_pdf.py",
     "transcription/hybrid.py",
     "transcription/types.py",
+    *LOCAL_OCR_MODULES,
     "kie/runner.py",
     "kie/stages/ocr.py",
     "kie/extract/article.py",
@@ -223,6 +226,10 @@ def verify_freeze_manifest(
     files_map = data["files_sha256"]
     if not isinstance(files_map, dict) or not files_map:
         raise PermissionError("Holdout access blocked: files_sha256 must be a non-empty mapping")
+    if manifest_version >= 4:
+        for module in LOCAL_OCR_MODULES:
+            if f"apps/parsing_service/src/kei_exp/{module}" not in files_map:
+                raise PermissionError(f"Holdout access blocked: files_sha256 missing {module}")
 
     recorded = data["freeze_sha256"]
     payload = {k: v for k, v in data.items() if k != "freeze_sha256"}
@@ -461,10 +468,10 @@ def run_one(
     if scan_marks not in VALID_SCAN_MARKS:
         raise ValueError(f"Invalid scan_marks={scan_marks!r}; expected 'off' or 'on'")
     with _scan_marks_scope(scan_marks):
-        scan_marks_available = bool(scan_mark.available())
+        scan_marks_available = local_ocr.available()
     if scan_marks == "on" and not scan_marks_available:
         print(
-            "WARNING: --scan-marks on requested, but scan_mark.available() is False; scan_mark will not run.",
+            "WARNING: --scan-marks on requested, but local RapidOCR is unavailable. Scan marks will not run.",
             file=sys.stderr,
             flush=True,
         )
@@ -600,7 +607,7 @@ def run_one(
     try:
         prepared_schema, collection = prepare(schema_raw, allow_lift=(strategy != "article"))
         request = run.ExtractRequest.model_validate(
-            {"schema": prepared_schema, "options": {"strategy": strategy}}
+            {"schema": prepared_schema, "options": run.historical_options(strategy)}
         )
         effective_options = request.options.dumped()
         info["effective_options"] = effective_options
@@ -737,7 +744,7 @@ def verify_catalog_pins(
                 "recordScope": "records",
                 "schemaNodes": [*meta_nodes, *arr["children"]],
             }
-        req = run.ExtractRequest.model_validate({"schema": prepared, "options": {"strategy": "catalog"}})
+        req = run.ExtractRequest.model_validate({"schema": prepared, "options": run.historical_options("catalog")})
         dumped = req.options.dumped()
         assert dumped["strategy"] == "catalog"
         assert dumped["unified"]["defaults"] == 12
@@ -787,13 +794,13 @@ def _build_executed_control_binding(args: argparse.Namespace) -> dict[str, Any]:
                 "recordScope": "document",
                 "schemaNodes": [{"id": "probe", "name": "probe", "type": "string"}],
             },
-            "options": {"strategy": "article"},
+            "options": run.historical_options("article"),
         }
     )
     dumped = probe_req.options.dumped()
     scan_marks_mode = getattr(args, "scan_marks", "off")
     with _scan_marks_scope(scan_marks_mode):
-        scan_marks_avail = bool(scan_mark.available())
+        scan_marks_avail = local_ocr.available()
     return {
         "model": args.model,
         "ocr_model": "surya",
@@ -843,7 +850,7 @@ def _verify_resumed_run(doc_dir: Path, prev: dict[str, Any], args: argparse.Name
         checks.append(("freeze_sha256", prev.get("freeze_sha256"), freeze_sha))
         checks.append(("freeze_verified", prev.get("freeze_verified"), True))
     with _scan_marks_scope(args.scan_marks):
-        available = bool(scan_mark.available())
+        available = local_ocr.available()
     # Historical runs predate both fields and always ran with scan marks off.
     if prev.get("scan_marks_available", False if "scan_marks" not in prev else None) is not available:
         raise ValueError(f"Cannot --resume-explicit {doc_dir.name}: scan_marks_available changed or missing")
@@ -875,7 +882,7 @@ def main() -> int:
         "--scan-marks",
         choices=["off", "on"],
         default="off",
-        help="Explicitly disable or enable scan_mark OCR word localization (default: off for 4A baseline parity)",
+        help="Disable or enable RapidOCR word localization (default: off for 4A baseline parity)",
     )
     parser.add_argument("--repo-root", type=Path, default=None)
     parser.add_argument("--control-repo-root", type=Path, default=None)
@@ -976,7 +983,7 @@ def main() -> int:
     run_wall_seconds = round(time.monotonic() - run_t0, 4)
     ctrl_prov = _collect_control_provenance(args.control_repo_root)
     with _scan_marks_scope(args.scan_marks):
-        manifest_scan_marks_available = bool(scan_mark.available())
+        manifest_scan_marks_available = local_ocr.available()
     run_manifest = {
         "split": args.split,
         "model": args.model,

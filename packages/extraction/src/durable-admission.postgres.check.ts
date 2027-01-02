@@ -26,7 +26,7 @@ test('admission commits only durable work, replays it, rolls back a failed enque
   process.env.DATABASE_URL = target.url
   const { db, pool } = await import('db')
   const { createResearcherExtractionPersistence } = await import('./postgres-persistence.js')
-  const { DURABLE_RECONCILE } = await import('./durable-repository.js')
+  const { DURABLE_RECONCILE, createDurableRepository } = await import('./durable-repository.js')
   closeRuntime = async () => { await db.close(); await pool.end() }
   const owner = randomUUID(), projectId = randomUUID(), schemaId = randomUUID(), revisionId = randomUUID()
   await admin.query('INSERT INTO public."researcherAccount" (id,"tenantId","objectId","displayName","updatedAt") VALUES ($1,$2,$3,\'Admission test\',now())', [owner, randomUUID(), randomUUID()])
@@ -68,7 +68,7 @@ test('admission commits only durable work, replays it, rolls back a failed enque
   assert.equal((await persistence.scheduleExtraction(single))?.disposition, 'replayed')
   assert.equal((await counts()).queued, 1)
   const changedArticle=articleSettingsSchema.parse({grounding_overflow:'windows',rendering:'structured'})
-  const changedMethod={models:null,settings:{article:{...changedArticle,document_overflow:'batches' as const,object_batches:'split' as const}}}
+  const changedMethod = { ...method, models: { fields: 'instruct' } }
   const beforeRefusals=await counts()
   await assert.rejects(persistence.scheduleExtraction({...single,method:changedMethod}),{code:'extraction_id_conflict'})
   await assert.rejects(persistence.scheduleExtraction({...single,extractionId:randomUUID(),method:changedMethod}),{code:'method_changed'})
@@ -168,7 +168,7 @@ test('admission commits only durable work, replays it, rolls back a failed enque
 
   // An account Apply committed while a new request waits for the document lock refuses the stale method. Identical
   // single and equal-selection batch replays retain their admitted methods after that Apply.
-  const savedConfiguration={connections:[],routes:{schemaSuggestion:null,interaction:null},extractionModels:{},
+  const savedConfiguration={connections:[],routes:{schemaSuggestion:null,interaction:null},extractionModels:changedMethod.models,
     ingestionModels:{},extractionSettings:{article:changedArticle}}
   assert.deepEqual(accountMethod(savedConfiguration,'ARTICLE'),changedMethod)
   await assert.rejects(withHeldSourceDocumentLock(target.url,documents[1].id,
@@ -182,8 +182,7 @@ test('admission commits only durable work, replays it, rolls back a failed enque
   assert.equal(changedBatch?.disposition,'created')
   assert.notEqual(changedBatch?.batch.batchExtractionId,nativeBatch?.batch.batchExtractionId)
   assert.equal(changedBatch?.batch.members.length,documents.length)
-  // A page loaded before Studio recorded Article's service defaults submits `article: REFERENCE_ARTICLE`: stale once the account
-  // has saved Article settings (admitted while it has none, at the end).
+  // A client using the old text reader cannot start work, even under the default account.
   const stale={models:null,settings:{article: REFERENCE_ARTICLE}}
   await assert.rejects(persistence.scheduleExtraction({...single,extractionId:randomUUID(),
     sourceRepresentationRevisionId:documents[1].revisionId,method:stale}),{code:'method_changed'})
@@ -222,12 +221,37 @@ test('admission commits only durable work, replays it, rolls back a failed enque
   const last=await persistence.scheduleExtraction({...spareRun,extractionId:randomUUID()})
   assert.equal(last?.disposition,'created')
 
-  // Without saved Article settings, that stale `article: REFERENCE_ARTICLE` is admitted as recorded: the method its page showed.
   await settle(last!.extraction.extractionId,'RUN','COMPLETED')
   await admin.query('UPDATE public."modelConfiguration" SET document=$2 WHERE "researcherAccountId"=$1',
-    [owner,{...savedConfiguration,extractionSettings:{}}])
-  const admittedStale=await persistence.scheduleExtraction({...spareRun,extractionId:randomUUID(),method:stale})
-  assert.equal(admittedStale?.disposition,'created')
-  assert.deepEqual((await admin.query('SELECT "requestedSettings" FROM public.extraction WHERE id=$1',
-    [admittedStale!.extraction.extractionId])).rows[0].requestedSettings,{article: REFERENCE_ARTICLE})
+    [owner,{...savedConfiguration,extractionModels:{},extractionSettings:{}}])
+  await assert.rejects(persistence.scheduleExtraction({...spareRun,extractionId:randomUUID(),method:stale}),{code:'method_changed'})
+  const result=await persistence.scheduleExtraction({...spareRun,extractionId:randomUUID(),method})
+  assert.equal(result?.disposition,'created')
+  const pin = (await admin.query('SELECT e."requestedSettings",s.resolved FROM public.extraction e JOIN extraction_runtime.selection s ON s."extractionId"=e.id WHERE e.id=$1',
+    [result!.extraction.extractionId])).rows[0]
+  assert.deepEqual(pin.requestedSettings,{reader:'vision-v1'})
+  assert.deepEqual(pin.resolved.options,{strategy:'article',reader:'vision-v1'})
+  const id = result!.extraction.extractionId
+  const repository = createDurableRepository(owner, pool)
+  await settle(id, 'PAUSE', 'PAUSED')
+  const head = await repository.read(id)
+  const input = {expectedVersion: head.controlVersion, schemaRevisionId: revisionId}
+  const source = (await admin.query(`SELECT h."sourcePin", d."contentSha256" FROM extraction_runtime.head h
+    JOIN public."sourceRepresentationRevision" r ON r.id=h."sourceRevisionId"
+    JOIN public."sourceDocument" d ON d.id=r."sourceDocumentId" WHERE h.id=$1`, [id])).rows[0]
+  assert.equal(source.sourcePin.sourceSha256, source.contentSha256)
+  await assert.rejects(repository.saveSelection(id, {...input, method:stale}), /Changing the reader/)
+  assert.equal((await repository.read(id)).pendingSelection, null)
+  await admin.query(`INSERT INTO extraction_runtime.effective (id,configuration,digest)
+    SELECT "selectionId", $2, $3 FROM extraction_runtime.head WHERE id=$1`,
+    [id, {options:pin.resolved.options}, 'a'.repeat(64)])
+  const next = await repository.saveSelection(id, {...input, method:changedMethod})
+  await repository.adoptSelection(id, {selectionId:next.selectionId, expectedVersion:next.controlVersion, reprocessValueIds:[]})
+  const adopted = (await admin.query(`SELECT h.generation, s.resolved, p.manifest FROM extraction_runtime.head h
+    JOIN extraction_runtime.selection s ON s.id=h."selectionId"
+    JOIN extraction_runtime.plan p ON p."extractionId"=h.id AND p.generation=h.generation
+    WHERE h.id=$1 AND p.stage='historical-coverage'`, [id])).rows[0]
+  assert.equal(adopted.generation, 2)
+  assert.equal(adopted.manifest.selectionId, next.selectionId)
+  assert.deepEqual(adopted.resolved.options, {...pin.resolved.options, models:changedMethod.models})
 })

@@ -32,9 +32,14 @@ function addModel(catalog: Map<string, ModelDescriptor>, model: ModelDescriptor)
     typeof id !== 'string' || typeof label !== 'string' || !id || !label ||
     [...id].length > MAX_MODEL_TEXT || [...label].length > MAX_MODEL_TEXT
   ) throw new Error('invalid model')
-  if (catalog.has(id)) return
+  const existing = catalog.get(id)
+  if (existing) {
+    // Repeated entries, even on later pages, can only add a declaration or veto images.
+    if (model.images !== undefined && existing.images !== false) existing.images = model.images
+    return
+  }
   if (catalog.size >= MAX_MODELS) throw new Error('too many models')
-  catalog.set(id, { id, label })
+  catalog.set(id, { id, label, ...(model.images !== undefined ? { images: model.images } : {}) })
 }
 
 function connected(catalog: ModelDescriptor[]): DiscoveryObservation {
@@ -56,6 +61,28 @@ function record(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>
 }
 
+/** An explicit refusal wins across declarations. Missing metadata is inconclusive. */
+function imageSupport(data: Record<string, unknown>) {
+  let supported: boolean | undefined
+  for (const source of [data, data.architecture, data.capabilities]) {
+    if (!source || typeof source !== 'object' || Array.isArray(source)) continue
+    const metadata = record(source)
+    for (const key of ['input_modalities', 'inputModalities']) {
+      const list = metadata[key]
+      if (Array.isArray(list) && list.length && list.every(v => typeof v === 'string' && v.trim())) {
+        if (!list.some(v => ['image', 'images', 'vision'].includes(v.trim().toLowerCase()))) return false
+        supported = true
+      }
+    }
+    for (const key of ['supports_vision', 'supportsVision', 'vision']) {
+      const flag = metadata[key]
+      if (flag === false) return false
+      if (flag === true) supported = true
+    }
+  }
+  return supported
+}
+
 function catalogEntry(provider: HttpProviderKind, item: unknown): ModelDescriptor {
   const data = item && typeof item === 'object' && !Array.isArray(item) ? record(item) : {}
   const name = provider === 'ollama'
@@ -64,7 +91,8 @@ function catalogEntry(provider: HttpProviderKind, item: unknown): ModelDescripto
   let id = typeof name === 'string' ? name : ''
   if (provider === 'google' && id.startsWith('models/')) id = id.slice('models/'.length)
   const label = provider === 'google' ? data.displayName : provider === 'ollama' ? id : data.display_name
-  return { id, label: typeof label === 'string' && label ? label : id }
+  const images = imageSupport(data)
+  return { id, label: typeof label === 'string' && label ? label : id, ...(images !== undefined ? { images } : {}) }
 }
 
 function nextPage(provider: HttpProviderKind, page: Record<string, unknown>): Record<string, string> | null {

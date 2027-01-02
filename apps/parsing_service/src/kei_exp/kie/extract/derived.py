@@ -36,6 +36,36 @@ own cited excerpts. Related statements about someone else, unsupported additions
 require false. Wording and concise paraphrases may differ. Return one boolean per question."""
 
 
+SELECT = """Read this source window and return the requested JSON object. For the derived fields, collect premises in this window.
+Return a collection report for EVERY derived field. Use state "selected" and the integer block IDs of the relevant
+passages, including partial facts, qualifications, contradictions and explicitly stated totals. A passage may help
+even if the question cannot yet be answered. Use state "none" and an empty sources array when this window contains
+no relevant passage. Use state "uncertain" and an empty sources array only when this window cannot be judged or more
+than eight blocks are necessary. Never count the selected mentions or treat silence as evidence of absence.
+Do not answer these fields or return a null report."""
+REDUCE = """Answer the field from the selected source blocks. Identify the source IDs first. Use only the supplied
+passages. Use scope local only when the cited passages establish a positive claim or explicitly state the requested
+answer. A count of mentions, a negative inferred from silence, or any result requiring the omitted material is
+out of scope. Return null for those questions and when the evidence is incomplete or contradictory."""
+
+
+def collection_schema():
+    return {"type": "object", "additionalProperties": False, "required": ["state", "sources"], "properties": {
+        "state": {"type": "string", "enum": ["selected", "none", "uncertain"]},
+        "sources": {"type": "array", "items": {"type": "integer"}, "maxItems": 8},
+    }}
+
+
+def selection(reply, offered):
+    """One explicit, bounded report for a derived field, scoped to this request."""
+    state = reply.get("state") if isinstance(reply, dict) else None
+    ids = reply.get("sources") if isinstance(reply, dict) else None
+    if (state in ("selected", "none", "uncertain") and isinstance(ids, list) and len(ids) <= 8
+            and bool(ids) == (state == "selected") and all(type(i) is int and i in offered for i in ids)):
+        return state, list(dict.fromkeys(ids))
+    return "invalid", []
+
+
 def derived_fields(nodes):
     fields = {}
     def visit(node, path):

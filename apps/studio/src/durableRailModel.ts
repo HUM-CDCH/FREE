@@ -9,8 +9,8 @@ import { linkOrigin } from './linkOrigin'
 import type { DurableState } from './durableExtractionApi'
 import type { StatusLine } from './ResultsHeader'
 import { reasonNames } from './reviewQueue'
-import { valueEvidenceLink, type ReviewEvidenceLink } from '../shared/compareValueHelpers'
-export { valueEvidenceLink, type ReviewEvidenceLink }
+import { correctionEvidenceLink, valueEvidenceLink, type ReviewEvidenceLink } from '../shared/compareValueHelpers'
+export { correctionEvidenceLink, valueEvidenceLink, type ReviewEvidenceLink }
 import { evidenceCheck, isNotReviewable, type AssessmentReason, type RailModel, type RailRecord, type RailRow, type ReviewAction, type ReviewPriority } from './reviewVocabulary'
 
 export type RetainedValue = DurablePage['values'][number]

@@ -68,6 +68,11 @@ type ScriptedModelOptions = {
   articleGrounding?: (prompt: string) => Record<string, string>
 }
 
+type ContentPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }
+type ModelMessage = { role: string; content: string | ContentPart[] }
+const messageText = ({ content }: ModelMessage) => typeof content === 'string' ? content :
+  content.map(part => part.type === 'text' ? part.text : '').join('\n')
+
 async function modelServer(options: ScriptedModelOptions = {}) {
   let calls = 0
   const requests: unknown[] = []
@@ -85,17 +90,21 @@ async function modelServer(options: ScriptedModelOptions = {}) {
       // A verified count stands in for vLLM's /tokenize, and every completion reports the same count, as a
       // real server does: the recipe path refuses an endpoint whose counts it cannot verify.
       // A test that holds a later discovery window needs its short fixture to span several windows.
-      const discoveryCost = options.discoveryTokensPerRecord && body.messages[0]?.content.startsWith('You find where records begin')
-        ? (body.messages.at(-1).content.match(/^\[L\d+[^\]]*\] \d+\. /gm)?.length ?? 0) * options.discoveryTokensPerRecord : 0
-      const counted = discoveryCost + body.messages.reduce((total: number, message: { content: string }) =>
-        total + message.content.split(/\s+/).filter(Boolean).length, 0) + 7
+      const messages = body.messages as ModelMessage[]
+      const user = messages.at(-1)!
+      const prompt = messageText(user)
+      const system = messages.filter(message => message.role === 'system').map(messageText).join('\n')
+      const discoveryCost = options.discoveryTokensPerRecord && system.startsWith('You find where records begin')
+        ? (prompt.match(/^\[L\d+[^\]]*\] \d+\. /gm)?.length ?? 0) * options.discoveryTokensPerRecord : 0
+      const counted = discoveryCost + messages.reduce((total, message) =>
+        total + messageText(message).split(/\s+/).filter(Boolean).length, 0) + 7
       if (request.url === '/tokenize') {
         response.writeHead(200, { 'content-type': 'application/json' })
         response.end(JSON.stringify({ count: counted, max_model_len: 16384 }))
         return
       }
-      requests.push(body)
-      const prompt: string = body.messages.at(-1).content
+      // Keep image bytes out of request snapshots, including when a test fails.
+      requests.push({ ...body, messages: messages.map(message => ({ ...message, content: messageText(message) })) })
       if (holdNext || holdPattern?.test(prompt)) {
         holdNext = false
         holdPattern = null
@@ -104,11 +113,10 @@ async function modelServer(options: ScriptedModelOptions = {}) {
         held = null
         releaseHeld = null
       }
-      const system: string = body.messages.find((message: { role: string }) => message.role === 'system')?.content ?? ''
       const properties = body.response_format.json_schema.schema.properties
       const source = system.startsWith('You extract structured data from one record')
         ? prompt.split('### RECORD\n')[1]?.split('\n### END RECORD')[0] ?? '' : prompt
-      const records = [...source.matchAll(/(?:Hill|Valley):\s*(?:pottery|flint) dated \d{4}/g)].map(match => {
+      const records = [...source.matchAll(/(?:Hill|Valley|Ridge|Lake):\s*(?:pottery|flint) dated \d{4}/g)].map(match => {
         const [site, finds, year] = match[0].split(/:\s*| dated /)
         return { site, finds, year: Number(year) }
       })
@@ -119,7 +127,25 @@ async function modelServer(options: ScriptedModelOptions = {}) {
         return `${address}|${value}`
       }
       let answer: unknown
-      if (system.startsWith('You find where records begin')) {
+      if (properties.data && properties.refs) {
+        if (!Array.isArray(user.content) || !user.content.some(part =>
+          part.type === 'image_url' && /^data:image\/(?:jpeg|png);base64,.+/.test(part.image_url.url)))
+          throw new Error('The PDF reader must receive a rendered page.')
+        const key = properties.data.properties.records ? 'records' : 'sites'
+        let page = 0
+        const lines = prompt.split('\n').flatMap(text => {
+          const header = text.match(/^--- PAGE (\d+) /)
+          if (header) page = Number(header[1])
+          const label = text.match(/^\[L(\d+)\] /)
+          return label ? [{ page, line: Number(label[1]), text }] : []
+        })
+        const refs = records.flatMap((record, index) => {
+          const match = lines.find(({ text }) => text.includes(record.site))
+          if (!match?.page) throw new Error('Fixture entry is missing its page or line label.')
+          return Object.keys(record).map(field => [`${key}[${index}].${field}`, match.page, match.line, match.line])
+        })
+        answer = { data: { [key]: records }, refs, more: false, cursor: null }
+      } else if (system.startsWith('You find where records begin')) {
         // Unified discovery uses line labels and printed record identifiers.
         const lines = [...prompt.matchAll(/^\[(L\d+)(?: heading| table row)?\] (.*)$/gm)]
         const places = lines.flatMap(([, label, text]) => {
@@ -244,7 +270,7 @@ export async function startRealService(logFile: string,
     KEI_RUNS: runs,
     KEI_SOURCE_INBOX: inbox,
     KEI_SLOT: 'free-service-e2e',
-    // No OCR server unless a real run names one: a scanned page then fails its ingestion explicitly.
+    // Only explicit transcription tests need the remote OCR server. Ordinary imports use local OCR.
     KEI_VLLM_URL: (realUrl && process.env.FREE_REAL_OCR_URL) || 'http://127.0.0.1:1/v1/chat/completions',
     KEI_EXTRACT_URL: realUrl ?? fixture!.url,
     KEI_EXTRACT_MODEL: realModel ?? 'deterministic-source-reader',

@@ -31,6 +31,8 @@ export function gliformerIssues(method: ExtractionMethodIntent, nodes: readonly 
 }
 
 export function refuseIncompatibleGliformer(method: ExtractionMethodIntent, schemaTree: unknown): void {
+  if ('reader' in method.settings && Object.values(method.models ?? {}).some(key => key === 'gliformer' || key === 'nuextract'))
+    throw new ExtractionError('incompatible_extraction_model', 'Choose an image-capable extraction model to read PDF pages.')
   if (method.models?.fields !== 'gliformer' && method.models?.reasoning !== 'gliformer') return
   let nodes
   try { nodes = parseExtractionSchema(schemaTree).schemaNodes }

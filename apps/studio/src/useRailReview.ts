@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { selectedEvidenceAnchor } from './evidenceNavigation'
 import type { EvidenceLink } from 'extraction/durable-types'
 import type { ParsedDocument, ParsedEvidenceAnchor } from 'extraction/parsed-document'
 import type { SchemaEditorController } from './currentSchemaRevision'
@@ -233,20 +234,7 @@ export function useSelectEvidence(
 ) {
   return useCallback((anchorId: string, occurrenceIds?: readonly string[], link?: EvidenceLink) => {
     if (!open || !onSelectEvidence) return
-    const anchor = parsedDocument?.evidence_index.anchors.find(each => each.anchor_id === anchorId)
-    if (!anchor) return
-    if (!occurrenceIds) {
-      onSelectEvidence(anchor, link)
-    } else if (anchor.kind === 'text') {
-      onSelectEvidence(
-        { ...anchor, producer_observations: anchor.producer_observations.filter(occ => occurrenceIds.includes(occ.occurrence_id)) },
-        link,
-      )
-    } else {
-      onSelectEvidence(
-        { ...anchor, producer_observations: anchor.producer_observations.filter(occ => occurrenceIds.includes(occ.occurrence_id)) },
-        link,
-      )
-    }
+    const anchor = selectedEvidenceAnchor(parsedDocument, anchorId, occurrenceIds, link)
+    if (anchor) onSelectEvidence(anchor, link)
   }, [open, parsedDocument, onSelectEvidence])
 }

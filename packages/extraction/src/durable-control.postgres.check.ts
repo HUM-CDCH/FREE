@@ -386,6 +386,17 @@ test('native pilot finalization drives batch progress and unlocks only its produ
   await admin.query('INSERT INTO public."schemaRevision" (id,"extractionSchemaId","revisionNumber",origin,"schemaTree","recordScope") SELECT $1,"extractionSchemaId",2,\'RESEARCHER_EDIT\',"schemaTree\",\'document\' FROM public."schemaRevision" WHERE id=$2',[revised,fixture.revisions.article])
   const state=await repository.read(ids[0])
   const method={models:null,settings:{article:REFERENCE_ARTICLE}}
+  // A text reader's primary ranges cannot be interpreted as PDF record scopes, or vice versa.
+  await assert.rejects(repository.saveSelection(ids[0],{expectedVersion:state.controlVersion,schemaRevisionId:revised,
+    method:{models:null,settings:{reader:'vision-v1'}}}),/Changing the reader/)
+  assert.equal((await repository.read(ids[0])).pendingSelection,null)
+  await admin.query(`INSERT INTO extraction_runtime.effective (id,configuration,digest)
+    SELECT "selectionId", '{"options":{"vision":true}}', $2 FROM extraction_runtime.head WHERE id=$1`,
+    [ids[1], 'a'.repeat(64)])
+  const vision=await repository.read(ids[1])
+  await assert.rejects(repository.saveSelection(ids[1],{expectedVersion:vision.controlVersion,schemaRevisionId:revised,method}),
+    /Changing the reader requires a fresh Extraction/)
+  assert.equal((await repository.read(ids[1])).pendingSelection,null)
   await assert.rejects(repository.saveSelection(ids[0],{expectedVersion:state.controlVersion,schemaRevisionId:revised,
     method:{...method,settings:{article:{...REFERENCE_ARTICLE,identity_fields:['missing']}}}}),
     /The Extraction settings are invalid/)

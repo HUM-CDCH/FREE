@@ -131,6 +131,7 @@ const errors: Record<string, string> = {
   connection_changed: 'The connection changed. Check the model and destination.',
   provider_unavailable: 'The provider did not respond. Check the connection and try again.',
   incompatible_schema: 'The model could not return the required response format.',
+  vision_unsupported: 'Choose an extraction model that accepts PDF page images in Configure models.',
   invalid_request: 'Check the entries and try again.',
   request_conflict: 'This request was already used with different inputs. Check the existing work before starting a new request.',
   draining: 'FREE is closing. Reopen FREE and check the project before trying again.',

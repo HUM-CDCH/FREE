@@ -6,18 +6,21 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { migrate } from '../src/archive.ts'
-import type { ModelConfig } from '../src/connections.ts'
+import { containsAuthUrl, type ModelConfig } from '../src/connections.ts'
 import { fieldMeaning } from '../src/durable-helpers.ts'
 import { DurableStore } from '../src/durable.ts'
+import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
+import type { SchemaNode } from 'extraction/schema'
 import { buildValidatedOptions } from '../src/engine.ts'
 import { validator } from '../src/evidence.ts'
 import { tables as libraryTables } from '../src/library.ts'
+import { pythonEnvironment } from '../src/python-env.ts'
 import { canonicalJson, Queue } from '../src/queue.ts'
 import { Reviews } from '../src/reviews.ts'
 import { complete, tokenize } from '../src/transport.ts'
-import { start } from '../src/worker.ts'
+import { screenGuidance, start } from '../src/worker.ts'
 
 const repoRoot = resolve(import.meta.dirname, '../../..')
 const pythonExe =
@@ -30,9 +33,34 @@ const parsingServiceSrc = join(repoRoot, 'apps', 'parsing_service', 'src')
 
 const sha256 = (data: string | Buffer) => createHash('sha256').update(data).digest('hex')
 
-function buildRealRunDir(dir: string) {
+// Keep the extracted text fixture deliberately different from the visible PDF.
+function nativePdf(pages: string[][]): Buffer {
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    `<< /Type /Pages /Count ${pages.length} /Kids [${pages.map((_, i) => (4 + 2 * i) + ' 0 R').join(' ')}] >>`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ]
+  for (const lines of pages) {
+    const stream = 'BT /F1 18 Tf 72 750 Td ' + lines.map(line => '(' + line + ') Tj').join(' 0 -28 Td ') + ' ET\n'
+    objects.push(
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> ' +
+      `/Contents ${objects.length + 2} 0 R >>`,
+      `<< /Length ${stream.length} >>\nstream\n${stream}endstream`,
+    )
+  }
+  let pdf = '%PDF-1.6\n'
+  const offsets = objects.map((obj, index) => {
+    const off = String(pdf.length).padStart(10, '0')
+    pdf += `${index + 1} 0 obj\n${obj}\nendobj\n`
+    return off + ' 00000 n \n'
+  })
+  return Buffer.from(pdf + `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.join('')}` +
+    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF\n`)
+}
+
+function buildRealRunDir(dir: string, pdfBytes?: Buffer, complete = true) {
   const gen = '20261218T060000.000000Z-e2efeed1'
-  const sourceSha256 = sha256(Buffer.from('%PDF-1.6\nTitle: Atlante\n%%EOF'))
+  const sourceSha256 = sha256(pdfBytes ?? Buffer.from('%PDF-1.6\nTitle: Atlante\n%%EOF'))
   const pagesDir = join(dir, 'result', 'pages')
   mkdirSync(pagesDir, { recursive: true })
   const pageObj = {
@@ -56,7 +84,7 @@ function buildRealRunDir(dir: string) {
       },
     ],
     markdown: 'Title: Atlante',
-    complete: true,
+    complete,
     warnings: [],
   }
   const pageJson = JSON.stringify(pageObj)
@@ -73,9 +101,9 @@ function buildRealRunDir(dir: string) {
     source_name: 'article.pdf',
     page_count: 1,
     effective: {},
-    status: 'success',
-    pages: { '1': { sha256: pageHash, complete: true } },
-    incomplete: null,
+    status: complete ? 'success' : 'incomplete',
+    pages: { '1': { sha256: pageHash, complete } },
+    incomplete: complete ? null : 'synthetic layout failure',
     started: '2026-12-18T06:00:00Z',
     seconds: 0.1,
     tokens: {},
@@ -88,17 +116,7 @@ function spawnRealReader() {
   return spawn(pythonExe, ['-u', readerScript], {
     windowsHide: true,
     shell: false,
-    env: {
-      ...process.env,
-      PYTHONPATH: parsingServiceSrc,
-      PYTHONNOUSERSITE: '1',
-      PYTHONSAFEPATH: '1',
-      PYTHONDONTWRITEBYTECODE: '1',
-      PYTHONUTF8: '1',
-      HF_HUB_OFFLINE: '1',
-      TRANSFORMERS_OFFLINE: '1',
-      FREE_DESKTOP: '1',
-    },
+    env: pythonEnvironment(parsingServiceSrc),
   })
 }
 
@@ -144,6 +162,435 @@ function answerRealArticleRequest(req: { stage: string; schema?: Record<string, 
   }
   return JSON.stringify({ title: titleValue })
 }
+
+const titleNode = { id: 'f-title', name: 'title', type: 'string' } as const
+function correction(id: string, value: string, node: SchemaNode = titleNode) {
+  return { id, candidate: { id, fieldId: node.id, meaning: fieldMeaning(node), node, value,
+    sourceContext: 'Synthetic previous excerpt', grounded: false } }
+}
+
+for (const [strategy, provider] of [
+  ['ARTICLE', 'vllm'], ['CATALOG', 'vllm'], ['ARTICLE', 'openai-compatible'],
+  ['ARTICLE', 'codex-cli'], ['CATALOG', 'claude-code'],
+] as const) {
+  test(`PDF reader ${strategy} on ${provider} verifies the page, commits only metadata and replays after pause`, async t => {
+    if (!existsSync(pythonExe)) return t.skip('Parsing service venv unavailable')
+    const { id, q, source, target } = pdfJob(t, [['Title Aurora', 'Title Borealis']], strategy, [titleNode],
+      { provider, incompleteLayout: true })
+    let calls = 0
+    let imagePayload = ''
+    const article = strategy === 'ARTICLE'
+    const command = [process.execPath, join(import.meta.dirname, 'vision-cli-fixture.mjs'), provider, strategy.toLowerCase()]
+    const records = article ? [{ title: 'Aurora' }] : [{ title: 'Aurora' }, { title: 'Borealis' }]
+    const content = JSON.stringify({
+      data: article ? records[0] : { records },
+      refs: records.map((_, i) => [article ? 'title' : 'records[' + i + '].title', 1, i + 1, i + 1]),
+      more: false, cursor: null, ...(article ? {} : { continues_prev: false }),
+    })
+    t.mock.method(globalThis, 'fetch', async (_url, init) => {
+      assert.ok(provider === 'vllm' || provider === 'openai-compatible')
+      const body = JSON.parse(String(init?.body))
+      assert.match(body.messages[0].content, /Guidance sample/)
+      const [text, image] = body.messages[1].content
+      assert.match(text.text, /Aurora/)
+      assert.doesNotMatch(text.text, /Atlante/)
+      assert.equal(image.type, 'image_url')
+      assert.ok(image.image_url.url.split(',')[1] === imagePayload)
+      assert.equal(body.max_tokens, 1024)
+      return Response.json({
+        choices: [{ message: { content }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 300, completion_tokens: 50 },
+      })
+    })
+    const store = new DurableStore(q)
+    const initial = correction('example', 'Guidance sample one')
+    const run = () => start(q, q.claim()!, source, async () => async (req, signal) => {
+      calls++
+      assert.match(req.system, calls === 1 ? /Guidance sample one/ : /Guidance sample two/)
+      assert.doesNotMatch(req.system, /Different meaning|filtered-marker|auth\.openai\.com/)
+      assert.doesNotMatch(req.user, /Guidance sample/)
+      imagePayload = req.images![0]!.base64
+      const result = await complete({ ...target, providerId: provider, id: target.model }, req, signal,
+        provider === 'codex-cli' ? { command, direct: true } : null, undefined, provider === 'claude-code' ? command : null)
+      if (calls === 1) q.command(id, 'PAUSE')
+      return result
+    }, spawnRealReader(), validator(source, q), {
+      tokenize: async () => assert.fail('image requests must not use a text-only tokenizer'),
+      loadGuidance: async () => screenGuidance([
+        ...(calls ? store.activeGuidance(source.projectId) : [initial]),
+        correction('different', 'Different meaning', { ...titleNode, description: 'Unrelated' }),
+        correction('large', 'x'.repeat(32768)),
+        correction('unsafe', 'filtered-marker'),
+        correction('auth', 'https://auth.openai.com/oauth/authorize'),
+      ], async texts => texts.some(text => text.includes('filtered-marker') || containsAuthUrl(text))),
+    }).finished
+
+    await run()
+    assert.equal(q.get(id).state, 'paused', q.get(id).error ?? undefined)
+    assert.equal(calls, 1)
+    const first = q.latest(id)!
+    assert.equal(first.snapshot.coverage.processingComplete, false)
+    const answer = Object.values(first.answers)[0]!
+    assert.equal(answer.stage, 'vision:extract')
+    assert.deepEqual(answer.request?.examples, [
+      { id: initial.id, fieldId: titleNode.id, meaning: fieldMeaning(titleNode), value: initial.candidate.value, grounded: false },
+    ])
+    assert.deepEqual(answer.request?.omissions, [
+      { id: 'different', reason: 'incompatible' }, { id: 'large', reason: 'budget' },
+    ])
+    assert.doesNotMatch(JSON.stringify(first), /Synthetic previous excerpt|filtered-marker|auth\.openai\.com|Different meaning/)
+    assert.ok(imagePayload.length > 100)
+    assert.equal(answer.request?.imageRefs?.[0]?.sha256, sha256(Buffer.from(imagePayload, 'base64')))
+    assert.ok(Number(answer.request?.budget?.counted) > 1500)
+    assert.ok(!JSON.stringify(first).includes(imagePayload))
+    assert.doesNotMatch(JSON.stringify(first), /image_url|data:image|base64|TARGET JSON SCHEMA/)
+    assert.deepEqual(q.unknown(id), [])
+    const saved = store.saveCorrection(id, first.snapshot.values[0]!.id, {
+      expectedRevision: 0, snapshotVersion: q.get(id).version, action: 'EDITED', value: 'Guidance sample two', included: true,
+    })
+    assert.equal(saved.included, true)
+    q.resume(id)
+    await run()
+    assert.equal(q.get(id).state, 'complete', q.get(id).error ?? undefined)
+    assert.equal(calls, 1)
+    assert.deepEqual(q.latest(id)!.answers, first.answers)
+    const { snapshot } = q.latest(id)!
+    assert.deepEqual(snapshot.records, records)
+    assert.deepEqual(snapshot.coverage.incompletePages, [])
+    assert.equal(snapshot.values[0]?.grounding, 'grounded')
+    assert.equal(snapshot.values[0]?.evidence[0].producer.kind, 'box')
+    assert.ok(snapshot.values[0]?.evidence[0].producer.boxes_pt.length > 0)
+    assert.deepEqual(snapshot.recordScopes, article ? { 0: 'document' } : {
+      0: { page: 1, line: 1, row: 0 }, 1: { page: 1, line: 2, row: 0 },
+    })
+
+    // A changed Reasoning destination must not charge Fields again. Explicitly
+    // reprocessing one value must bypass that saved Fields window exactly once.
+    for (const reprocess of [false, true]) {
+      const current = q.get(id)
+      const selectionId = randomUUID()
+      const staged = q.stageSelection(id, current.controlVersion, {
+        ...current.inputs, selectionId, reasoningTarget: { ...target, model: 'synthetic-reasoning' },
+        options: buildValidatedOptions(strategy, current.inputs.options, { reader: 'vision-v1' }, 1, target),
+      })
+      const adopted = q.adoptSelection(id, staged.controlVersion, selectionId, reprocess ? [snapshot.values[0]!.id] : [])
+      q.durableCommand(id, { id: randomUUID(), expectedVersion: adopted.controlVersion, action: 'resume' })
+      await run()
+      assert.equal(q.get(id).state, 'complete', q.get(id).error ?? undefined)
+      assert.equal(calls, reprocess ? 2 : 1)
+      if (reprocess) {
+        const fresh = q.latest(id)!.answers
+        assert.deepEqual(Object.keys(fresh), Object.keys(first.answers))
+        const updated = Object.values(fresh)[0]!
+        assert.notEqual(updated.promptDigest, answer.promptDigest)
+        assert.equal(updated.request?.examples[0].id, saved.id)
+        const history = store.history(id)
+        assert.deepEqual(history.captures.map(c => c.inputDigest), [answer.promptDigest, updated.promptDigest])
+      }
+      const next = q.latest(id)!.snapshot
+      assert.deepEqual(next.records, records)
+      assert.deepEqual(next.recordScopes, snapshot.recordScopes)
+      assert.equal(next.values[0]!.selectionId, reprocess ? selectionId : snapshot.values[0]!.selectionId)
+      if (!article) assert.equal(next.values[1]!.selectionId, snapshot.values[1]!.selectionId)
+    }
+  })
+}
+
+function pdfJob(t: TestContext, pages: string[][], strategy: 'ARTICLE' | 'CATALOG', schemaNodes: SchemaNode[],
+  { provider = 'vllm', startPage = 1, incompleteLayout = false, separateReasoning = false }: {
+    provider?: ModelConfig['providerId']; startPage?: number; incompleteLayout?: boolean; separateReasoning?: boolean
+  } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'free-reader-windows-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  migrate(db)
+  const q = new Queue(db)
+  db.exec(libraryTables)
+  new Reviews(q)
+  const pdf = join(root, 'source.pdf')
+  const runDir = join(root, 'revision')
+  const bytes = nativePdf(pages)
+  writeFileSync(pdf, bytes)
+  const layout = Object.fromEntries(pages.map((_, i) => [i + 1, ['Independent layout text']]))
+  const { gen, sourceSha256, digest } = incompleteLayout
+    ? buildRealRunDir(runDir, bytes, false)
+    : buildMultiPageRunDir(runDir, layout, 'synthetic.pdf', bytes)
+  const incompletePages = incompleteLayout ? [1] : []
+  const source = {
+    id: randomUUID(), documentId: randomUUID(), projectId: randomUUID(), sha256: sourceSha256,
+    name: 'synthetic.pdf', generation: gen, digest, info: { incompletePages }, runDir, pdf,
+  }
+  const target = {
+    id: randomUUID(), provider,
+    model: provider === 'codex-cli' ? 'requested' : provider === 'claude-code' ? 'sonnet' : 'fields',
+    baseUrl: provider === 'codex-cli' ? 'codex://local' : provider === 'claude-code' ? 'claude://local' : 'http://127.0.0.1:1/v1',
+    contextTokens: 32768, maxTokens: 1024, credential: 'none' as const,
+  }
+  const reasoningTarget = { ...target, model: 'reasoning', contextTokens: 24576, maxTokens: 512 }
+  const { id } = q.admit(randomUUID(), {
+    projectId: source.projectId, sourceRevisionId: source.id, schemaRevisionId: randomUUID(), selectionId: randomUUID(),
+    strategy, generation: gen, sourceSha256, sourceDigest: digest, sourceName: source.name, incompletePages,
+    model: target.model, target, ...(separateReasoning ? { reasoningTarget } : {}), replayKeyVersion: 4, startPage,
+    schema: { recordScope: strategy === 'ARTICLE' ? 'document' : 'records', recordDescription: 'Survey', schemaNodes },
+    options: buildValidatedOptions(strategy, undefined, undefined, startPage, target),
+  })
+  return { id, q, source, target, reasoningTarget }
+}
+
+test('PDF reader verifies a calculation on the Reasoning route without corrections or the Fields answer', async t => {
+  if (!existsSync(pythonExe)) return t.skip('Parsing service venv unavailable')
+  const { id, q, source, target, reasoningTarget } = pdfJob(t, [['Earlier 100'], ['Later 125']], 'ARTICLE', [
+    titleNode,
+    { id: 'change', name: 'change', type: 'number', evidencePolicy: 'derived', calculation: 'difference' },
+    { id: 'trend', name: 'trend', type: 'string', evidencePolicy: 'derived' },
+  ], { separateReasoning: true })
+  const roles: string[] = []
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const body = JSON.parse(String(init?.body))
+    const independent = body.model === 'reasoning'
+    assert.equal(body.max_tokens, independent ? 512 : 1024)
+    const [system, user] = body.messages
+    assert.equal(system.content.includes('INDEPENDENT CHECK'), independent)
+    assert.equal(system.content.includes('Guidance sample'), !independent)
+    assert.equal(system.content.includes('Synthetic previous excerpt'), !independent)
+    assert.doesNotMatch(JSON.stringify(body), /Increasing|Stale reference/)
+    assert.deepEqual(user.content.map(part => part.type), ['text', 'image_url', 'image_url'])
+    assert.match(user.content[0].text, /\[S1\] Earlier 100/)
+    assert.match(user.content[0].text, /\[S2\] Later 125/)
+    const content = JSON.stringify({
+      data: {
+        title: 'Earlier',
+        change: { left: { source: 2, quote: 'Later 125', number: '125' },
+          right: { source: 1, quote: 'Earlier 100', number: '100' }, sources: [1, 2] },
+        trend: { value: 'Increasing', sources: [1, 2] },
+      },
+      refs: [['title', 1, 1, 1]], more: false, cursor: null,
+    })
+    return Response.json({ choices: [{ message: { content }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 300, completion_tokens: 50 } })
+  })
+  await start(q, q.claim()!, source, async role => {
+    roles.push(role!)
+    const dest = role === 'reasoning' ? reasoningTarget : target
+    return (req, signal) => complete({ ...dest, providerId: dest.provider, id: dest.model }, req, signal)
+  }, spawnRealReader(), validator(source, q), {
+    loadGuidance: async () => roles.length
+      ? [correction('new', 'Stale reference'), correction('foreign', 'Unrelated', { ...titleNode, id: 'other' })]
+      : [correction('initial', 'Guidance sample')],
+  }).finished
+  assert.equal(q.get(id).state, 'complete', q.get(id).error ?? undefined)
+  assert.deepEqual(roles, ['fields', 'reasoning'])
+  const { answers, snapshot } = q.latest(id)!
+  assert.deepEqual(snapshot.records, [{ title: 'Earlier', change: 25, trend: 'Increasing' }])
+  const check = Object.values(answers).find(answer => answer.stage === 'vision:verification')!
+  assert.deepEqual(check.request?.examples, [])
+  assert.deepEqual(check.request?.omissions, [{ id: 'new', reason: 'stage' }, { id: 'foreign', reason: 'stage' }])
+  assert.equal(check.request?.budget?.reserve, 512)
+  assert.equal(check.request?.budget?.context, 24576)
+  assert.doesNotMatch(JSON.stringify(check.request), /Guidance sample|Synthetic previous excerpt|Stale reference/)
+  for (const field of ['change', 'trend']) {
+    const value = snapshot.values.find(item => item.fieldId === field)!
+    assert.deepEqual(value.evidence.map(link => link.producer.page), [1, 2])
+    assert.ok(value.evidence.every(link => link.producer.support === 'supporting' && link.producer.boxes_pt.length))
+  }
+})
+
+test('PDF reader starts near the requested page, refreshes guidance for continuation and merges in page order', async t => {
+  if (!existsSync(pythonExe)) return t.skip('Parsing service venv unavailable')
+  const { id, q, source } = pdfJob(t, [
+    ['Title First'], ['Page two'], ['Page three'], ['Page four'], ['Title Last', 'Title End'],
+  ], 'CATALOG', [titleNode], { startPage: 5 })
+  const calls: string[] = []
+  const run = () => start(q, q.claim()!, source, async () => async req => {
+    const n = calls.length
+    calls.push(req.stage)
+    const page = n < 2 ? 5 : 1
+    const line = n === 1 ? 2 : 1
+    assert.deepEqual(req.imageRefs!.map(ref => ref.page), n < 2 ? [5] : [1, 2, 3, 4])
+    assert.equal(req.system.includes('Initial example'), n === 0)
+    assert.equal(req.system.includes('Follow-up example'), n === 1)
+    const data = { records: [{ title: ['Last', 'End', 'First'][n] }] }
+    return { text: JSON.stringify({ data, refs: [['records[0].title', page, line, line]],
+      more: n === 0, cursor: n === 0 ? 'next row' : null, continues_prev: false }), inputTokens: 200, outputTokens: 35 }
+  }, spawnRealReader(), validator(source, q), {
+    loadGuidance: async () => calls.length < 2
+      ? [correction('sample', calls.length ? 'Follow-up example' : 'Initial example')] : [],
+  }).finished
+  await run()
+  assert.equal(q.get(id).state, 'complete', q.get(id).error ?? undefined)
+  assert.deepEqual(calls, ['vision:extract', 'vision:continue', 'vision:extract'])
+  const { snapshot, answers } = q.latest(id)!
+  assert.deepEqual(snapshot.records, [{ title: 'First' }, { title: 'Last' }, { title: 'End' }])
+  const continued = Object.values(answers).find(answer => answer.stage === 'vision:continue')!
+  assert.equal(continued.request?.examples[0].value, 'Follow-up example')
+  const current = q.get(id)
+  const staged = q.stageSelection(id, current.controlVersion, { ...current.inputs, selectionId: randomUUID(), startPage: 1 })
+  const adopted = q.adoptSelection(id, staged.controlVersion, staged.selectionId, [])
+  q.durableCommand(id, { id: randomUUID(), expectedVersion: adopted.controlVersion, action: 'resume' })
+  await run()
+  assert.equal(q.get(id).state, 'complete', q.get(id).error ?? undefined)
+  assert.equal(calls.length, 3)
+  assert.deepEqual(q.latest(id)!.snapshot.records, snapshot.records)
+})
+
+test('PDF Catalog keeps the identity and ordinal of a prefix row when Change inputs moves its citation', async t => {
+  if (!existsSync(pythonExe)) return t.skip('Parsing service venv unavailable')
+  const { id, q, source, target } = pdfJob(t, [
+    ['Identifier A', 'Repeated A'], ['Page two'], ['Page three'], ['Page four'], ['Identifier B'],
+  ], 'CATALOG', [{ id: 'code', name: 'code', type: 'string', recordIdentity: true }])
+  const windows: number[][] = []
+  const run = () => start(q, q.claim()!, source, async () => async req => {
+    const pages = req.imageRefs!.map(ref => ref.page)
+    windows.push(pages)
+    if (windows.length === 1) q.command(id, 'PAUSE')
+    const page = pages[0]!
+    const line = windows.length === 2 ? 2 : 1
+    return { text: JSON.stringify({ data: { records: [{ code: page === 1 ? 'A' : 'B' }] },
+      refs: [['records[0].code', page, line, line]], more: false, cursor: null, continues_prev: false }),
+      inputTokens: 180, outputTokens: 28 }
+  }, spawnRealReader(), validator(source, q)).finished
+  await run()
+  const paused = q.get(id)
+  assert.equal(paused.state, 'paused', paused.error ?? undefined)
+  const prefix = q.latest(id)!.snapshot
+  assert.deepEqual(prefix.records, [{ code: 'A' }])
+  assert.deepEqual(prefix.recordScopes, { 0: { page: 1, line: 1, row: 0 } })
+  assert.equal(prefix.coverage.processingComplete, false)
+  const model = 'updated-fields'
+  const staged = q.stageSelection(id, paused.controlVersion, {
+    ...paused.inputs, selectionId: randomUUID(), model, target: { ...target, model },
+  })
+  const adopted = q.adoptSelection(id, staged.controlVersion, staged.selectionId, [])
+  q.durableCommand(id, { id: randomUUID(), expectedVersion: adopted.controlVersion, action: 'resume' })
+  await run()
+  assert.equal(q.get(id).state, 'complete', q.get(id).error ?? undefined)
+  assert.deepEqual(windows, [[1, 2, 3, 4], [1, 2, 3, 4], [5]])
+  const final = q.latest(id)!.snapshot
+  assert.deepEqual(final.records, [{ code: 'A' }, { code: 'B' }])
+  assert.deepEqual(final.recordScopes, { ...prefix.recordScopes, 1: { page: 5, line: 1, row: 0 } })
+  assert.equal(final.values.find(v => v.modelValue === 'A')!.id, prefix.values[0]!.id)
+  assert.deepEqual(q.latest(id, paused.version)!.snapshot, prefix)
+})
+
+test('PDF cuts replay across Reasoning changes on both sides of an explicit reprocessing boundary', async t => {
+  if (!existsSync(pythonExe)) return t.skip('Parsing service venv unavailable')
+  const { id, q, source, reasoningTarget } = pdfJob(t, [
+    ['Title First', 'Title Second'], ['Title Last'],
+  ], 'CATALOG', [titleNode])
+  const calls: string[] = []
+  const partial = '{"data":{"records":[{"title":"First"}]},"refs":[["records[0].title",1,1,1]],"cursor":"next","more":'
+  const run = () => start(q, q.claim()!, source, async () => async req => {
+    const pages = req.imageRefs!.map(ref => ref.page)
+    calls.push(req.stage + '/' + pages.join(','))
+    const usage = { inputTokens: 150, outputTokens: 35 }
+    if (pages.length > 1) return { ...usage, finish: 'length', text: '{"data":{"discarded fragment' }
+    if (req.stage === 'vision:extract' && pages[0] === 1) {
+      q.command(id, 'PAUSE')
+      return { ...usage, finish: 'length', text: partial }
+    }
+    const line = pages[0] === 1 ? 2 : 1
+    const data = { records: [{ title: pages[0] === 1 ? 'Second' : 'Last' }] }
+    return { ...usage, text: JSON.stringify({ data, refs: [['records[0].title', pages[0], line, line]],
+      more: false, cursor: null, continues_prev: false }) }
+  }, spawnRealReader(), validator(source, q)).finished
+  for (const reprocess of [false, true]) {
+    if (reprocess) {
+      const current = q.get(id)
+      const staged = q.stageSelection(id, current.controlVersion, { ...current.inputs, selectionId: randomUUID() })
+      const adopted = q.adoptSelection(id, staged.controlVersion, staged.selectionId, [q.latest(id)!.snapshot.values[0]!.id])
+      q.durableCommand(id, { id: randomUUID(), expectedVersion: adopted.controlVersion, action: 'resume' })
+    }
+    await run()
+    const paused = q.get(id)
+    assert.equal(paused.state, 'paused', paused.error ?? undefined)
+    assert.deepEqual(calls.splice(0), ['vision:extract/1,2', 'vision:extract/1'])
+    const checkpoint = q.latest(id)!
+    assert.doesNotMatch(JSON.stringify(checkpoint), /discarded fragment/)
+    const cuts = Object.values(checkpoint.answers)
+    assert.equal(cuts.length, 2)
+    assert.ok(cuts.every(item => item.finish === 'length'))
+    assert.equal(cuts.find(item => item.request?.imageRefs?.length === 2)!.text, '')
+    assert.equal(cuts.find(item => item.request?.imageRefs?.length === 1)!.text, partial)
+    q.resume(id, { ...paused.inputs, selectionId: randomUUID(),
+      reasoningTarget: { ...reasoningTarget, model: reprocess ? 'another-reasoner' : 'reasoner' } })
+    await run()
+    assert.equal(q.get(id).state, 'complete', q.get(id).error ?? undefined)
+    assert.deepEqual(calls.splice(0), ['vision:continue/1', 'vision:extract/2'])
+    assert.deepEqual(q.latest(id)!.snapshot.records, [{ title: 'First' }, { title: 'Second' }, { title: 'Last' }])
+  }
+})
+
+test('PDF Retry asks again for an unusable one-page cut without repeating the paid split', async t => {
+  if (!existsSync(pythonExe)) return t.skip('Parsing service venv unavailable')
+  const { id, q, source, target } = pdfJob(t, [['Title First'], ['Title Second']], 'CATALOG', [titleNode])
+  const calls: number[][] = []
+  t.mock.method(globalThis, 'fetch', async () => {
+    const pages = calls.at(-1)!
+    const data = { records: [{ title: pages[0] === 1 ? 'First' : 'Second' }] }
+    const cut = ['', '{"data":{"records":[{"title":"unusable'][calls.length - 1]
+    const content = cut ?? JSON.stringify({ data, refs: [['records[0].title', pages[0], 1, 1]],
+      more: false, cursor: null, continues_prev: false })
+    return Response.json({ choices: [{ message: { content }, finish_reason: cut === undefined ? 'stop' : 'length' }],
+      usage: { prompt_tokens: 150, completion_tokens: 35 } })
+  })
+  const run = () => start(q, q.claim()!, source, async () => async (req, signal) => {
+    calls.push(req.imageRefs!.map(ref => ref.page))
+    return complete({ ...target, providerId: target.provider, id: target.model }, req, signal)
+  }, spawnRealReader(), validator(source, q)).finished
+  await run()
+  const failed = q.get(id)
+  assert.equal(failed.state, 'failed')
+  assert.equal(failed.error, 'invalid_answer')
+  assert.deepEqual(calls, [[1, 2], [1]])
+  assert.equal(Object.keys(q.latest(id)!.answers).length, 1)
+  assert.doesNotMatch(JSON.stringify(q.latest(id)), /unusable/)
+  q.durableCommand(id, { id: randomUUID(), expectedVersion: failed.controlVersion, action: 'retry' }, { clearUnknown: true })
+  await run()
+  assert.equal(q.get(id).state, 'complete', q.get(id).error ?? undefined)
+  assert.deepEqual(calls, [[1, 2], [1], [1], [2]])
+  assert.deepEqual(q.latest(id)!.snapshot.records, [{ title: 'First' }, { title: 'Second' }])
+})
+
+test('PDF reader checkpoints a paid window before a guidance refresh failure and retries only the continuation', async t => {
+  if (!existsSync(pythonExe)) return t.skip('Parsing service venv unavailable')
+  const { id, q, source } = pdfJob(t, [['Title First', 'Title Last']], 'CATALOG', [titleNode])
+  const stages: string[] = []
+  const run = () => start(q, q.claim()!, source, async () => async req => {
+    stages.push(req.stage)
+    const first = req.stage === 'vision:extract'
+    assert.equal(req.system.includes('Original example'), first)
+    const line = first ? 1 : 2
+    return {
+      text: JSON.stringify({ data: { records: [{ title: first ? 'First' : 'Last' }] },
+        refs: [['records[0].title', 1, line, line]], more: first, cursor: first ? 'next row' : null,
+        continues_prev: false }),
+      inputTokens: 180, outputTokens: 30,
+    }
+  }, spawnRealReader(), validator(source, q), {
+    loadGuidance: async () => {
+      if (stages.length === 0) return [correction('old', 'Original example')]
+      if (q.get(id).version === 0) throw Error('keyring_unavailable')
+      return []
+    },
+  }).finished
+  await run()
+  assert.equal(q.get(id).error, 'keyring_unavailable')
+  assert.deepEqual(stages, ['vision:extract'])
+  const prefix = q.latest(id)!.snapshot
+  assert.deepEqual(prefix.records, [{ title: 'First' }])
+  assert.equal(prefix.coverage.processingComplete, false)
+  assert.deepEqual(prefix.coverage.incompletePages, [1])
+  assert.equal(prefix.values[0]?.evidence[0].producer.kind, 'box')
+  assert.equal(Object.keys(q.latest(id)!.answers).length, 1)
+  assert.deepEqual(q.unknown(id), [])
+  q.resume(id)
+  await run()
+  assert.equal(q.get(id).state, 'complete', q.get(id).error ?? undefined)
+  assert.deepEqual(stages, ['vision:extract', 'vision:continue'])
+  assert.equal(q.latest(id)!.snapshot.values[0]!.id, prefix.values[0]!.id)
+  assert.deepEqual(q.latest(id)!.snapshot.records, [{ title: 'First' }, { title: 'Last' }])
+})
 
 test('E2E: live SSE partial fields use the real reader, stay out of SQLite and yield to the verified snapshot', async t => {
   if (!existsSync(pythonExe)) return t.skip('Parsing service venv unavailable')
@@ -202,7 +649,7 @@ test('E2E: live SSE partial fields use the real reader, stay out of SQLite and y
     model: target.model, target, replayKeyVersion: 3,
     schema: { recordScope: 'document', recordDescription: 'Article',
       schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }] },
-    options: buildValidatedOptions('ARTICLE', undefined, undefined, null, target),
+    options: { strategy: 'article', article: REFERENCE_ARTICLE },
   }).id
   db.exec(libraryTables)
   new Reviews(q)
@@ -283,7 +730,7 @@ test('E2E: vLLM counts the actual Article prompt, pins its template on pause, an
     model: target.model, target, replayKeyVersion: 3,
     schema: { recordScope: 'document', recordDescription: 'Article',
       schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }] },
-    options: buildValidatedOptions('ARTICLE', undefined, undefined, null, target),
+    options: { strategy: 'article', article: REFERENCE_ARTICLE },
   }).id
   const run = async (id: string, pause = false) => {
     const worker = start(q, q.claim()!, source, async () => async (request, signal) => {
@@ -528,9 +975,9 @@ test('E2E: real Node worker.ts <-> real Python reader.py round-trip with replayK
   assert.equal(JSON.stringify(req2).includes('Title: Atlante'), false, 'bulky sourceContext must be stripped from checkpoint request')
 })
 
-function buildMultiPageRunDir(dir: string, pagesTexts: Record<number, string[]>, sourceName: string) {
+function buildMultiPageRunDir(dir: string, pagesTexts: Record<number, string[]>, sourceName: string, pdfBytes?: Buffer) {
   const gen = '20261218T090000.000000Z-e2edual1'
-  const sourceSha256 = sha256(Buffer.from(`%PDF-1.6\n${sourceName}\n%%EOF`))
+  const sourceSha256 = sha256(pdfBytes ?? Buffer.from(`%PDF-1.6\n${sourceName}\n%%EOF`))
   const pagesDir = join(dir, 'result', 'pages')
   mkdirSync(pagesDir, { recursive: true })
   const hashes: Record<string, string> = {}
@@ -1038,7 +1485,7 @@ test('E2E: real dual-role (fields + reasoning) Node worker.ts + transport.ts com
       recordDescription: 'Article',
       schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }],
     },
-    options: buildValidatedOptions('ARTICLE', undefined, { article: { grounding_overflow: 'windows' } }, null, artFieldsTarget),
+    options: { strategy: 'article', article: REFERENCE_ARTICLE },
   })
   assert.partialDeepStrictEqual(artJob.inputs.options, { article: { row_blocks: 'auto' } })
   const artClaimed = q.claim()!
@@ -1105,7 +1552,7 @@ test('E2E: Article drains concurrent HTTP windows on pause and resumes without r
       recordScope: 'document', recordDescription: 'Article',
       schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }],
     },
-    options: buildValidatedOptions('ARTICLE', undefined, undefined, null, target),
+    options: { strategy: 'article', article: REFERENCE_ARTICLE },
   })
   const requests: string[] = []
   const run = (pause: boolean) => {

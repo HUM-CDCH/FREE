@@ -22,6 +22,11 @@ Difference means left minus right; ratio means left divided by right. Return nul
 
 def select(reply, ids, tools):
     """Match both operands against canonical text, including boundaries outside each submitted quote."""
+    return select_from_passages(reply, ids, tools.passages)
+
+
+def select_from_passages(reply, ids, passages):
+    """The same exact boundary checks apply to canonical blocks and numbered PDF lines."""
     operands, quotes = [], []
     for side in ("left", "right"):
         part = reply.get(side)
@@ -34,7 +39,7 @@ def select(reply, ids, tools):
             raise ValueError("ambiguous decimal or thousands separator")
         if not isinstance(quote, str) or not quote:
             raise ValueError("operand needs a printed quote")
-        passage = tools.passages[part["source"] - 1]
+        passage = passages[part["source"] - 1]
         offset = boundary(passage.text, quote, None, 0)
         start = offset + boundary(quote, number, None, 0)
         end = start + len(number)

@@ -19,21 +19,11 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import requests
 
-_ORIG_REQUESTS_POST = requests.post
-_THREAD_LOCAL = threading.local()
-
-
-def _session_post(url: str, *, json: dict, timeout: float, **kwargs):
-    if requests.post is not _ORIG_REQUESTS_POST:
-        return requests.post(url, json=json, timeout=timeout, **kwargs)
-    session = getattr(_THREAD_LOCAL, "session", None)
-    if session is None:
-        session = requests.Session()
-        _THREAD_LOCAL.session = session
-    return session.post(url, json=json, timeout=timeout, **kwargs)
-
+from kei_exp.provider_http import post, require_success
 if TYPE_CHECKING:
     from kei_exp.kie.extract.models import Router
+
+_THREAD_LOCAL = threading.local()
 
 SOURCE = "vllm:/tokenize"
 # Counts already made within one durable extraction attempt (`counting`). A durable planning round replays every earlier
@@ -224,13 +214,9 @@ class TokenCounter:
 
     def _post(self, body: dict) -> dict:
         headers = getattr(self._chat, "headers", None)
-        if self._http is requests and requests.post is _ORIG_REQUESTS_POST:
-            response = _session_post(f"{self._base}/tokenize", json=body, timeout=60,
-                                     **({"headers": headers} if headers else {}))
-        else:
-            response = self._http.post(f"{self._base}/tokenize", json=body, timeout=60,
-                                       **({"headers": headers} if headers else {}))
-        response.raise_for_status()
+        response = post(f"{self._base}/tokenize", json=body, timeout=60, pool=_THREAD_LOCAL, http=self._http,
+                        **({"headers": headers} if headers else {}))
+        require_success(response)
         return response.json()
 
 

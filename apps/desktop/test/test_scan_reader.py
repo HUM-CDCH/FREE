@@ -1,42 +1,38 @@
 """Only locate text already captured by Desktop OCR, never reinterpret a reading."""
 from collections import OrderedDict
 from copy import deepcopy
-import hashlib
-from io import BytesIO
-import os
-from pathlib import Path
-import subprocess
-import sys
-import tempfile
-import zipfile
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from kei_exp.kie.extract import desktop_tesseract, scan_mark
+from kei_exp.kie import local_ocr
+from kei_exp.kie.extract import scan_mark
 from kei_exp.kie.extract.value_mark import SCALE
 from test_reader import _load_reader, _make_fixture, _reply_ok
 
 
 def scanned_page(tmp_path):
-    """Image-only PDF at the original page size and a word-position TSV in crop pixels."""
+    """Image-only PDF at the original page size and RapidOCR words in padded crop pixels."""
     text = "Title Atlante printed in Rome"
     image = Image.new("L", (595 * SCALE, 842 * SCALE), 255)
     draw = ImageDraw.Draw(image)
     font = ImageFont.load_default(size=24)
     x, y = 80 * SCALE, 66 * SCALE
     offset = scan_mark.MARGIN_PX + scan_mark.PAD_PX
-    words = ["header"]
-    for index, word in enumerate(text.split()):
+    words = []
+    for word in text.split():
         draw.text((x, y), word, fill=0, font=font)
         left, top, right, bottom = draw.textbbox((x, y), word, font=font)
-        words.append("\t".join(map(str, (5, 1, 1, 1, 1, index, left - 72 * SCALE + offset,
-                                           top - 64 * SCALE + offset, right - left, bottom - top, 90, word))))
+        box = (left - 72 * SCALE + offset, top - 64 * SCALE + offset,
+               right - 72 * SCALE + offset, bottom - 64 * SCALE + offset)
+        words.append(local_ocr.Word(word, box, (0,)))
         x = right + 12
     pdf = tmp_path / "source.pdf"
     image.save(pdf, "PDF", resolution=72.0 * SCALE)
     inputs = _make_fixture(tmp_path, [text], pdf_bytes=pdf.read_bytes())
-    return pdf, inputs, "\n".join(words).encode()
+    return pdf, inputs, words
 
 
 def read_scan(reader, inputs, tmp_path, pdf):
@@ -53,24 +49,10 @@ def read_scan(reader, inputs, tmp_path, pdf):
 
 def test_desktop_places_an_ocr_reading_on_a_scan_without_changing_evidence_or_replay(tmp_path, monkeypatch):
     reader = _load_reader()
-    pdf, inputs, tsv = scanned_page(tmp_path)
-    calls = []
-
-    class LocalReader:
-        data = tmp_path / "tessdata"
-        result = tsv
-
-        def run(self, args, seconds, image):
-            assert args[:2] == ["stdin", "stdout"]
-            assert args[args.index("-l") + 1] == scan_mark.LANGUAGES
-            assert args[args.index("--tessdata-dir") + 1] == str(self.data)
-            assert seconds == scan_mark.SECONDS
-            with Image.open(BytesIO(image)) as crop:
-                calls.append(crop.size)
-            return self.result
-
-    local = LocalReader()
-    monkeypatch.setattr(desktop_tesseract, "installed", lambda _: local)
+    pdf, inputs, words = scanned_page(tmp_path)
+    read_words = Mock(return_value=words)
+    monkeypatch.setattr(local_ocr, "available", lambda *, desktop: desktop)
+    monkeypatch.setattr(local_ocr, "read_words", read_words)
     monkeypatch.setattr(scan_mark, "_READINGS", OrderedDict())
     monkeypatch.setenv("FREE_DESKTOP", "1")
     monkeypatch.setenv("FREE_SCAN_MARKS", "1")
@@ -82,89 +64,50 @@ def test_desktop_places_an_ocr_reading_on_a_scan_without_changing_evidence_or_re
     left, top, right, bottom = mark["bbox_pt"]
     assert left < box[0] < box[2] < right and top <= box[1] < box[3] <= bottom
     border = 2 * (scan_mark.MARGIN_PX + scan_mark.PAD_PX)
-    assert calls == [((right - left) * SCALE + border, (bottom - top) * SCALE + border)]
-    assert reader.step(inputs, tmp_path, answers, pdf, place_cache=cache)["snapshot"] == state["snapshot"]
-    assert len(calls) == 1
+    read_words.assert_called_once()
+    assert read_words.call_args.kwargs == {"desktop": True, "seconds": scan_mark.SECONDS}
+    image, = read_words.call_args.args
+    assert image.shape == ((bottom - top) * SCALE + border, (right - left) * SCALE + border)
+    scan_mark._READINGS.clear()
+    replay = reader.step(inputs, tmp_path, answers, pdf, place_cache=cache)
+    assert not replay["pending"] and replay["snapshot"] == state["snapshot"]
+    read_words.assert_called_once()
 
     # A conflicting second reading loses only the display geometry. The
     # canonical passage, original value, evidence IDs and paid calls survive.
-    scan_mark._READINGS.clear()
-    local.result = tsv.replace(b"Atlante", b"Archive")
-    fallback = reader.step(inputs, tmp_path, answers, pdf)
     expected = deepcopy(state["snapshot"])
     del expected["values"][0]["evidence"][0]["producer"]["value_boxes_pt"]
-    assert not fallback["pending"] and fallback["snapshot"] == expected
-    monkeypatch.setattr(desktop_tesseract, "installed", lambda _: None)
-    scan_mark._READINGS.clear()
-    assert reader.step(inputs, tmp_path, answers, pdf)["snapshot"] == expected
+    conflict = [word._replace(text="Archive") if word.text == "Atlante" else word for word in words]
+    for result in (conflict, [], None):
+        scan_mark._READINGS.clear()
+        read_words.return_value = result
+        fallback = reader.step(inputs, tmp_path, answers, pdf)
+        assert not fallback["pending"] and fallback["snapshot"] == expected
+    assert read_words.call_count == 4
 
 
-@pytest.mark.skipif(sys.version_info[:2] != (3, 13), reason="Desktop ships Python 3.13")
-def test_wizard_tesseract_only_uses_verified_files_in_an_isolated_child(tmp_path, monkeypatch):
-    folder = tmp_path / "download"
-    folder.mkdir()
-    (tmp_path / "temp").mkdir()
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "temp"))
-    monkeypatch.setattr(desktop_tesseract, "_COPY", None)
-    monkeypatch.setattr(desktop_tesseract, "_HELD", {})
+def test_desktop_keeps_the_block_when_scan_marks_are_not_authorized(tmp_path, monkeypatch):
     monkeypatch.setenv("FREE_DESKTOP", "1")
+    monkeypatch.setenv("FREE_RAPIDOCR_DIR", str(tmp_path / "missing"))
+    monkeypatch.setattr(local_ocr, "read_words", lambda *args, **kwargs: pytest.fail("unexpected OCR"))
+    pdf, inputs, _ = scanned_page(tmp_path)
+    reader = _load_reader()
+    monkeypatch.delenv("FREE_SCAN_MARKS", raising=False)
+    state, answers, _ = read_scan(reader, inputs, tmp_path, pdf)
+    value, = state["snapshot"]["values"]
+    assert value["modelValue"] == "Atlante" and value["grounding"] == "grounded"
+    mark = value["evidence"][0]["producer"]
+    assert mark["bbox_pt"] == [72, 64, 500, 80] and "value_boxes_pt" not in mark
     monkeypatch.setenv("FREE_SCAN_MARKS", "1")
-    monkeypatch.setenv("FREE_TESSERACT_DIR", str(folder))
-    monkeypatch.setattr(desktop_tesseract, "_installations", lambda: [])
-    archive = BytesIO()
-    with zipfile.ZipFile(archive, "w") as data:
-        data.writestr("tesserocr/__init__.py", b"# test")
-    wheel = archive.getvalue()
-    monkeypatch.setitem(desktop_tesseract._MANIFEST["wheels"], sys.platform, {
-        "name": "test.whl", "size": len(wheel), "sha256": hashlib.sha256(wheel).hexdigest(),
-    })
-    for name in desktop_tesseract.TRAINED_DATA:
-        weight = name.encode()
-        (folder / f"{name}.traineddata").write_bytes(weight)
-        monkeypatch.setitem(desktop_tesseract.TRAINED_DATA, name, (len(weight), hashlib.sha256(weight).hexdigest()))
-    assert not scan_mark.available(desktop=True)
-    (folder / "test.whl").write_bytes(wheel)
-    assert scan_mark.available(desktop=True)
-    calls = []
-
-    def run(command, **kwargs):
-        private = Path(kwargs["cwd"])
-        calls.append(private)
-        assert private != folder and (private / "tesserocr/__init__.py").read_bytes() == b"# test"
-        assert (private / "dan.traineddata").read_bytes() == b"dan"
-        assert command[:4] == [sys.executable, "-I", "-B", "-c"]
-        assert command[-2:] == [scan_mark.LANGUAGES, str(72 * SCALE)]
-        assert "PATH" not in kwargs["env"] and not kwargs["shell"]
-        assert kwargs["input"] == b"crop" and kwargs["timeout"] == scan_mark.SECONDS
-        return subprocess.CompletedProcess(command, 0, stdout=b"level\n")
-
-    monkeypatch.setattr(subprocess, "run", run)
-    try:
-        reader = desktop_tesseract.installed(scan_mark.LANGUAGES)
-        assert reader.run(["--dpi", str(72 * SCALE)], scan_mark.SECONDS, b"crop") == b"level\n"
-        # The private copy is the process's: it outlives the child and goes at exit.
-        assert len(calls) == 1 and calls[0].is_relative_to(tmp_path / "temp") and calls[0].exists()
-        for name in ("test.whl", "eng.traineddata"):
-            path = folder / name
-            original = path.read_bytes()
-            stamp = path.stat().st_mtime_ns + 10**9  # a later write, also on a coarse clock
-            path.write_bytes(b"X" + original[1:])
-            os.utime(path, ns=(stamp, stamp))
-            assert not scan_mark.available(desktop=True)
-            path.write_bytes(original)
-        (folder / "extra.py").touch()
-        assert not scan_mark.available(desktop=True)
-        assert len(calls) == 1
-    finally:
-        desktop_tesseract._remove_copies()
-    assert not calls[0].exists()
+    replay = reader.step(inputs, tmp_path, answers, pdf)
+    assert not replay["pending"] and replay["snapshot"] == state["snapshot"]
 
 
-def test_desktop_reads_a_real_scan_with_installed_tesseract(tmp_path, monkeypatch):
+def test_desktop_reads_a_real_scan_with_verified_rapidocr(tmp_path, monkeypatch):
     monkeypatch.setenv("FREE_DESKTOP", "1")
     monkeypatch.setenv("FREE_SCAN_MARKS", "1")
     if not scan_mark.available(desktop=True):
-        pytest.skip("No verified Desktop or system Tesseract 5 with the four language models")
+        pytest.skip("No verified Desktop RapidOCR model package")
     monkeypatch.setattr(scan_mark, "_READINGS", OrderedDict())
     pdf, inputs, _ = scanned_page(tmp_path)
     reader = _load_reader()
@@ -174,12 +117,17 @@ def test_desktop_reads_a_real_scan_with_installed_tesseract(tmp_path, monkeypatc
     mark = value["evidence"][0]["producer"]
     assert mark["bbox_pt"] == [72, 64, 500, 80]
     box, = mark["value_boxes_pt"]
-    assert box == pytest.approx([100, 68, 126, 74], abs=2)
+    # The word occupies x=100..126 pt on a line whose glyphs span y=68.33..74 pt.
+    # RapidOCR can include leading above and below the ink within the block.
+    assert box[::2] == pytest.approx([100, 126], abs=2)
+    assert 64 <= box[1] <= 68.33 and 74 <= box[3] <= 80
     # A subsequent session with scan positioning disabled cannot reuse a cached crop reading.
     monkeypatch.delenv("FREE_SCAN_MARKS")
     assert scan_mark._READINGS
     fallback = reader.step(inputs, tmp_path, answers, pdf)
-    assert "value_boxes_pt" not in fallback["snapshot"]["values"][0]["evidence"][0]["producer"]
+    expected = deepcopy(state["snapshot"])
+    del expected["values"][0]["evidence"][0]["producer"]["value_boxes_pt"]
+    assert not fallback["pending"] and fallback["snapshot"] == expected
 
 
 def test_publication_does_not_negatively_cache_scan_out_of_time(tmp_path, monkeypatch):
@@ -192,12 +140,13 @@ def test_publication_does_not_negatively_cache_scan_out_of_time(tmp_path, monkey
     pdf, inputs, _ = scanned_page(tmp_path)
     ev = project(tmp_path, load_result(tmp_path / "result"))
     pub = reader.Publication(inputs, pdf=pdf, passages=ev.passages, place_cache={})
-    calls = 0
+    starts = iter([10.0, 100.0])
+    monkeypatch.setattr(reader, "time", SimpleNamespace(monotonic=lambda: next(starts)))
+    deadlines = []
 
     def fake_place_links(links, passages, pdf_path, *, desktop_deadline=None):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
+        deadlines.append(desktop_deadline)
+        if len(deadlines) == 1:
             return Counter({"scan: out of time": 1})
         for link in links:
             link["value_boxes_pt"] = [[100.0, 68.0, 126.0, 74.0]]
@@ -213,7 +162,7 @@ def test_publication_does_not_negatively_cache_scan_out_of_time(tmp_path, monkey
     pub.scan_deadline = None
     second_val = {"evidence": [{"producer": {"kind": "spans", "page": 1, "passageId": "p1", "spans": [[0, 7]], "bbox_pt": [72, 64, 500, 80]}}]}
     pub._place_unplaced([second_val])
-    assert calls == 2
+    assert deadlines == [55.0, 145.0]
     assert second_val["evidence"][0]["producer"]["value_boxes_pt"] == [[100.0, 68.0, 126.0, 74.0]]
     assert len(pub.place_cache) == 1
 

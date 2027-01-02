@@ -8,12 +8,14 @@ its own restricted role). Keep the API and worker separate. Root Compose owns
 deployment and model processes; Studio is the only web UI.
 
 Preserve canonical page/manifest hashes, immutable parse generations and source
-evidence identities. Extraction reads canonical results only; debug artifacts are
-diagnostics. The one exception is a value mark: the linker reads the run's own
-`input.pdf` to place a printing canonical text already located, and for nothing
-else (ADR 0031, `kie/extract/value_mark.py`; on a scan, `scan_mark.py` has
-Tesseract read the block's crop of the page image for where its words print,
-never for their text). Keep database-backed and
+evidence identities. New Extractions read the pinned PDF through
+`kei_exp.kie.vision` (ADR 0050). Keep the line index untrusted and render
+images only in memory. Use PDFium and the existing ink checks with verified
+offline RapidOCR weights. The service includes the models. Desktop needs
+explicit consent to download them and verifies the archive before each use.
+Historical text readers consume canonical results and may use their own
+PDF for word placement (ADR 0031). Debug artifacts are diagnostics.
+Keep database-backed and
 model-backed tests out of the fast test command. Test databases must pass the
 explicit disposable-target guard before connecting. A change to a workflow's
 steps goes behind `DBOS.patch()`
@@ -21,4 +23,4 @@ steps goes behind `DBOS.patch()`
 
 Durable planning runs on one thread. Each call replays its saved reply or is
 captured and raises `NeedsCall`. The workflow runs captured calls in parallel.
-Catalog discovery plans a bounded frontier of windows awaiting replies.
+Plan independent PDF windows within the per-role limit. Merge them in source order.

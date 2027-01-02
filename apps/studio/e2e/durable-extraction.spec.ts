@@ -156,7 +156,7 @@ test('every durable API rejects unauthenticated and foreign owners, wrong origin
     const reads=[root,`${root}/source`,`${root}/history`,`${root}/values`,`${root}/values/title`,feedback,`${feedback}?target=${id}`]
     const writes:[string,object][]=[
       [`${root}/control`,{id:randomUUID(),expectedVersion:state.controlVersion,action:'pause'}],
-      [`${root}/selection`,{expectedVersion:state.controlVersion,schemaRevisionId,method:{models:null,settings:{article: REFERENCE_ARTICLE}}}],
+      [`${root}/selection`,{expectedVersion:state.controlVersion,schemaRevisionId,method:{models:null,settings:activeSettings({},'ARTICLE')}}],
       [`${root}/adopt`,{expectedVersion:state.controlVersion,selectionId:state.selection.id,reprocessValueIds:[]}],
       [`${root}/values/title`,{expectedRevision:0,snapshotVersion:1,action:'EDITED',value:'Refused write',included:true,evidence:[]}],
       [`${root}/finalize`,{snapshotVersion:1,feedbackVersion:0}],

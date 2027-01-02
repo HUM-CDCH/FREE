@@ -10,9 +10,7 @@ import {
 const id = (digit: string) =>
   `${digit.repeat(8)}-${digit.repeat(4)}-4${digit.repeat(3)}-8${digit.repeat(3)}-${digit.repeat(12)}`
 
-/** The saved method a start view submits when the account keeps every service default, per settings slot. */
-const ARTICLE_DEFAULTS = { models: null, settings: { article: REFERENCE_ARTICLE } } as const
-const CATALOG_DEFAULTS = { models: null, settings: { unified: { defaults: 12 } } } as const
+const PDF_METHOD = { models: null, settings: { reader: 'vision-v1' } } as const
 
 const completed = {
   extractionId: id('1'),
@@ -60,7 +58,7 @@ describe('Extraction request contracts', () => {
       sourceRepresentationRevisionId: 'BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB',
       schemaRevisionId: 'CCCCCCCC-CCCC-4CCC-8CCC-CCCCCCCCCCCC',
       strategy: 'ARTICLE',
-      method: ARTICLE_DEFAULTS,
+      method: PDF_METHOD,
     })
     expect(normalized.id).toBe('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')
     expect(normalized.sourceRepresentationRevisionId)
@@ -72,7 +70,7 @@ describe('Extraction request contracts', () => {
         sourceRepresentationRevisionId: id('3'),
         schemaRevisionId: id('4'),
         strategy: 'ARTICLE',
-        method: ARTICLE_DEFAULTS,
+        method: PDF_METHOD,
         retryOfId: id('5'),
       }).success,
     ).toBe(false)
@@ -80,51 +78,33 @@ describe('Extraction request contracts', () => {
 
 })
 
-describe('Catalog request contracts', () => {
+describe('PDF reader contracts', () => {
   const fresh = { id: id('1'), sourceRepresentationRevisionId: id('3'), schemaRevisionId: id('4') }
 
-  it('Catalog accepts unified settings and refuses recipe and generic request shapes', () => {
-   expect(extractionRequestSchema.parse({ ...fresh, strategy: 'CATALOG', method: CATALOG_DEFAULTS }).method).toEqual(CATALOG_DEFAULTS)
-   for (const settings of [{ recipe: null }, { generic: null }]) expect(extractionRequestSchema.safeParse({ ...fresh, strategy: 'CATALOG', method: { models: null, settings } }).success).toBe(false)
-   expect(extractionRequestSchema.safeParse({ ...fresh, strategy: 'CATALOG', method: CATALOG_DEFAULTS, catalogRecipe: 'numbered-catalogue-de@1' }).success).toBe(false)
- })
-
-  it("requires the saved method, with only the settings of the request's strategy", () => {
-    for (const [strategy, method] of [
-      ['ARTICLE', ARTICLE_DEFAULTS],
-      ['CATALOG', CATALOG_DEFAULTS],
-    ] as const) {
-      const request = { ...fresh, strategy,  }
-      expect(extractionRequestSchema.parse({ ...request, method }).method).toEqual(method)
-      expect(extractionRequestSchema.safeParse(request).success).toBe(false)
+  it.each(['ARTICLE', 'CATALOG'])('requires the PDF reader for a new %s and accepts prior settings on reads', strategy => {
+    const request = { ...fresh, strategy }
+    expect(extractionRequestSchema.parse({ ...request, method: PDF_METHOD }).method).toEqual(PDF_METHOD)
+    expect(extractionRequestSchema.safeParse(request).success).toBe(false)
+    const historical = strategy === 'ARTICLE' ? { article: REFERENCE_ARTICLE } : { unified: { defaults: 12 } }
+    for (const requestedSettings of [historical, PDF_METHOD.settings]) {
+      expect(extractionAttemptSchema.parse({ ...completed, strategy, requestedSettings }).requestedSettings).toEqual(requestedSettings)
     }
-    expect(extractionRequestSchema.safeParse({ ...fresh, strategy: 'ARTICLE', method: CATALOG_DEFAULTS }).success).toBe(false)
-    expect(extractionRequestSchema.safeParse({
-      ...fresh, strategy: 'CATALOG', method: ARTICLE_DEFAULTS,
-    }).success).toBe(false)
+    for (const settings of [historical, { vision: true }, { reader: 'future' }, { ...PDF_METHOD.settings, ...historical }]) {
+      expect(extractionRequestSchema.safeParse({ ...request, method: { models: null, settings } }).success).toBe(false)
+    }
+    expect(extractionRequestSchema.safeParse({ ...request, method: PDF_METHOD, catalogRecipe: 'numbered-catalogue-de@1' }).success).toBe(false)
   })
-
-  it('refuses a method that breaks a rule of the method contract at the field that breaks it', () => {
-    const article = { context: 'full', grounding: 'off', grounding_overflow: 'windows' }
-    const parsed = extractionRequestSchema.safeParse({ ...fresh, strategy: 'ARTICLE', method: { models: null, settings: { article } } })
-    expect(parsed.success).toBe(false)
-    expect(parsed.error?.issues).toContainEqual(expect.objectContaining({
-      path: ['method', 'settings', 'article', 'grounding_overflow'],
-      message: 'Choose a verification method to check large claims in windows.',
-    }))
-  })
-
 })
 
 describe('Extraction Model Choice contracts', () => {
   const fresh = {
-    id: id('1'), sourceRepresentationRevisionId: id('3'), schemaRevisionId: id('4'), strategy: 'ARTICLE', method: ARTICLE_DEFAULTS,
+    id: id('1'), sourceRepresentationRevisionId: id('3'), schemaRevisionId: id('4'), strategy: 'ARTICLE', method: PDF_METHOD,
   }
 
   it('takes a model choice only inside the saved method', () => {
     expect(extractionRequestSchema.parse(fresh)).not.toHaveProperty('models')
-    expect(extractionRequestSchema.parse({ ...fresh, method: { ...ARTICLE_DEFAULTS, models: { fields: 'nuextract' } } }).method)
-      .toEqual({ models: { fields: 'nuextract' }, settings: { article: REFERENCE_ARTICLE } })
+    expect(extractionRequestSchema.parse({ ...fresh, method: { ...PDF_METHOD, models: { fields: 'instruct' } } }).method)
+      .toEqual({ models: { fields: 'instruct' }, settings: PDF_METHOD.settings })
     for (const models of [{ fields: 'nuextract', reasoning: 'instruct' }, {}, 'instruct'])
       expect(extractionRequestSchema.safeParse({ ...fresh, models }).success).toBe(false)
     expect(extractionRequestSchema.safeParse({ ...fresh, model: 'instruct' }).success).toBe(false)

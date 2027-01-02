@@ -6,9 +6,8 @@ from contextlib import nullcontext
 from copy import deepcopy
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from kei_exp.kie.extract.contexts import scalar_key
 from kei_exp.kie.extract.durable import canonical, digest
-from kei_exp.kie.extract.schema import Schema, conform, typed
+from kei_exp.kie.extract.schema import Schema, conform, identity_key, reading_key, typed
 
 
 def record_identity(source_revision: str, scope) -> str:
@@ -46,22 +45,17 @@ def plan_records(router, stage, scopes, *, partial=False, display_units=None):
         router.runtime.plan_records(stage,scopes,partial=partial,display_units=display_units)
 
 
-def _item_key(value):
-    """Compare JSON objects independent of key order and numbers by their stored decimal value."""
-    if isinstance(value, dict):
-        return frozenset((name, _item_key(item)) for name, item in value.items())
-    if isinstance(value, list):
-        return tuple(_item_key(item) for item in value)
-    return scalar_key(value)
+def _same_reading(node, a, b, pdf):
+    return reading_key(a, node) == reading_key(b, node) if pdf else a == b
 
 
 def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, reread: bool = False,
                        fresh_subtrees=None, matched_subtrees=None, historical_segments=frozenset(),
-                       item_segments=None, names=()):
+                       item_segments=None, names=(), pdf=False):
     """Merge one adopted Article value. On request, record (reading path, published path) for each
     fresh or confirmed subtree. Only fresh subtrees supply token signals. Conflict paths use schema IDs."""
     if held and path in held:  # a carried Value Disagreement keeps its place empty
-        if later is not None and later not in held[path]:
+        if later is not None and not any(_same_reading(node, later, v, pdf) for v in held[path]):
             conflicts.append({"path": list(path), "historical": None, "proposed": later})
         return None
     if later is None:
@@ -72,7 +66,7 @@ def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, r
         return later
     if node["type"] == "object":
         return {child["name"]: merge_contribution(child, earlier.get(child["name"]), later.get(child["name"]),
-                    conflicts, held, (*path, child["id"]), reread=reread,
+                    conflicts, held, (*path, child["id"]), reread=reread, pdf=pdf,
                     fresh_subtrees=fresh_subtrees, matched_subtrees=matched_subtrees, names=(*names, child["name"]),
                     historical_segments=historical_segments, item_segments=item_segments)
                 for child in node.get("children", [])}
@@ -81,24 +75,25 @@ def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, r
         remaining = defaultdict(deque)
         if reread:
             for index, item in enumerate(earlier):
-                remaining[_item_key(item)].append(index)
+                remaining[reading_key(item, node if pdf else None)].append(index)
         merged = list(earlier)
         for i, item in enumerate(later):
             source = (*names, i)
             segments = item_segments.get(source) if item_segments else None
             if reread and not (historical_segments and segments and segments.isdisjoint(historical_segments)):
-                matches = remaining.get(_item_key(item))
+                matches = remaining.get(reading_key(item, node if pdf else None))
                 if matches:
                     index = matches.popleft()
-                    if matched_subtrees is not None:
+                    # A different printing can confirm a value without proving its original spelling.
+                    if matched_subtrees is not None and earlier[index] == item:
                         matched_subtrees.append((source, (*names, index)))
                     continue
             if fresh_subtrees is not None:
                 fresh_subtrees.append((source, (*names, len(merged))))
             merged.append(item)
         return merged
-    if later == earlier:
-        if matched_subtrees is not None:
+    if _same_reading(node, earlier, later, pdf):
+        if matched_subtrees is not None and earlier == later:
             matched_subtrees.append((names, names))
         return earlier
     conflicts.append({"path":list(path),"historical":earlier,"proposed":later})
@@ -110,11 +105,11 @@ def _at(node, value, path):
     for child_id in path:
         node = next(child for child in node["children"] if child["id"] == child_id)
         value = value.get(node["name"]) if isinstance(value, dict) else None
-    return value
+    return node, value
 
 
 def adopted(node, earlier, carried, later, fresh, *, reread: bool = False, fresh_subtrees=None,
-            matched_subtrees=None, historical_segments=frozenset(), item_segments=None):
+            matched_subtrees=None, historical_segments=frozenset(), item_segments=None, pdf=False):
     """An adopted document value, its disagreement and its historical proposals: a carried Value Disagreement stays as
     it is until reprocessed and a fresh one fills only an empty place; any other new reading is proposed, as for any
     value."""
@@ -122,13 +117,16 @@ def adopted(node, earlier, carried, later, fresh, *, reread: bool = False, fresh
     conflicts, kept = [], []
     for entry in fresh:
         place = tuple(entry["path"])
-        previous = None if place in held else _at(node, earlier, entry["path"])
+        part, previous = _at(node, earlier, place)
+        if place in held:
+            previous = None
         if place not in held and previous is None:
             kept.append(entry)
         else:
             conflicts += [{"path": entry["path"], "historical": previous, "proposed": a["value"]}
-                          for a in entry["alternatives"] if a["value"] not in held.get(place, [previous])]
-    value = merge_contribution(node, earlier, later, conflicts, held, reread=reread, fresh_subtrees=fresh_subtrees,
+                          for a in entry["alternatives"]
+                          if not any(_same_reading(part, a["value"], old, pdf) for old in held.get(place, [previous]))]
+    value = merge_contribution(node, earlier, later, conflicts, held, reread=reread, pdf=pdf, fresh_subtrees=fresh_subtrees,
                                matched_subtrees=matched_subtrees, historical_segments=historical_segments,
                                item_segments=item_segments)
     return value, [*carried, *kept], conflicts
@@ -155,6 +153,22 @@ def _adapt_evidence(old_node, node, old_evidence, record):
     return entries
 
 
+def _anchor_id(link: dict) -> str:
+    """Match `packages/extraction/src/kei-evidence.ts:evidenceAnchorIdOf` for both segment and box links."""
+    if link.get("kind") == "box":
+        boxes = link.get("boxes_pt")
+        if boxes:
+            # Math.round rounds half-centipoints up. Include every line, since two values can start together.
+            def centipoints(point):
+                scaled = point * 100
+                whole = int(scaled // 1)
+                return str(whole + (scaled - whole >= 0.5))
+
+            return f"b_p{link['page']}_" + "_".join(centipoints(point) for box in boxes for point in box)
+        return f"p{link['page']}"
+    return "a_" + link["segment"] + ("_" + link["cell"] if link.get("cell") else "")
+
+
 def _remap_adopted_links(links, record, node_name, subtrees):
     """Only links below a contributing reading path describe the published value."""
     targets = dict(subtrees)
@@ -168,8 +182,14 @@ def _remap_adopted_links(links, record, node_name, subtrees):
         for depth in range(len(suffix) + 1):
             target = targets.get(suffix[:depth])
             if target is not None:
-                entries.append({"anchorId": "a_" + link["segment"] + ("_" + link["cell"] if link.get("cell") else ""),
-                                "occurrenceIds": [], "producer": {**link, "path": [*root, *target, *suffix[depth:]]}})
+                aid = _anchor_id(link)
+                occ_ids = (
+                    [f"{aid}_{i}" for i in range(len(link["boxes_pt"]))]
+                    if link.get("kind") == "box" and link.get("boxes_pt")
+                    else []
+                )
+                entries.append({"anchorId": aid,
+                                "occurrenceIds": occ_ids, "producer": {**link, "path": [*root, *target, *suffix[depth:]]}})
                 break
     return entries
 
@@ -195,6 +215,8 @@ def _reading_segments(item_segments, links, record):
     """Index provenance by field name and relative item path. Verified links take precedence."""
     grounded = defaultdict(set)
     for link in links:
+        if "segment" not in link:
+            continue
         path = tuple(link.get("path", ()))
         for depth, step in enumerate(path[3:], start=3):
             if isinstance(step, int):
@@ -241,7 +263,7 @@ def historical_catalog_ordinals(snapshot) -> dict[str, int]:
 
 
 def historical_catalog_scopes(source_revision: str, snapshot) -> dict[str, object]:
-    """Map each historical Catalog recordId present in `completedScopes` back to its canonical scope."""
+    """Recover canonical scopes for display, including partial PDF rows without completed coverage."""
     scopes: dict[str, object] = {}
     if not snapshot:
         return scopes
@@ -249,7 +271,68 @@ def historical_catalog_scopes(source_revision: str, snapshot) -> dict[str, objec
         member_scopes = completed.get("scopes") or ([completed["scope"]] if "scope" in completed else [])
         for member_scope in member_scopes:
             scopes.setdefault(record_identity(source_revision, member_scope), member_scope)
+    diagnostics = snapshot.get("coverage", {}).get("diagnostics") or {}
+    for mapping in (snapshot.get("recordScopes"), diagnostics.get("record_scopes")):
+        for scope in (mapping or {}).values():
+            if isinstance(scope, dict) and "page" in scope:
+                scopes.setdefault(record_identity(source_revision, scope), scope)
     return scopes
+
+
+def reconcile_pdf_scopes(source_revision, records, scopes, snapshot, identity, *, reprocess=(), interim=False):
+    """Keep the original recordId when reading order or first citation changes.
+
+    A unique declared identity wins over position. A different ID at the same
+    position belongs to a new row unless the old key itself was reopened.
+    Never take a position needed by a later row, even an anonymous one.
+    Return None for a prefix whose assignments can still change. Saved calls
+    remain replayable, and the previous Snapshot stays visible until then.
+    """
+    if not snapshot or identity is None:
+        return scopes
+    prior = historical_catalog_scopes(source_revision, snapshot)
+    by_key, historical_keys, reopened = defaultdict(set), {}, set()
+    for value in snapshot.get("values", []):
+        if value["fieldId"] != identity.id or not value.get("node", {}).get("recordIdentity"):
+            continue
+        key = identity_key(value.get("modelValue"))
+        if key is not None:
+            rid = value["recordId"]
+            historical_keys[rid] = key
+            by_key[key].add(rid)
+            if value["id"] in reprocess:
+                reopened.add(rid)
+
+    keys = [identity_key(record.get(identity.name)) for record in records]
+    if interim and (None in keys or reopened):
+        # A continuation can supply an ID, or claim a reopened position by its original ID.
+        return None
+    owners = {key: next(iter(by_key[key])) for key in set(keys) if len(by_key.get(key, ())) == 1}
+    natural = [record_identity(source_revision, scope) for scope in scopes]
+    reserved = set(natural) | prior.keys() | historical_keys.keys()
+    used, resolved = set(), []
+    next_row = defaultdict(int)
+    for key, scope, rid in zip(keys, scopes, natural, strict=True):
+        owner = owners.get(key)
+        if owner in prior and owner not in used:
+            scope, rid = prior[owner], owner
+        elif rid in used or (rid in historical_keys and historical_keys[rid] != key
+                             and (rid not in reopened or historical_keys[rid] in owners)):
+            if interim:
+                # A subsequent chunk could still need the same natural row at this anchor.
+                return None
+            anchor = (scope["page"], scope["line"])
+            row = max(next_row[anchor], scope["row"] + 1)
+            while True:
+                scope = {**scope, "row": row}
+                rid = record_identity(source_revision, scope)
+                if rid not in reserved:
+                    break
+                row += 1
+            next_row[anchor] = row + 1
+        used.add(rid)
+        resolved.append(scope)
+    return resolved
 
 
 def allocate_catalog_ordinals(source_revision: str, scopes, snapshot) -> list[int]:
@@ -257,15 +340,16 @@ def allocate_catalog_ordinals(source_revision: str, scopes, snapshot) -> list[in
     hist_ordinals = historical_catalog_ordinals(snapshot)
     used = set(hist_ordinals.values())
     allocated: list[int] = []
+    next_available = 0
     for scope in scopes:
         rec_id = record_identity(source_revision, scope)
         if rec_id in hist_ordinals:
             target = hist_ordinals[rec_id]
         else:
-            target = 0
-            while target in used:
-                target += 1
-            used.add(target)
+            while next_available in used:
+                next_available += 1
+            target = next_available
+            next_available += 1
         allocated.append(target)
     return allocated
 
@@ -348,6 +432,23 @@ def _remap_record_signals(signals, record_map: dict[int, int], record_field_name
     return remapped
 
 
+def _resolve_schema_path_names(nodes, path) -> tuple[str, ...] | None:
+    """Resolve a schema path of node IDs (or legacy names) to field names step by step."""
+    cur = nodes
+    out: list[str] = []
+    for step in path:
+        if not isinstance(step, str):
+            return None
+        match = next((n for n in cur if n.get("id") == step), None) or next(
+            (n for n in cur if n.get("name") == step), None
+        )
+        if match is None:
+            return None
+        out.append(match["name"])
+        cur = match.get("children") or []
+    return tuple(out)
+
+
 def _restore_conflicted_document_value(node: dict, adapted_old, value, conflict_paths: set[tuple[str, ...]]):
     """Restore historical document values at conflicted paths while preserving updated non-conflicted siblings."""
     if () in conflict_paths:
@@ -398,9 +499,33 @@ def _live_publication_already_satisfied(latest_snap: dict, selection_id: str, va
     return True
 
 
+def _reopen_pdf_disagreements(node, earlier, fresh):
+    """A provisional value which becomes one alternative no longer has a winning box."""
+    from copy import deepcopy
+
+    cleared = set()
+    for conflict in fresh:
+        names = _resolve_schema_path_names(node.get("children", []), conflict["path"])
+        if names is None:
+            continue
+        part, previous = _at(node, earlier, conflict["path"])
+        if previous is None or not any(_same_reading(part, a["value"], previous, True) for a in conflict["alternatives"]):
+            continue
+        if not names:
+            return None, {()}
+        if not cleared:
+            earlier = deepcopy(earlier)
+        parent = earlier
+        for name in names[:-1]:
+            parent = parent[name]
+        parent[names[-1]] = None
+        cleared.add(names)
+    return earlier, cleared
+
+
 def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(), complete=False, field_ids=None,
                     disagreements=(), item_segments=None, republished_ids=(), restored_ids=None,
-                    conflicted_ids=None, document_conflicts=()):
+                    conflicted_ids=None, document_conflicts=(), pdf=False):
     """Compile this scope against the generation's pinned cut, including the fresh subtrees for token staging."""
     selection = state["selection"]
     raw = selection["schemaTree"]
@@ -413,7 +538,10 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
     completed_document_fields = old_snapshot.get("coverage", {}).get("completedDocumentFields", {})
     prior = {v["fieldId"]: v for v in old_snapshot.get("values", []) if v["recordId"] == record_id}
     reprocess = set(historical.get("manifest", {}).get("coverage", {}).get("reprocessValueIds", []))
-    reread = scope == "document" and any(
+    # PDF windows reread the entire revision. Consume each saved list occurrence at most once.
+    pdf_metadata = pdf and scope == "document-fields"
+    pdf_record = pdf and scope not in ("document", "document-fields")
+    reread = pdf or scope == "document" and any(
         v.get("grounding") == "provisional" or v["id"] in reprocess for v in prior.values()
     )
     completed_scopes = old_snapshot.get("coverage", {}).get("completedScopes", {})
@@ -425,17 +553,26 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
         for conflict in document_conflicts:
             cpath = conflict.get("path") if isinstance(conflict, dict) else None
             if isinstance(cpath, (list, tuple)) and cpath and isinstance(cpath[0], str):
-                doc_conflict_paths[cpath[0]].add(tuple(step for step in cpath[1:] if isinstance(step, str)))
+                resolved = _resolve_schema_path_names(raw["schemaNodes"], cpath)
+                if resolved is not None:
+                    doc_conflict_paths[resolved[0]].add(resolved[1:])
+                else:
+                    doc_conflict_paths[cpath[0]].add(tuple(step for step in cpath[1:] if isinstance(step, str)))
     values, proposals, adopted_subtrees = [], {}, {}
     for node in raw["schemaNodes"]:
         if field_ids is not None and node["id"] not in field_ids:
             continue
         value = fields.get(node["name"])
-        disagreement = [{"path": entry["path"][1:], "alternatives": entry["alternatives"]} for entry in disagreements
-                        if entry["path"][0] == node["id"]]
+        disagreement = [
+            {"path": entry["path"][1:], "alternatives": entry["alternatives"]}
+            for entry in disagreements
+            if entry["path"][0] == node["id"] and entry.get("record", record) == record
+        ]
         node_conflicts = doc_conflict_paths.get(node["name"], set()) if scope == "document-fields" else set()
         value_id = digest([record_id, node["id"]])
         old = prior.get(node["id"])
+        if scope == "document-fields" and disagreement and conflicted_ids is not None:
+            conflicted_ids.add(value_id)
         if node_conflicts and old and old["id"] not in reprocess and conflicted_ids is not None:
             conflicted_ids.add(value_id)
         lineage = []
@@ -452,13 +589,13 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
                 and (old["grounding"] == "provisional" or not completed_document_fields.get(old["id"]))
                 and same_meaning
             )
-            adopts_article = scope == "document" and same_meaning
-            confirms_article = complete and adopts_article and (
-                old["grounding"] == "provisional" or old["id"] in republished_ids
-            )
-            # Confirm an unchanged provisional native GLiFormer Catalog value when the completed reread produces
-            # the same saved value (or still returns None for a previously absent/unprocessed field); ordinary
-            # Catalog keeps baseline retention (unchanged sibling rows from a prior selection stay untouched).
+            provisional = old["grounding"] == "provisional" or old.get("processing") == "unprocessed"
+            merge_saved = same_meaning and (scope == "document" or pdf_metadata or pdf_record and provisional)
+            confirms_reread = complete and merge_saved and (provisional or old["id"] in republished_ids)
+            cleared = set()
+            if pdf and merge_saved and provisional and disagreement:
+                adapted_old, cleared = _reopen_pdf_disagreements(node, adapted_old, disagreement)
+            # PDF and native readers can confirm provisional values on a full reread.
             is_native_catalog = (
                 (state.get("effective") or {}).get("models", {}).get("fields", {}).get("adapter") == "gliformer"
             )
@@ -470,12 +607,13 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
                     or (value is None and old.get("processing") in ("absent", "unprocessed") and adapted_old is None)
                 )
             )
-            confirms = confirms_document or confirms_article or confirms_catalog
+            confirms = confirms_document or confirms_reread or confirms_catalog
             # When a document-field reading has cross-window conflicts (scalar OR nested composite, even if a
             # sibling document batch failed) or resolves to None after an interim provisional publication in this
             # selection displaced the historical value, restore historical values at conflicted paths while
             # preserving updated siblings and keeping the affected field provisional and incomplete.
-            if scope == "document-fields" and same_meaning and (complete or bool(node_conflicts)) and not confirms_document:
+            if (not pdf and scope == "document-fields" and same_meaning
+                    and (complete or bool(node_conflicts)) and not confirms_document):
                 restored_val = value
                 did_restore = False
                 if node_conflicts:
@@ -495,17 +633,50 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
                         "provisional" if node_conflicts
                         else (old["grounding"] if unchanged_from_old else "provisional")
                     )
+                    def _null_disagreements(entries):
+                        kept = []
+                        for entry in entries or ():
+                            sub_names = _resolve_schema_path_names(node.get("children") or [], entry["path"])
+                            if sub_names is None:
+                                continue
+                            at = restored_val
+                            reachable = True
+                            for step in sub_names:
+                                if not isinstance(at, dict) or step not in at:
+                                    reachable = False
+                                    break
+                                at = at[step]
+                            if reachable and at is None:
+                                kept.append((sub_names, entry))
+                        return kept
+
+                    merged_disagreements: list[dict] = []
+                    seen_paths: list[tuple[str, ...]] = []
+                    # Prefer fresh disagreements over historical ones on overlapping paths; keep only places still null.
+                    for sub_names, entry in [*_null_disagreements(disagreement), *_null_disagreements(old.get("disagreement"))]:
+                        if any(
+                            (len(sub_names) <= len(other) and other[:len(sub_names)] == sub_names)
+                            or (len(other) <= len(sub_names) and sub_names[:len(other)] == other)
+                            for other in seen_paths
+                        ):
+                            continue
+                        seen_paths.append(sub_names)
+                        merged_disagreements.append(entry)
+                    kept_disagreement = merged_disagreements or None
+                    processing_val = old["processing"] if unchanged_from_old else (
+                        "saved" if (restored_val is not None or kept_disagreement) else "absent"
+                    )
+                    if kept_disagreement:
+                        processing_val = "saved"
                     values.append({
                         "id": old["id"], "recordId": record_id, "fieldId": node["id"],
                         "path": ["records", record, node["name"]], "selectionId": selection["id"],
                         "schemaRevisionId": selection["schemaRevisionId"], "node": node, "modelValue": restored_val,
                         "evidence": restored_evidence,
                         "grounding": restored_grounding,
-                        "processing": old["processing"] if unchanged_from_old else (
-                            "saved" if restored_val is not None else "absent"
-                        ),
+                        "processing": processing_val,
                         "lineage": [old_snapshot["id"] + ":" + old["id"]],
-                        **({"disagreement": old["disagreement"]} if old.get("disagreement") else {}),
+                        **({"disagreement": kept_disagreement} if kept_disagreement else {}),
                     })
                     if restored_ids is not None:
                         restored_ids.add(old["id"])
@@ -516,16 +687,19 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
             # reopened the same coverage group (recording a conflicting reading as a historical proposal).
             if (scope not in ("document", "document-fields") and same_meaning
                     and old["grounding"] != "provisional" and old.get("processing") == "saved"):
-                if value is not None and value != adapted_old:
+                conflicts = []
+                if pdf and (disagreement or old.get("disagreement")):
+                    _, _, conflicts = adopted(node, adapted_old, old.get("disagreement", []), value, disagreement, reread=True, pdf=True)
+                elif value is not None and not _same_reading(node, value, adapted_old, pdf):
+                    conflicts = [{"path": [], "historical": adapted_old, "proposed": value}]
+                if conflicts:
                     proposals[old["id"]] = {
-                        "selectionId": selection["id"],
-                        "historicalSnapshotId": old_snapshot["id"],
-                        "conflicts": [{"path": [], "historical": adapted_old, "proposed": value}],
+                        "selectionId": selection["id"], "historicalSnapshotId": old_snapshot["id"], "conflicts": conflicts,
                     }
                 continue
             # Empty remaining-source output never erases a saved contribution; a fresh disagreement is saved.
             # Even an identical Article object can contain new occurrences in a disjoint reading.
-            merge_composite = adopts_article and isinstance(value, (list, dict))
+            merge_composite = merge_saved and isinstance(value, (list, dict))
             catalog_backfill_links = (
                 _remap_adopted_links(links, record, node["name"], [((), ())])
                 if (complete and scope not in ("document", "document-fields")
@@ -535,21 +709,23 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
             backfill_catalog = bool(catalog_backfill_links)
             if backfill_catalog:
                 evidence = catalog_backfill_links
-            backfill = (adopts_article and old["grounding"] == "provisional" and bool(links)) or backfill_catalog
+            backfill = (merge_saved and old["grounding"] == "provisional" and bool(links)) or backfill_catalog
             if not confirms and not backfill and not disagreement and (
                 value is None or (value == old["modelValue"] and not merge_composite)
             ):
                 continue
             if same_meaning:
                 conflicts = []
-                if scope == "document":
+                if merge_saved:
                     fresh, matched = [], []
                     adopted_subtrees[node["id"]] = fresh
                     value, disagreement, conflicts = adopted(
                         node, adapted_old, old.get("disagreement", []),
-                        value, disagreement, reread=reread, fresh_subtrees=fresh, matched_subtrees=matched,
+                        value, disagreement, reread=reread, pdf=pdf, fresh_subtrees=fresh, matched_subtrees=matched,
                         historical_segments=historical_segments, item_segments=reading_segments.get(node["name"]))
                     evidence = _adopted_evidence(old, node, record, links, fresh, matched)
+                    if cleared:
+                        evidence = [entry for entry in evidence if tuple(entry["producer"]["path"][3:]) not in cleared]
                 if conflicts:
                     proposals[old["id"]] = {"selectionId":selection["id"],"historicalSnapshotId":old_snapshot["id"],"conflicts":conflicts}
                 if (not confirms and value == old["modelValue"]
@@ -562,8 +738,12 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
         # Composite values need leaf-by-leaf accounting before being called
         # grounded. A value published before the run completes stays
         # provisional even with its Evidence shown: adoption re-reads its record.
-        grounded = bool(evidence) and node["type"] not in ("object", "array")
-        absent = complete or (scope != "document-fields" and node["name"] in produced)
+        has_verifiable_evidence = any(
+            entry["producer"].get("kind") != "box" or bool(entry["producer"].get("boxes_pt"))
+            for entry in evidence
+        )
+        grounded = value is not None and has_verifiable_evidence and node["type"] not in ("object", "array")
+        absent = complete or (not pdf and scope != "document-fields" and node["name"] in produced)
         values.append({"id": value_id, "recordId": record_id, "fieldId": node["id"],
                        "path": ["records", record, node["name"]], "selectionId": selection["id"],
                        "schemaRevisionId": selection["schemaRevisionId"], "node": node, "modelValue": value,
@@ -727,6 +907,8 @@ def document_conflicts(result) -> list[dict]:
 
     for entry in (result.get("conflicts") or {}).get("document") or ():
         _add(entry)
+    for entry in result.get("document_disagreements") or ():
+        _add(entry)
     doc_section = result.get("document")
     if isinstance(doc_section, dict):
         for entry in doc_section.get("conflicts") or ():
@@ -887,6 +1069,8 @@ def document_complete(result):
         issue.get("code") == "source_unread" for issue in result.get("issues", [])
     ):
         return False
+    if "incomplete_pages" in result:
+        return bool((result.get("completeness") or {}).get("processing")) and not result["incomplete_pages"]
     failed = processing.get("document", {}).get("failed")
     if failed is not None:
         # Catalog counts terminal windows after splitting a failed parent into smaller reads.
@@ -957,8 +1141,10 @@ def _document_links(links):
             for link in links if link.get("path", [])[:1] == ["document_values"]]
 
 
-def publish_final(lease, result):
-    """Publish all final readings, run diagnostics and attempt proof on one cut."""
+def publish_final(lease, result, *, interim=False):
+    """Compile one snapshot. Only the drained final publication proves completion of an attempt."""
+    if interim and processing_complete(result):
+        raise ValueError("a PDF prefix cannot establish complete processing")
     records = result["records"]
     strategy = result.get("strategy")
     metadata = {key: value for key, value in result.items()
@@ -974,7 +1160,8 @@ def publish_final(lease, result):
 
     def compile_scope(fields, scope, *, complete=True, **kwargs):
         values, local_proposals, subtrees = _compile_values(lease.state, fields, scope, historical=historical,
-                                                            complete=complete, **kwargs)
+                                                            complete=complete, pdf="incomplete_pages" in result,
+                                                            **kwargs)
         # Sequential publications replaced a colliding ID with its last reading.
         values_by_id.update((value["id"], value) for value in values)
         proposals.update(local_proposals)
@@ -993,7 +1180,12 @@ def publish_final(lease, result):
     latest_snapshot = None
     republished_doc_ids: set[str] = set()
     source_revision = lease.state["source"]["sourceRevisionId"]
-    document_fields = records[0] if records else result.get("document_values")
+    document_fields = (
+        result["document_values"]
+        if (strategy == "catalog" and result.get("document_values") is not None)
+        else (records[0] if records else result.get("document_values"))
+    )
+    doc_disagreements = result.get("document_disagreements", ())
     if document_fields is not None:
         doc_links = _document_links(result.get("evidence", ())) if document_ids else []
         if cut and document_ids:
@@ -1017,7 +1209,11 @@ def publish_final(lease, result):
                     latest_snapshot = lease.call("read_latest_snapshot") or {}
                 doc_rid = record_identity(source_revision, "document-fields")
                 latest_done = latest_snapshot.get("coverage", {}).get("completedDocumentFields", {})
-                conflicted_roots = {path[0] for path in doc_conflicts if path}
+                conflicted_roots: set[str] = set()
+                for entry in doc_conflicts:
+                    if isinstance(entry, dict) and entry.get("path"):
+                        resolved = _resolve_schema_path_names(raw_nodes, entry["path"])
+                        conflicted_roots.add(resolved[0] if resolved else entry["path"][0])
                 done_doc_ids = {
                     row["fieldId"]
                     for row in latest_snapshot.get("values", [])
@@ -1034,6 +1230,7 @@ def publish_final(lease, result):
             if provisional_doc_ids:
                 provisional_document_values = compile_scope(
                     document_fields, "document-fields", field_ids=provisional_doc_ids, complete=False, links=doc_links,
+                    disagreements=doc_disagreements,
                     republished_ids=republished_doc_ids, restored_ids=restored_doc_ids,
                     conflicted_ids=conflicted_doc_ids, document_conflicts=doc_conflicts,
                 )
@@ -1042,6 +1239,7 @@ def publish_final(lease, result):
         if complete_ids:
             completed_document_values = compile_scope(
                 document_fields, "document-fields", field_ids=complete_ids, links=doc_links,
+                disagreements=doc_disagreements,
                 republished_ids=republished_doc_ids, restored_ids=restored_doc_ids,
                 conflicted_ids=conflicted_doc_ids, document_conflicts=doc_conflicts,
             )
@@ -1090,6 +1288,13 @@ def publish_final(lease, result):
     )
     record_map: dict[int, int] = {}
     all_evidence = result.get("evidence", [])
+    by_record = defaultdict(list)
+    if strategy == "catalog":
+        for link in all_evidence:
+            path = link.get("path") or ()
+            if len(path) >= 2 and path[0] == "records" and type(path[1]) is int:
+                by_record[path[1]].append(link)
+    records_complete = 'incomplete_pages' not in result or document_complete(result)
     for index, fields in enumerate(compiled_records):
         scope = record_scopes_list[index]
         if strategy == "catalog":
@@ -1097,13 +1302,36 @@ def publish_final(lease, result):
         target_record = target_ordinals[index]
         record_map[index] = target_record
         record_links = (
-            remap_record_links(all_evidence, index, target_record)
+            remap_record_links(by_record[index], index, target_record)
             if strategy == "catalog"
             else all_evidence
         )
-        compile_scope(fields, scope, record=target_record, links=record_links,
-                      field_ids=record_ids, disagreements=result.get("disagreements", ()),
+        record_disagreements = (
+            [
+                {**entry, "record": target_record}
+                for entry in result.get("disagreements", ())
+                if entry.get("record", index) == index
+            ]
+            if strategy == "catalog"
+            else result.get("disagreements", ())
+        )
+        compile_scope(fields, scope, record=target_record, links=record_links, complete=records_complete,
+                      field_ids=record_ids, disagreements=record_disagreements,
                       item_segments=item_segments, republished_ids=republished_ids)
+    if strategy == "catalog" and cut and "incomplete_pages" in result and records_complete:
+        # A complete read may not emit an adopted row at all. Close its pending
+        # absences without replacing any of the historical saved contributions.
+        pending = defaultdict(set)
+        current = set(target_ordinals)
+        for old in cut.get("values", []):
+            if (old.get("processing") == "unprocessed" and old["fieldId"] in record_ids
+                    and old["path"][1] not in current):
+                pending[old["recordId"]].add(old["fieldId"])
+        if pending:
+            old_scopes = historical_catalog_scopes(source_revision, cut)
+            ordinals = historical_catalog_ordinals(cut)
+            for rid, ids in pending.items():
+                compile_scope({}, old_scopes[rid], record=ordinals[rid], field_ids=ids)
     # Reconcile superseded pre-upgrade interrupted native discovery placeholders (published under the current
     # selection as provisional/unprocessed nulls keyed to a discovery entry whose full scope is absent from the
     # emitted row scopes — including 0-row entries, multi-window entries whose rows live under window primary
@@ -1171,7 +1399,16 @@ def publish_final(lease, result):
             final_completed_doc[vid] = False
     final_completed_scopes: dict = {}
     is_native_result = isinstance(result.get("native_fields"), dict)
-    if strategy == "catalog" and record_scopes_list and (cut or is_native_result):
+    if strategy == "catalog" and "incomplete_pages" in result:
+        # Diagnostics are replaced on every publication. Carry forward even partial
+        # rows that SQL retains by ID without claiming they are complete.
+        visible = catalog_display_units(source_revision, record_scopes_list, cut)
+        if visible is not None:
+            metadata["record_scopes"] = {str(ordinal): scope for ordinal, scope, _ in visible}
+        if processing_complete(result):
+            # A PDF slot has no canonical text intervals. Persist its identity for later display and adoption.
+            final_completed_scopes = {digest(scope): {"scope": scope, "primary": []} for scope in record_scopes_list}
+    elif strategy == "catalog" and record_scopes_list and (cut or is_native_result):
         # Consolidate spatially overlapping historical coverage membership across ALL records produced in this
         # generation deterministically (independent of JSONB key iteration order) without importing disjoint siblings,
         # and establish canonical coverage for EVERY emitted native primary and all its sibling row scopes (including
@@ -1245,6 +1482,9 @@ def publish_final(lease, result):
                 "completedScopes": final_completed_scopes, "historicalProposals": proposals,
                 "completedDocumentFields": final_completed_doc,
                 "diagnostics": metadata}
+    if interim:
+        del coverage["finalizedAttempt"]
+        coverage["processingComplete"] = False
     identity = str(uuid5(NAMESPACE_URL, canonical(["final-snapshot", selection["id"], values, coverage])))
     if signals:
         record_field_names = {node["name"] for node in raw_nodes if node.get("valueSource") is None}

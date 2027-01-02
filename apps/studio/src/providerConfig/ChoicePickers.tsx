@@ -1,4 +1,5 @@
 import type { ModelConnection, Route } from '../../shared/modelConfig.contract'
+import { supportsPageInstructions } from '../../shared/providerCatalog'
 import { ModelPicker, type PickerGroup } from './ModelPicker'
 import { ProbeDot } from './ProbeStatus'
 import { probeCatalog, probeText, probeTone, type ProbeView } from './useProbeLifecycle'
@@ -25,6 +26,7 @@ export function RoutePicker({
   unset,
   routable,
   probes,
+  requiresImages = false,
   onChange,
 }: {
   ariaLabel: string
@@ -33,19 +35,27 @@ export function RoutePicker({
   unset: string
   routable: readonly ModelConnection[]
   probes: Readonly<Record<string, ProbeView>>
+  requiresImages?: boolean
   onChange: (route: Route | null) => void
 }) {
   const groups: PickerGroup[] = routable.map((connection) => {
     const probe = probes[connection.id]
-    const catalog = probeCatalog(probe).map(({ id }) => id)
+    const offered = probeCatalog(probe)
+    const catalog = offered.map(({ id }) => id)
+    const textOnly = new Set(requiresImages ? offered.filter(model => model.images === false).map(model => model.id) : [])
+    const templateOnly = (id: string) => requiresImages && !supportsPageInstructions(connection.provider, id)
     const models = route?.connectionId === connection.id && !catalog.includes(route.modelId) ? [route.modelId, ...catalog] : catalog
     return {
       key: connection.id,
       label: connection.name,
       status: <ProbeDot probe={probe} />,
       note: probeNote(probe),
-      options: models.map((modelId) => ({ value: encodeRoute(connection.id, modelId), label: modelId })),
-      freeText: (typed) => encodeRoute(connection.id, typed),
+      options: models.map((modelId) => ({
+        value: encodeRoute(connection.id, modelId), label: modelId,
+        ...(templateOnly(modelId) ? { disabled: true, hint: 'Template model' }
+          : textOnly.has(modelId) ? { disabled: true, hint: 'Text only' } : {}),
+      })),
+      freeText: (typed) => templateOnly(typed) ? null : encodeRoute(connection.id, typed),
     }
   })
   const connection = routable.find(({ id }) => id === route?.connectionId)
@@ -106,7 +116,7 @@ export function ListingPicker({
     hint: serving ? undefined : unserved,
     disabled: !serving,
   }))
-  if (unlisted) options.push({ value, label: value, hint: choices ? NOT_OFFERED : undefined, disabled: false })
+  if (unlisted) options.push({ value, label: value, hint: choices ? NOT_OFFERED : undefined, disabled: true })
   return (
     <ModelPicker
       ariaLabel={ariaLabel}

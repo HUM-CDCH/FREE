@@ -5,6 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
+import { isRecord } from 'extraction/schema'
 import { usesNuextractProtocol, type ProbeResult, type ProbeStatus } from '../../studio/shared/modelConfig.contract.ts'
 import {
   connectedCatalog,
@@ -12,7 +13,7 @@ import {
   PROBE_TIMEOUT_MS,
   type DiscoveryObservation,
 } from '../../studio/shared/providerDiscovery.ts'
-import { CLAUDE_STATIC_MODELS, providerDescriptors, type HttpProviderKind } from '../../studio/shared/providerCatalog.ts'
+import { CLAUDE_STATIC_MODELS, providerDescriptors, supportsPageInstructions, type HttpProviderKind } from '../../studio/shared/providerCatalog.ts'
 import {
   appendProviderResource,
   cacheCapability,
@@ -32,7 +33,6 @@ import {
   isValidModelId,
   validateConfig,
   type ClaudeAccountPin,
-  type CodexAccountPin,
   type ModelConfig,
   type ProviderKind,
 } from './connections.ts'
@@ -40,6 +40,7 @@ import { sliceUtf16Safe } from './rpc-frame.ts'
 import type { CodexAcquireResult, CodexExecutableLease } from './codex-runtime.ts'
 
 export type ResponseFormat = 'json_schema' | 'json_object' | 'text'
+export type RequestImage = { mimeType: 'image/png' | 'image/jpeg'; base64: string }
 export type Request = {
   stage: string
   system: string
@@ -50,6 +51,10 @@ export type Request = {
   nuextractMode?: boolean
   timeoutMs?: number
   onFieldText?: (delta: string) => void
+  /** Multimodal page images attached strictly on the wire (never persisted to SQLite). */
+  images?: readonly RequestImage[]
+  /** When true (or `stage.startsWith('vision:')`), preserve truncated text on `finish_reason: 'length'`. */
+  preserveTruncatedText?: boolean
 }
 export type Reply = {
   text: string; inputTokens: number; outputTokens: number; finish?: 'length'
@@ -68,6 +73,7 @@ class Failure extends Error {
   }
 }
 function reject(code = 'incompatible_schema', unbilled = false): never { throw new Failure(code, unbilled) }
+
 export function isUnbilledFailure(error: unknown): boolean {
   return error instanceof Failure && error.unbilled
 }
@@ -126,10 +132,40 @@ function object(text: string) {
   return value
 }
 
+// JSON.parse has already checked the syntax. Walk complete string tokens so
+// braces in quoted text cannot change the nesting, and compare decoded names
+// before trusting an object whose duplicate members JSON.parse would hide.
+// Keep the original Claude Code result slice for exact numeric validation.
+function checkJsonKeys(text: string): string | undefined {
+  const objects: Set<string>[] = []
+  let start: number | undefined
+  let structured: string | undefined
+  for (const match of text.matchAll(/("(?:[^"\\]|\\.)*")(\s*:\s*)?|[{}]/g)) {
+    const [token, quoted, separator] = match
+    if (token === '{') objects.push(new Set())
+    else if (token === '}') {
+      objects.pop()
+      if (start !== undefined && objects.length === 1) {
+        structured = text.slice(start, match.index + 1)
+        start = undefined
+      }
+    } else if (separator) {
+      const key = JSON.parse(quoted)
+      const keys = objects.at(-1)!
+      if (keys.has(key)) reject()
+      keys.add(key)
+      const value = match.index + token.length
+      if (objects.length === 1 && key === 'structured_output' && text[value] === '{') start = value
+    }
+  }
+  return structured
+}
+
 const noExtraKwargsCache = new Set<string>()
 const noLogprobsCache = new Set<string>()
 const noFieldStreamCache = new Set<string>()
 const promptOnlyCache = new Set<string>()
+const textOnlyModels = new Set<string>()
 
 /**
  * P4R5-15: Isolate capability cache entries by credential identity (SHA-256 hash of apiKey,
@@ -624,6 +660,7 @@ export function resetTransportCapabilityCaches() {
   noLogprobsCache.clear()
   noFieldStreamCache.clear()
   promptOnlyCache.clear()
+  textOnlyModels.clear()
 }
 
 function stripOuterJsonFraming(text: string): string {
@@ -847,11 +884,20 @@ async function discoverDesktopModels(
         }
       },
       checkBody: raw => rejectEcho(raw, apiKey),
-      selectModel: ({ id, label }) => {
+      selectModel: ({ id, label, images }) => {
         if (!isValidModelId(providerId, id) || (apiKey && id.includes(apiKey))) return null
-        return { id, label: label.trim() && !containsAuthUrl(label) ? label.trim() : id }
+        return { id, label: label.trim() && !containsAuthUrl(label) ? label.trim() : id, images }
       },
     })
+    // Use only completed observations of this exact endpoint, model and credential.
+    // A refresh replaces the previous declaration. No extra probes or PDF bytes.
+    if (result.status === 'connected') {
+      for (const { id, images } of result.catalog) {
+        const scope = capabilityCacheKey(providerId, baseUrl, id, apiKey)
+        if (images === false) cacheCapability(textOnlyModels, scope)
+        else textOnlyModels.delete(scope)
+      }
+    }
     result.catalog.sort(({ id: a }, { id: b }) => (a < b ? -1 : a > b ? 1 : 0))
     return result
   } catch (error) {
@@ -1256,9 +1302,18 @@ async function http(
     const promptOnly = responseFormat !== 'text' && !useStructuredFormat
     const effectiveSystem = promptOnly ? promptOnlySystem(system, responseFormat, hiddenPromptSchema) : system
 
+    const userContent = request.images?.length
+      ? [
+          { type: 'text', text: user },
+          ...request.images.map(img => ({
+            type: 'image_url',
+            image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+          })),
+        ]
+      : user
     const payload: Record<string, unknown> = {
       model: id,
-      messages: [{ role: 'system', content: effectiveSystem }, { role: 'user', content: user }],
+      messages: [{ role: 'system', content: effectiveSystem }, { role: 'user', content: userContent }],
       ...(listener ? { stream: true, stream_options: { include_usage: true } } : {}),
       ...(capture && !promptOnly ? { logprobs: true, top_logprobs: 5 } : {}),
       ...(providerId === 'openai'
@@ -1397,7 +1452,11 @@ async function httpOllama(
       truncate: false,
       messages: [
         { role: 'system', content: effectiveSystem },
-        { role: 'user', content: user },
+        {
+          role: 'user',
+          content: user,
+          ...(request.images?.length ? { images: request.images.map(img => img.base64) } : {}),
+        },
       ],
       options: { temperature: 0, num_predict: max_tokens },
       ...(useStructuredFormat
@@ -1467,6 +1526,49 @@ async function httpOllama(
   }
 }
 
+function tokenCount(value: unknown, fallback?: number): number {
+  if (value === undefined && fallback !== undefined) return fallback
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) reject()
+  return value
+}
+
+function checkedUsage(inputTokens: number, outputTokens: number, total: unknown) {
+  const sum = inputTokens + outputTokens
+  if (!Number.isSafeInteger(sum) || (total !== undefined && total !== sum)) reject()
+  return { inputTokens, outputTokens }
+}
+
+function anthropicUsage(usage: unknown) {
+  if (!isRecord(usage)) reject()
+  const input = tokenCount(usage.input_tokens) + tokenCount(usage.cache_creation_input_tokens, 0) +
+    tokenCount(usage.cache_read_input_tokens, 0)
+  return checkedUsage(input, tokenCount(usage.output_tokens), usage.total_tokens)
+}
+
+function googleUsage(usage: unknown) {
+  if (!isRecord(usage)) reject()
+  const prompt = tokenCount(usage.promptTokenCount)
+  // Cached tokens are already part of the prompt. Thoughts are additional
+  // generated tokens and share the output reservation with the candidates.
+  if (!prompt || tokenCount(usage.cachedContentTokenCount, 0) > prompt) reject()
+  const input = prompt + tokenCount(usage.toolUsePromptTokenCount, 0)
+  const thoughts = tokenCount(usage.thoughtsTokenCount, 0)
+  const output = usage.candidatesTokenCount === undefined
+    ? tokenCount(usage.totalTokenCount) - input
+    : tokenCount(usage.candidatesTokenCount) + thoughts
+  if (output < thoughts) reject()
+  return checkedUsage(input, output, usage.totalTokenCount)
+}
+
+function anthropicContent(text: string, images: readonly RequestImage[]) {
+  return [
+    { type: 'text', text },
+    ...images.map(({ mimeType, base64 }) => ({
+      type: 'image', source: { type: 'base64', media_type: mimeType, data: base64 },
+    })),
+  ]
+}
+
 async function httpAnthropic(
   config: ModelConfig,
   request: Request & { responseFormat: ResponseFormat },
@@ -1479,7 +1581,9 @@ async function httpAnthropic(
   const timeoutMs = request.timeoutMs ?? DEFAULT_HTTP_CALL_TIMEOUT_MS
   if (!apiKey) reject('credential_missing', true)
   const promptKey = capabilityCacheKey(providerId, baseUrl, id, apiKey, responseFormat)
-  let useStructuredTool = responseFormat === 'json_schema' && Boolean(schema) && !promptOnlyCache.has(promptKey)
+  // Structured tool inputs arrive as JS objects. Vision needs the original
+  // number spellings and any partial JSON for the Python envelope parser.
+  let useStructuredTool = !request.images?.length && responseFormat === 'json_schema' && Boolean(schema) && !promptOnlyCache.has(promptKey)
 
   await runVerifyRetry(beforeRetry, signal)
 
@@ -1492,7 +1596,7 @@ async function httpAnthropic(
       ...(fieldListener(request) ? { stream: true } : {}),
       temperature: 0,
       system: effectiveSystem,
-      messages: [{ role: 'user', content: user }],
+      messages: [{ role: 'user', content: request.images?.length ? anthropicContent(user, request.images) : user }],
       ...(useStructuredTool && schema
         ? {
             tools: [
@@ -1539,14 +1643,9 @@ async function httpAnthropic(
       const body = await completionBody(response, abort, config, fieldListener(request))
       if (!Array.isArray(body.content)) reject()
       const stopReason = body.stop_reason
-      const usage = body.usage && typeof body.usage === 'object' ? (body.usage as Record<string, unknown>) : null
-      const baseIn = typeof usage?.input_tokens === 'number' ? usage.input_tokens : NaN
-      const cacheCreate = typeof usage?.cache_creation_input_tokens === 'number' ? usage.cache_creation_input_tokens : 0
-      const cacheRead = typeof usage?.cache_read_input_tokens === 'number' ? usage.cache_read_input_tokens : 0
-      const inputTokens = baseIn + cacheCreate + cacheRead
-      const outputTokens = typeof usage?.output_tokens === 'number' ? usage.output_tokens : NaN
+      const { inputTokens, outputTokens } = anthropicUsage(body.usage)
 
-      if (stopReason === 'max_tokens') {
+      if (stopReason === 'max_tokens' && !request.images?.length) {
         return { text: '', inputTokens, outputTokens, finish: 'length', promptOnly }
       }
       if (useStructuredTool) {
@@ -1559,13 +1658,14 @@ async function httpAnthropic(
         if (!inputObj || typeof inputObj !== 'object' || Array.isArray(inputObj)) reject()
         return { text: JSON.stringify(inputObj), inputTokens, outputTokens, promptOnly: false }
       }
-      if (stopReason !== 'end_turn') reject()
+      if (stopReason !== 'end_turn' && stopReason !== 'max_tokens') reject()
       const blocks = body.content as Record<string, unknown>[]
       if (blocks.some(b => b?.type === 'tool_use')) reject()
       const text = blocks
         .filter(b => b?.type === 'text' && typeof b.text === 'string')
         .map(b => b.text as string)
         .join('')
+      if (stopReason === 'max_tokens') return { text, inputTokens, outputTokens, finish: 'length', promptOnly }
       return { text, inputTokens, outputTokens, promptOnly }
     } catch (error) {
       if (signal?.aborted) reject('cancelled')
@@ -1609,7 +1709,10 @@ async function httpGoogle(
     }
     const payload = {
       systemInstruction: { parts: [{ text: effectiveSystem }] },
-      contents: [{ role: 'user', parts: [{ text: user }] }],
+      contents: [{ role: 'user', parts: [
+        { text: user },
+        ...(request.images ?? []).map(image => ({ inlineData: { mimeType: image.mimeType, data: image.base64 } })),
+      ] }],
       generationConfig,
     }
     const method = fieldListener(request) ? 'streamGenerateContent?alt=sse' : 'generateContent'
@@ -1657,16 +1760,7 @@ async function httpGoogle(
         .filter(p => p?.thought !== true && typeof p.text === 'string')
         .map(p => p.text as string)
         .join('')
-      const usage = body.usageMetadata && typeof body.usageMetadata === 'object'
-        ? (body.usageMetadata as Record<string, unknown>)
-        : null
-      const inputTokens = typeof usage?.promptTokenCount === 'number' ? usage.promptTokenCount : NaN
-      const outputTokens =
-        typeof usage?.candidatesTokenCount === 'number'
-          ? usage.candidatesTokenCount
-          : typeof usage?.totalTokenCount === 'number' && Number.isSafeInteger(inputTokens)
-            ? Math.max(0, usage.totalTokenCount - inputTokens)
-            : NaN
+      const { inputTokens, outputTokens } = googleUsage(body.usageMetadata)
       if (finishReason === 'MAX_TOKENS') {
         return { text, inputTokens, outputTokens, finish: 'length', promptOnly }
       }
@@ -1907,27 +2001,31 @@ function isPlatformBlockedError(error?: NodeJS.ErrnoException): boolean {
   return error?.code === 'EACCES' || error?.code === 'ENOEXEC' || error?.code === 'EPERM'
 }
 
+// Keep discovery and the per-turn image capability check on the same catalog rules.
+function codexCatalogId(entry: any): string | undefined {
+  if (!entry || typeof entry !== 'object' || entry.hidden === true) return
+  const id = typeof entry.model === 'string' ? entry.model : entry.id
+  if (typeof id !== 'string' || !/^[\w][\w.:-]{0,121}$/.test(id)) return
+  if (Array.isArray(entry.supportedReasoningEfforts) &&
+      !entry.supportedReasoningEfforts.some((o: any) => o?.reasoningEffort === 'low')) return
+  return id
+}
+
+function allowedCodexItem(item: { type?: string } | null) {
+  return ['userMessage', 'agentMessage', 'reasoning'].includes(item?.type ?? '')
+}
+
 async function codex(
-  model: string,
+  config: ModelConfig,
   request: Request & { responseFormat: ResponseFormat },
   cwd: string,
   executable?: CodexExecutableInput,
   signal?: AbortSignal,
   beforeDispatch?: BeforeRetry,
-  accountPin?: CodexAccountPin,
 ): Promise<Reply> {
+  const { id: model, codexAccountPin: accountPin } = config
   if (signal?.aborted) reject('cancelled', true)
-  const verifyPreDispatch = async () => {
-    if (!beforeDispatch) return
-    try {
-      await beforeDispatch()
-    } catch (error) {
-      if (error instanceof Failure) throw error
-      if (error instanceof Error && error.message) throw new Failure(error.message, true)
-      throw new Failure('connection_changed', true)
-    }
-    signal?.throwIfAborted()
-  }
+  const verifyPreDispatch = () => runVerifyRetry(beforeDispatch, signal)
   let acquired: Awaited<ReturnType<typeof acquireCodexLaunch>>
   try {
     acquired = await acquireCodexLaunch(executable, signal)
@@ -1977,6 +2075,20 @@ async function codex(
   let mcp_servers = {}
   let waiting = 1, thread = '', turn = '', text = '', inputTokens = -1, outputTokens = -1
   let submitted = false
+  let catalogCursors: Set<string> | undefined
+  let modelFound = false
+  const startThread = async () => {
+    await verifyPreDispatch()
+    runVerifyDispatchSync(config, signal)
+    send('thread/start', waiting, {
+      model, modelProvider: 'openai', allowProviderModelFallback: false, cwd, ephemeral: true, config: { ...restrictions, mcp_servers },
+      approvalPolicy: 'never', sandbox: 'read-only', environments: [], selectedCapabilityRoots: [], dynamicTools: [],
+      baseInstructions: request.system,
+      developerInstructions: request.responseFormat === 'text'
+        ? 'Do not use tools or compact the source.'
+        : 'Return only the requested JSON. Do not use tools or compact the source.',
+    })
+  }
   try {
     send('initialize', 1, { clientInfo: { name: 'free-desktop', version: '1' },
       capabilities: { experimentalApi: true, requestAttestation: false } })
@@ -1991,8 +2103,11 @@ async function codex(
         if (info === 'badRequest' || /schema|format/i.test(issue.message)) reject()
         reject('provider_unavailable')
       }
+      // A completed turn can include items even without separate item events.
+      const items = (result?.turn ?? p?.turn)?.items
+      if (items !== undefined && (!Array.isArray(items) || !items.every(allowedCodexItem))) reject()
       if (id != null) {
-        if (method || id !== waiting++) reject()
+        if (method != null || id !== waiting++) reject()
         if (id === 1) {
           send('initialized')
           send('config/read', 2, { cwd, includeLayers: false })
@@ -2013,40 +2128,69 @@ async function codex(
             }
             accountPin.fingerprint = accountFp
           }
-          await verifyPreDispatch()
-          send('thread/start', 4, {
-            model, modelProvider: 'openai', allowProviderModelFallback: false, cwd, ephemeral: true, config: { ...restrictions, mcp_servers },
-            approvalPolicy: 'never', sandbox: 'read-only', environments: [], selectedCapabilityRoots: [], dynamicTools: [],
-            baseInstructions: request.system,
-            developerInstructions: request.responseFormat === 'text'
-              ? 'Do not use tools or compact the source.'
-              : 'Return only the requested JSON. Do not use tools or compact the source.',
-          })
-        } else if (id === 4) {
+          if (request.images?.length) {
+            // A text-only model can silently drop images. Check in this same
+            // verified session before sending either instructions or page data.
+            catalogCursors = new Set()
+            send('model/list', waiting, { includeHidden: false, limit: 100, cursor: null })
+          } else await startThread()
+        } else if (catalogCursors) {
+          if (!Array.isArray(result?.data)) reject('provider_unavailable', true)
+          // A later catalog page can contradict an earlier declaration for the same ID.
+          for (const entry of result.data) {
+            if (codexCatalogId(entry) !== model) continue
+            modelFound = true
+            // ModelListResponse v2 defaults an omitted inputModalities to text and image.
+            if (entry.inputModalities !== undefined &&
+                (!Array.isArray(entry.inputModalities) || !entry.inputModalities.includes('image')))
+              reject('vision_unsupported', true)
+          }
+          const cursor = result.nextCursor
+          if (cursor != null) {
+            if (typeof cursor !== 'string' || !cursor || catalogCursors.has(cursor) || catalogCursors.size >= 99)
+              reject('provider_unavailable', true)
+            catalogCursors.add(cursor)
+            send('model/list', waiting, { includeHidden: false, limit: 100, cursor })
+            continue
+          }
+          if (!modelFound) reject('model_not_found', true)
+          catalogCursors = undefined
+          await startThread()
+        } else if (!thread) {
           if (result?.model !== model || result.modelProvider !== 'openai' || result.thread?.modelProvider !== 'openai')
             reject('model_not_found', true)
-          if (!result.thread.id || !result.thread.ephemeral || result.instructionSources?.length ||
-              result.approvalPolicy !== 'never' || result.sandbox?.type !== 'readOnly' || result.sandbox.networkAccess !== false) reject()
+          if (!result.thread.id || result.thread.ephemeral !== true || result.instructionSources?.length ||
+              result.approvalPolicy !== 'never' || result.sandbox?.type !== 'readOnly' || result.sandbox.networkAccess !== false ||
+              (request.images?.length && (result.thread.path != null || result.thread.turns?.length))) reject('incompatible_schema', true)
           thread = result.thread.id
           await verifyPreDispatch()
+          runVerifyDispatchSync(config, signal)
           submitted = true
-          send('turn/start', 5, {
+          send('turn/start', waiting, {
             threadId: thread,
             model,
             effort: 'low',
             environments: [],
             ...(request.responseFormat === 'json_schema' && request.schema ? { outputSchema: request.schema } : {}),
-            input: [{ type: 'text', text: request.user, text_elements: [] }],
+            input: [
+              { type: 'text', text: request.user, text_elements: [] },
+              ...(request.images ?? []).map(image => ({
+                type: 'image', url: `data:${image.mimeType};base64,${image.base64}`,
+              })),
+            ],
           })
-        } else if (id === 5 && result?.turn?.id) turn = result.turn.id
+        } else if (!turn && result?.turn?.id) turn = result.turn.id
         else reject()
         continue
       }
       if ((thread && p?.threadId && p.threadId !== thread) || (turn && p?.turnId && p.turnId !== turn)) reject()
       if (method === 'model/rerouted') reject('model_not_found', !submitted)
-      if (method === 'thread/compacted' || method === 'hook/started' || method === 'mcpServer/startupStatus/updated') reject()
+      if (typeof method !== 'string' || method === 'thread/compacted' ||
+          /^(?:hook|mcpServer|command|process|autoApprovalReview|serverRequest)\//.test(method) ||
+          /^item\/(?:commandExecution|fileChange|mcpToolCall|autoApprovalReview|permissions|tool)\//.test(method) ||
+          (method === 'thread/status/changed' && p?.status?.activeFlags?.length)) reject()
       if (method === 'item/started' || method === 'item/completed') {
-        if (!['userMessage', 'agentMessage', 'reasoning'].includes(p?.item?.type)) reject()
+        if (!allowedCodexItem(p?.item)) reject()
         if (method === 'item/completed' && p.item.type === 'agentMessage' && (!p.item.phase || p.item.phase === 'final_answer')) text = p.item.text
       } else if (method === 'thread/tokenUsage/updated') {
         inputTokens = p.tokenUsage?.total?.inputTokens
@@ -2846,13 +2990,8 @@ export async function listCodexModels(signal?: AbortSignal, executable?: CodexEx
         } else {
           if (!Array.isArray(result?.data)) return { status: 'error', models: [] }
           for (const entry of result.data) {
-            if (!entry || typeof entry !== 'object') continue
-            if (entry.hidden === true) continue
-            const modelId = typeof entry.model === 'string' ? entry.model : entry.id
-            if (typeof modelId !== 'string' || !/^[\w][\w.:-]{0,121}$/.test(modelId)) continue
-            if (Array.isArray(entry.supportedReasoningEfforts) &&
-                !entry.supportedReasoningEfforts.some((o: any) => o?.reasoningEffort === 'low')) continue
-            if (seenIds.has(modelId)) continue
+            const modelId = codexCatalogId(entry)
+            if (!modelId || seenIds.has(modelId)) continue
             seenIds.add(modelId)
             const label =
               (typeof entry.displayName === 'string' && entry.displayName.trim()) ||
@@ -2973,6 +3112,7 @@ async function runBoundedProcess(
     cwd: string
     env: Record<string, string>
     stdinText?: string
+    onLine?: (line: string) => void
     signal?: AbortSignal
     timeoutMs: number
     maxStdoutBytes: number
@@ -3021,7 +3161,23 @@ async function runBoundedProcess(
       kill()
       return
     }
-    outChunks.push(chunk)
+    if (!options.onLine) outChunks.push(chunk)
+  })
+  // Inspect stream-json as it arrives. A control request can wait for an
+  // answer indefinitely. Never acknowledge it or buffer the whole transcript.
+  let lineFailure: Failure | undefined
+  const lines = options.onLine ? createInterface({ input: child.stdout!, crlfDelay: Infinity }) : undefined
+  lines?.on('error', () => {
+    lineFailure ??= new Failure('provider_unavailable')
+    kill()
+  })
+  lines?.on('line', line => {
+    if (outOverflow || lineFailure || !line.trim()) return
+    try { options.onLine!(line) }
+    catch (error) {
+      lineFailure = error instanceof Failure ? error : new Failure('incompatible_schema')
+      kill()
+    }
   })
   child.stderr!.on('data', (chunk: Buffer) => {
     if (errBytes >= options.maxStderrBytes) return
@@ -3041,6 +3197,8 @@ async function runBoundedProcess(
   })
   clearTimeout(timer)
   combined.removeEventListener('abort', onAbort)
+  lines?.close()
+  if (lineFailure) throw lineFailure
   if (outOverflow) {
     return {
       stdout: '',
@@ -3160,6 +3318,83 @@ export async function checkClaudeAuthStatus(
 const CLAUDE_STATIC_SYSTEM_PROMPT =
   'Follow the instructions and output format provided on stdin. Return only the requested output and do not invoke any tools.'
 
+// Streamed input requires streamed output. Only a single, tool-free SDK
+// turn may produce a PDF answer. Keep events and diagnostics off the saved reply.
+function claudeVisionStream(model: string) {
+  let result: Record<string, any> | undefined
+  let initialized = false
+  let selected: string | undefined
+  const verifyModel = (value: unknown) => {
+    if (typeof value !== 'string' || !value) reject()
+    // Claude expands the desktop's aliases and can append a context suffix.
+    const name = value.replace(/\[1m\]$/i, '')
+    const alias = CLAUDE_STATIC_MODELS.some(id => model === id)
+    if (alias && name === model) return
+    if (name !== model && !(alias && name.startsWith(`claude-${model}-`))) reject('model_not_found')
+    if (selected && name !== selected) reject('model_not_found')
+    selected = name
+  }
+  const onLine = (line: string) => {
+    const event = object(line)
+    checkJsonKeys(line)
+    if (event.parent_tool_use_id != null || event.tool_use_id != null ||
+        event.tool_use_result != null || event.prevent_continuation) reject()
+    if (event.type === 'system') {
+      if (event.subtype === 'init') {
+        if (initialized || result || !Array.isArray(event.tools) || event.tools.length ||
+            !Array.isArray(event.mcp_servers) || event.mcp_servers.length || event.plugins?.length ||
+            (event.permissionMode !== undefined && event.permissionMode !== 'dontAsk')) reject()
+        verifyModel(event.model)
+        initialized = true
+      } else if (event.subtype === 'status') {
+        if ((event.status != null && event.status !== 'requesting') || event.compact_result != null || event.compact_error != null ||
+            (event.permissionMode !== undefined && event.permissionMode !== 'dontAsk')) reject()
+      } else if (event.subtype === 'session_state_changed') {
+        if (event.state !== 'running' && event.state !== 'idle') reject()
+      } else if (!['thinking_tokens', 'notification', 'informational'].includes(event.subtype)) reject()
+    } else if (event.type === 'assistant') {
+      const message = event.message
+      if (result || event.aborted || event.subagent_type != null || !Array.isArray(message?.content) ||
+          message.content.some((block: any) => !['text', 'thinking', 'redacted_thinking'].includes(block?.type)) ||
+          (message.stop_reason != null && !['end_turn', 'max_tokens'].includes(message.stop_reason))) reject()
+      if (message.model && !event.error) verifyModel(message.model)
+    } else if (event.type === 'result') {
+      if (result || event.deferred_tool_use != null || event.queued_turn_count > 0) reject()
+      result = event
+    } else if (event.type !== 'rate_limit_event') {
+      // No tool progress, permission/control requests, subagents or user replays.
+      reject()
+    }
+  }
+  const readResult = (): Record<string, unknown> => {
+    if (!result) reject('provider_unavailable')
+    if (result.subtype !== 'success' || result.is_error === true) return result
+    if (!initialized || result.is_error !== false || result.num_turns !== 1 ||
+        !Array.isArray(result.permission_denials) || result.permission_denials.length ||
+        (result.terminal_reason != null && result.terminal_reason !== 'completed') ||
+        result.structured_output != null || !['end_turn', 'max_tokens'].includes(result.stop_reason)) reject()
+    const models = Object.keys(result.modelUsage ?? {})
+    if (models.length !== 1) reject()
+    verifyModel(models[0])
+    const usage = result.modelUsage[models[0]!]
+    const server = result.usage?.server_tool_use
+    if (!usage || typeof usage !== 'object' || Array.isArray(usage) || usage.webSearchRequests ||
+        (usage.provider != null && usage.provider !== 'firstParty') ||
+        (server != null && (typeof server !== 'object' || Array.isArray(server) ||
+          Object.values(server).some(n => n !== 0)))) reject()
+    // The per-model totals include auxiliary calls. A single isolated turn
+    // must account for the entire query when the CLI reports those totals.
+    for (const [modelField, turnField] of [
+      ['inputTokens', 'input_tokens'], ['outputTokens', 'output_tokens'],
+      ['cacheReadInputTokens', 'cache_read_input_tokens'], ['cacheCreationInputTokens', 'cache_creation_input_tokens'],
+    ] as const) {
+      if (usage[modelField] !== undefined && usage[modelField] !== (result.usage?.[turnField] ?? 0)) reject()
+    }
+    return result
+  }
+  return { onLine, readResult }
+}
+
 async function claudeCode(
   model: string,
   request: Request & { responseFormat: ResponseFormat },
@@ -3208,10 +3443,17 @@ async function claudeCode(
       ? request.system
       : promptOnlySystem(request.system, request.responseFormat, hiddenPromptSchema)
   const stdinPrompt = `${effectiveSystem}\n\n${request.user}`
+  const vision = request.images?.length ? claudeVisionStream(model) : undefined
+  const stdinText = request.images?.length ? JSON.stringify({
+    type: 'user', session_id: '', parent_tool_use_id: null,
+    message: { role: 'user', content: anthropicContent(stdinPrompt, request.images) },
+  }) + '\n' : stdinPrompt
   const args = [
     ...resolved.prefixArgs,
     '-p',
-    '--output-format', 'json',
+    ...(vision
+      ? ['--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--max-turns', '1']
+      : ['--output-format', 'json']),
     '--model', model,
     '--tools', '',
     '--permission-mode', 'dontAsk',
@@ -3225,8 +3467,17 @@ async function claudeCode(
   ]
   const res = await runBoundedProcess(resolved.bin, args, {
     cwd,
-    env: buildClaudeEnv(),
-    stdinText: stdinPrompt,
+    env: buildClaudeEnv(vision ? {
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+      CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
+      CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING: '1',
+      CLAUDE_CODE_MAX_RETRIES: '0',
+      CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(request.max_tokens),
+      DISABLE_AUTO_COMPACT: '1',
+    } : undefined),
+    stdinText,
+    onLine: vision?.onLine,
     signal,
     timeoutMs: request.timeoutMs ?? DEFAULT_HTTP_CALL_TIMEOUT_MS,
     maxStdoutBytes: HTTP_COMPLETION_MAX_BYTES,
@@ -3240,8 +3491,9 @@ async function claudeCode(
 
   let parsed: Record<string, unknown>
   try {
-    parsed = object(res.stdout.trim())
-  } catch {
+    parsed = vision ? vision.readResult() : object(res.stdout.trim())
+  } catch (error) {
+    if (vision && error instanceof Failure && error.message !== 'provider_unavailable') throw error
     if (/\b(not logged in|unauthori[sz]ed|auth(?:entication)?)\b/i.test(res.stderr)) {
       reject('credential_rejected', true)
     }
@@ -3249,6 +3501,7 @@ async function claudeCode(
     reject('provider_unavailable', false)
   }
 
+  const structured = vision ? undefined : checkJsonKeys(res.stdout)
   // Hard failure on ANY tool invocation, multi-turn loop, or permission denial!
   if (Array.isArray(parsed.permission_denials) && parsed.permission_denials.length > 0) {
     reject('incompatible_schema', false)
@@ -3266,12 +3519,14 @@ async function claudeCode(
     reject('provider_unavailable', false)
   }
 
-  const usage = parsed.usage && typeof parsed.usage === 'object' ? (parsed.usage as Record<string, unknown>) : null
-  const baseIn = typeof usage?.input_tokens === 'number' ? usage.input_tokens : NaN
-  const cacheCreate = typeof usage?.cache_creation_input_tokens === 'number' ? usage.cache_creation_input_tokens : 0
-  const cacheRead = typeof usage?.cache_read_input_tokens === 'number' ? usage.cache_read_input_tokens : 0
-  const inputTokens = Number.isSafeInteger(baseIn) && baseIn >= 0 ? Math.max(1, baseIn + cacheCreate + cacheRead) : NaN
-  const outputTokens = typeof usage?.output_tokens === 'number' ? usage.output_tokens : NaN
+  const { inputTokens: used, outputTokens } = anthropicUsage(parsed.usage)
+  // Keep the historical text reader's minimum. PDF calls require positive reported input.
+  const inputTokens = vision ? used : Math.max(1, used)
+  if (vision) {
+    if (typeof parsed.result !== 'string') reject()
+    return { text: parsed.result, inputTokens, outputTokens, promptOnly: true,
+      ...(parsed.stop_reason === 'max_tokens' ? { finish: 'length' } : {}) }
+  }
 
   if (
     request.responseFormat === 'json_schema' &&
@@ -3279,10 +3534,66 @@ async function claudeCode(
     typeof parsed.structured_output === 'object' &&
     !Array.isArray(parsed.structured_output)
   ) {
-    return { text: JSON.stringify(parsed.structured_output), inputTokens, outputTokens, promptOnly: false }
+    if (!structured) reject()
+    return { text: structured, inputTokens, outputTokens, promptOnly: false }
   }
   if (typeof parsed.result !== 'string') reject('incompatible_schema', false)
   return { text: parsed.result, inputTokens, outputTokens, promptOnly: true }
+}
+
+// The wire schema stays closed. The PDF reader also accepts answers that
+// omit envelope metadata. Check the data shape before applying that exception.
+// Python checks exact decimals and continuation state from the original text.
+function validPageData(value: unknown, spec: unknown, partial = false): boolean {
+  if (!isRecord(spec)) return false
+  const types = Array.isArray(spec.type) ? spec.type : [spec.type]
+  if (value === null) return types.includes('null')
+  switch (types[0]) {
+    case 'object': {
+      const fields = spec.properties
+      return isRecord(value) && isRecord(fields) &&
+        (partial || Object.keys(fields).every(key => Object.hasOwn(value, key))) &&
+        Object.entries(value).every(([key, child]) => Object.hasOwn(fields, key) && validPageData(child, fields[key], partial))
+    }
+    case 'array':
+      // Continuations may omit fields, but a returned array item must be complete.
+      return Array.isArray(value) && (typeof spec.maxItems !== 'number' || value.length <= spec.maxItems) &&
+        value.every(item => validPageData(item, spec.items))
+    case 'string':
+      return typeof value === 'string' && !value.includes('\0') && (!Array.isArray(spec.enum) || spec.enum.includes(value))
+    case 'number': return Number.isFinite(value)
+    case 'integer': return Number.isSafeInteger(value)
+    case 'boolean': return typeof value === 'boolean'
+    default: return false
+  }
+}
+
+function hasPageValue(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasPageValue)
+  if (isRecord(value)) return Object.values(value).some(hasPageValue)
+  return value !== null && (typeof value !== 'string' || value.trim() !== '')
+}
+
+function pageEnvelope(stage: string, schema: Record<string, unknown>, reply: Record<string, unknown>) {
+  const fields = schema.properties
+  if (!isRecord(fields) || !isRecord(fields.data) || fields.data.type !== 'object' ||
+      !isRecord(fields.refs) || fields.refs.type !== 'array' ||
+      !isRecord(fields.more) || fields.more.type !== 'boolean' ||
+      !isRecord(fields.cursor) || !Array.isArray(fields.cursor.type) ||
+      !fields.cursor.type.includes('string') || !fields.cursor.type.includes('null') ||
+      Object.keys(fields).some(key => !['data', 'refs', 'more', 'cursor', 'continues_prev'].includes(key))) return false
+  const catalog = Object.hasOwn(fields, 'continues_prev')
+  if (catalog && (!isRecord(fields.continues_prev) || fields.continues_prev.type !== 'boolean')) return false
+  const { data, refs, more, cursor, continues_prev } = reply
+  const continuing = stage === 'vision:continue'
+  if ((refs != null && !Array.isArray(refs)) || (more != null && typeof more !== 'boolean') ||
+      (cursor != null && typeof cursor !== 'string') || (continues_prev !== undefined && typeof continues_prev !== 'boolean') ||
+      (stage === 'vision:verification' && more) || !isRecord(data) ||
+      !validPageData(data, fields.data, continuing || more === true)) reject()
+  if (catalog) {
+    if (!Array.isArray(data.records) || !data.records.every(hasPageValue) || (more && !hasPageValue(data))) reject()
+  } else if (!Object.keys(data).length && (!continuing || more)) reject()
+  return true
 }
 
 export async function complete(
@@ -3317,10 +3628,22 @@ export async function complete(
       system,
     }
     let reply: HttpReply
+    if (request.stage.startsWith('vision:') || request.images?.length) {
+      if (!supportsPageInstructions(config.providerId, config.id) ||
+          textOnlyModels.has(capabilityCacheKey(config.providerId, config.baseUrl, config.id, config.apiKey)) ||
+          !/^vision:(extract|continue|verification)$/.test(request.stage) || request.nuextractMode ||
+          responseFormat !== 'json_schema' || !Array.isArray(request.images) || !request.images.length ||
+          request.images.some(image => (image?.mimeType !== 'image/png' && image?.mimeType !== 'image/jpeg') ||
+            typeof image.base64 !== 'string' || image.base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(image.base64))) {
+        reject('vision_unsupported', true)
+      }
+    }
     if (config.providerId === 'codex-cli') {
       const cwd = await mkdtemp(join(tmpdir(), 'free-codex-'))
-      try { reply = await codex(config.id, body, cwd, executable, signal, beforeRetry, config.codexAccountPin) }
-      finally { await rm(cwd, { force: true, recursive: true, maxRetries: 3 }) }
+      try {
+        const deadline = AbortSignal.timeout(request.timeoutMs ?? DEFAULT_HTTP_CALL_TIMEOUT_MS)
+        reply = await codex(config, body, cwd, executable, signal ? AbortSignal.any([signal, deadline]) : deadline, beforeRetry)
+      } finally { await rm(cwd, { force: true, recursive: true, maxRetries: 3 }) }
     } else if (config.providerId === 'claude-code') {
       const cwd = await mkdtemp(join(tmpdir(), 'free-claude-'))
       try {
@@ -3348,16 +3671,26 @@ export async function complete(
     signal?.throwIfAborted()
     if (!Number.isSafeInteger(reply.inputTokens) || reply.inputTokens < 1 || reply.inputTokens + max_tokens > config.contextTokens ||
         !Number.isSafeInteger(reply.outputTokens) || reply.outputTokens < 0 || reply.outputTokens > max_tokens) reject()
+    if (typeof reply.text !== 'string') reject()
+    const decoded = request.images?.length ? [] as string[] : undefined
+    rejectEcho(reply.text, config.apiKey, decoded)
+    if (decoded) {
+      // A server can echo image parts even in a partial JSON string. Never
+      // let the wire payload become part of a saved answer.
+      for (const part of [reply.text, ...decoded]) {
+        const compact = part.replace(/\s+|\\[rntf]/g, '')
+        if (/data:image\/(?:png|jpeg);base64,/i.test(compact) ||
+            request.images?.some(image => compact.includes(image.base64.slice(0, 64)))) reject()
+      }
+    }
     if (reply.finish === 'length') {
-      rejectEcho(reply.text, config.apiKey)
       if (request.stage === 'probe') reject()
       if (request.stage === 'chat' || request.stage === 'schema' || request.stage === 'schema-edit' || request.stage === 'result-correction') {
         reject('model_output_truncated')
       }
-      return { text: '', inputTokens: reply.inputTokens, outputTokens: reply.outputTokens, finish: 'length' }
+      const keepText = request.preserveTruncatedText === true || request.stage.startsWith('vision:')
+      return { text: keepText ? reply.text : '', inputTokens: reply.inputTokens, outputTokens: reply.outputTokens, finish: 'length' }
     }
-    if (typeof reply.text !== 'string') reject()
-    rejectEcho(reply.text, config.apiKey)
     if (responseFormat === 'json_schema' && schema) {
       let text = reply.text
       let result: Record<string, unknown>
@@ -3368,8 +3701,10 @@ export async function complete(
         text = stripOuterJsonFraming(text)
         result = object(text)
       }
-      if (Array.isArray(schema.required) && schema.required.some(k => !Object.hasOwn(result, k))) reject()
+      if (request.images?.length || config.providerId === 'claude-code') checkJsonKeys(text)
       if (schema.additionalProperties === false && Object.keys(result).some(k => !Object.hasOwn((schema.properties ?? {}) as Record<string, unknown>, k))) reject()
+      const envelope = request.images?.length && pageEnvelope(request.stage, schema, result)
+      if (!envelope && Array.isArray(schema.required) && schema.required.some(k => !Object.hasOwn(result, k))) reject()
       return { text, inputTokens: reply.inputTokens, outputTokens: reply.outputTokens,
         ...(reply.reviewTokens && text === reply.text ? { reviewTokens: reply.reviewTokens } : {}) }
     }

@@ -11,6 +11,7 @@
     "extraction-runtime.review-attempt-bound",
     "extraction-runtime.review-support-check",
     "extraction-runtime.value-disagreement",
+    "extraction-runtime.vision-capture",
     "retired-contracts.require-current-data",
     "retired-contracts.retained-article-options",
     "unified-catalog.defaults-12"

@@ -80,6 +80,7 @@ import {
   destination,
   explainDesktopError,
   extractDestinations,
+  formatConnectionIdentity,
   hasOpenJob,
   isCodexTargetUnavailable,
   jobControls,
@@ -1477,6 +1478,14 @@ export default function Inspector({
     readOnly,
   })
   const routes = extractDestinations(data)
+  const targetLabel = (target: typeof routes.fields) =>
+    target ? [formatConnectionIdentity(target.id, data.connectionRecords), target.model].join(' · ') : 'Not configured'
+  const reasoning = data.roles.reasoning ?? routes.fields
+  const pdfRecipients = {
+    label: ['Field values: ' + targetLabel(routes.fields), 'Reasoning: ' + targetLabel(reasoning)].join(' · '),
+    binding: JSON.stringify([routes.fields, reasoning].map(target => target
+      && [target.id, target.provider, target.baseUrl, target.model, data.credentialGenerations?.[target.id]])),
+  }
   const restart = shown && routes.fields && !jobTargetsMatchLive(shown.inputs, routes.fields, routes.reasoning)
   const latestSourceHelp = sourceFailureHelp(latestJob, source.id, source.info?.incompletePages)
   const resultsControls = shown && shownControls && (
@@ -1562,7 +1571,7 @@ export default function Inspector({
           },
         }}
         guidance={{
-          chat, corrections, readOnly,
+          chat, corrections, readOnly, pdfRecipients,
           onGenerate: schemaHydrationIdle && !readOnly && schemaTarget
             ? (instruction, generateToken) => void handleGenerate(instruction, generateToken) : undefined,
           run: schemaHydrationIdle && !readOnly ? {

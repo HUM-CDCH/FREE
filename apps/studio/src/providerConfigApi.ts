@@ -55,7 +55,7 @@ export type ProviderConfigKeyState = {
 }
 
 export type ProviderConfigExtractionModelCopy = {
-  /** Overrides Step 3 description (default: "Choose among the models this deployment runs."). */
+  /** Overrides the PDF model picker description. */
   source?: string
   /** Overrides Step 3 picker group heading (default: "Extraction models this deployment runs"). */
   group?: string
@@ -63,7 +63,7 @@ export type ProviderConfigExtractionModelCopy = {
   empty?: string
   /** Optional extra hint shown inside Step 3. */
   hint?: string
-  /** Overrides default model label in AdvancedTab (default: "deployment default"). */
+  /** Legacy host display preference retained for compatibility. */
   defaultLabel?: string
   /** Optional label formatter for extraction model keys so opaque host keys are never printed raw. */
   labelForKey?: (
@@ -85,7 +85,7 @@ export type ProviderConfigCapabilities = {
   /** `'browser'` (Web default, localStorage) vs `'keychain'` (Desktop OS keychain + Remember toggle). */
   keyPersistence?: 'browser' | 'keychain'
   /**
-   * Optional host capability predicate for Article settings (e.g. Desktop's `source_spans`-only reader).
+   * Legacy host capability predicate for historical Article settings.
    * Return an explanatory reason when an Article combination is unsupported, or `null` when allowed.
    */
   articleIssue?: (settings: ExtractionSettings) => string | null
@@ -99,7 +99,7 @@ export type ProviderConfigCapabilities = {
    * so canonically equivalent URL edits never drop or delete stored credentials.
    */
   normalizeBaseUrl?: (provider: ProviderKind, baseUrl: string | null) => string | null
-  /** Optional wording customization for Step 3 (Extracting data) and AdvancedTab model summary. */
+  /** Optional wording customization for Step 3 (Extracting data). */
   extractionModelCopy?: ProviderConfigExtractionModelCopy
   /** Optional wording customization for Step 1 (Reading documents). */
   ingestionSourceCopy?: string
@@ -210,7 +210,7 @@ export type ProviderConfigApplyResult =
 /**
  * Single transport contract backing Studio's Model Configuration orchestrators:
  * `ProviderConfigPage`, `useProviderConfigDraft`, `useProbeLifecycle`, `ConnectionsTab`,
- * `ModelsTab`, `AdvancedTab`, and `AdvancedGuide`.
+ * and `ModelsTab`.
  *
  * Web Studio's configuration page uses `createDefaultHttpProviderConfigApi(accountId)`.
  * The standalone hook falls back to `defaultHttpProviderConfigApi`.

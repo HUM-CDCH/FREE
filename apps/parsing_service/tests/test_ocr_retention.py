@@ -290,7 +290,7 @@ def test_batches_publish_the_same_files_as_one_call_over_every_input(tmp_path, l
                 data = path.read_bytes()
                 if path.name in ("result.json", "report.json"):
                     data = {key: value for key, value in json.loads(data).items() if key not in ("started", "seconds")}
-                files[str(path.relative_to(directory))] = data
+                files[path.relative_to(directory).as_posix()] = data
         published[name] = (files, str(raised.value), [call.inputs for call in recorder.calls])
         assert live() == []
     (one, one_error, one_calls), (many, many_error, many_calls) = published.values()
@@ -518,6 +518,8 @@ def test_hybrid_batches_are_budgeted_for_the_context_a_recovery_may_add(tmp_path
 
 class Streamed:
     """One streamed chat completion as the model server sends it: `text`, then its finish and usage."""
+
+    status_code = 200
 
     def __init__(self, text: str) -> None:
         self.lines = [b"data: " + json.dumps({"choices": [{"delta": {"content": text}}]}).encode(),

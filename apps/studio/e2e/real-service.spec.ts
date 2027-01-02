@@ -70,7 +70,7 @@ test('reprocess uses the small lane and the default owner model choice', async (
 
 
 
-test('a kei worker killed inside native conversion recovers the child and publishes once', async ({ page }, testInfo) => {
+test('a kei worker killed during PDF page indexing recovers the child and publishes once', async ({ page }, testInfo) => {
   const service = await startRealService(testInfo.outputPath('parsing-service.log'), { holdConversion: true })
   try {
     const project = await createProject(page, 'Conversion recovery')

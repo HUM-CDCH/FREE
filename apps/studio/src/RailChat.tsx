@@ -25,6 +25,8 @@ const NO_GENERATE_REPLY = 'Template generation is not available right now. Confi
 const NO_REGENERATE_REPLY = 'The template cannot be generated again here.'
 const PRE_SCHEMA_EMPTY = "Ask about the document, or say what to extract. I'll suggest a template when you're ready."
 
+const sendsPages = (option: StepOption) => ['run', 'restart', 'apply-run', 'pilot'].includes(option.action)
+
 export type RailChatProps = {
   actionsSlot?: HTMLElement | null
   chat: SchemaChat
@@ -35,6 +37,8 @@ export type RailChatProps = {
   /** Asks to generate the template again once there is one (the Regenerate dialog), where the workspace can. */
   onRegenerate?: () => void
   recordScope?: { value: RecordScope | null; onChange: (scope: RecordScope) => void; disabled?: boolean }
+  /** A pilot can be offered even when a single-document run is unavailable. */
+  pdfRecipients?: { label: string; binding: string } | null
   /** Run extraction, where the workspace offers it. */
   run?: { start: (extractToken?: string) => void; available: boolean; unavailableReason: string | null; restartUnavailableReason?: string | null } | null
   /** The project's workflow, where the workspace knows its project: the guide's view of it, and what its steps do. */
@@ -97,7 +101,7 @@ export type NextReview = { name: string; open: () => void }
  * schema, edit requests and proposals after) and the next step with its numbered options. Under another rail view the
  * next step and the composer stay in view, so the way on is always the chat's.
  */
-export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName, onGenerate, onRegenerate, recordScope, run = null, corrections = null, control = null, project = null, latest, readOnly = false, capabilities, executableBlocker = null, resultsShown = false, templateShown = false, onShowView, onCompareWithPrevious, mode = 'full', onReviewFollowing, maxMessageLength = PROJECT_CHAT_TEXT_LIMIT }: RailChatProps) {
+export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName, onGenerate, onRegenerate, recordScope, pdfRecipients, run = null, corrections = null, control = null, project = null, latest, readOnly = false, capabilities, executableBlocker = null, resultsShown = false, templateShown = false, onShowView, onCompareWithPrevious, mode = 'full', onReviewFollowing, maxMessageLength = PROJECT_CHAT_TEXT_LIMIT }: RailChatProps) {
   const snap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const { instructions, proposalReview, recovery } = chat
   const pending = proposalReview.pending
@@ -246,11 +250,13 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   // start) the current template runs. Anything else becoming of it drops the request.
   const restartBlockedReason = run?.restartUnavailableReason ?? blocker?.message ?? null
   const restartBlocked = restartBlockedReason !== null
-  const [restartFor, setRestartFor] = useState<{ id: string; extractToken?: string } | null>(null)
+  const pdfBinding = pdfRecipients?.binding
+  const [restartFor, setRestartFor] = useState<{ id: string; extractToken?: string; pdfBinding?: string } | null>(null)
   if (
     restartFor !== null
     && (
       latest?.extractionId !== restartFor.id
+      || restartFor.pdfBinding !== pdfBinding
       || !['PAUSED', 'FAILED', 'STOPPING', 'STOPPED'].includes(latest.status)
       || restartBlocked
     )
@@ -277,7 +283,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   }, [restartReady, restartFor, run])
 
   // The step a message is sent beside, with its ticks, which a "yes" goes ahead with (ADR 0034).
-  const offer = (card: StepCard | null): ChatOffer | null => card && { card, picked: picked ? [...picked] : [] }
+  const offer = (card: StepCard | null): ChatOffer | null => card && { card, picked: picked ? [...picked] : [], pdfBinding }
 
   function choose(
     card: StepCard,
@@ -337,7 +343,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
         const targetId = latest?.extractionId ?? null
         setRestartFor(
           targetId
-            ? { id: targetId, ...(tokens?.extractToken !== undefined ? { extractToken: tokens.extractToken } : {}) }
+            ? { id: targetId, pdfBinding, ...(tokens?.extractToken !== undefined ? { extractToken: tokens.extractToken } : {}) }
             : null,
         )
         control?.onRestartTarget?.(targetId)
@@ -556,28 +562,41 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
           ...(request.extractToken ? { extractToken: request.extractToken } : {}),
         }
       : undefined
+    const confirm = (card: StepCard, option: StepOption, ticks: ReadonlySet<string> | null) => {
+      if (sendsPages(option) && request.offer?.pdfBinding !== pdfBinding) {
+        setDismissed(current => new Set([...current].filter(key => key !== card.key)))
+        appendMessage('The extraction models changed. Check them before choosing again.')
+        return
+      }
+      choose(card, option, '', ticks, tokens)
+    }
     const beside = [correcting, offeredRun].find((card) => card && request.offer?.card.key === card.key)
     if (beside) {
       const lead = beside.options.find(({ tone, disabled }) => tone === 'positive' && !disabled)
-      if (lead) choose(beside, lead, '', picked, tokens)
+      if (lead) confirm(beside, lead, picked)
       else appendMessage(NOTHING_TO_CONFIRM_REPLY)
       return
     }
     const confirmed = request.offer && confirmedOption(guide, request.offer.card)
-    if (confirmed) choose(confirmed.card, confirmed.option, '', new Set(request.offer!.picked), tokens)
+    if (confirmed) confirm(confirmed.card, confirmed.option, new Set(request.offer!.picked))
     else appendMessage(NOTHING_TO_CONFIRM_REPLY)
   })
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- the chat's request, carried out once as it arrives
     if (heard) carryOut(heard)
   }, [heard])
-  const card = (composer: ReactNode) => step && <StepCardView key={step.key} card={step} scopeDisabled={!!recordScope?.disabled} scopeBlockedReason={snap.editingBlockedReason} sayDisabled={!canSay}
+  // Labels belong to the view, never to the offer sent to the chat provider.
+  const recipients = step?.options.some(sendsPages) ? pdfRecipients?.label : null
+  const visibleStep = step && recipients
+    ? { ...step, detail: [...(step.detail ?? []), ['PDF pages', recipients] as const] }
+    : step
+  const card = (composer: ReactNode) => step && visibleStep && <StepCardView key={step.key} card={visibleStep} scopeDisabled={!!recordScope?.disabled} scopeBlockedReason={snap.editingBlockedReason} sayDisabled={!canSay}
     onChoose={(option) => choose(step, option)} picked={picked} onPick={(ids) => setTicked({ key: step.key, ids })}
     composer={composer} composerError={composer ? composerError : undefined} onSay={() => composerRef.current?.focus()} onFold={mode === 'step' ? () => setUnfolded(null) : undefined} />
   // Folded, the step keeps its options beside its title, but for those that need documents ticked or something said.
   const foldedStep = folded && step && (
     <SetAsideStepView label={step.title} title={step.title} busy={step.busy}
-      description={recordScope?.disabled && step.options.some(option => option.action.startsWith('scope:')) ? snap.editingBlockedReason : null}
+      description={recordScope?.disabled && step.options.some(option => option.action.startsWith('scope:')) ? snap.editingBlockedReason : recipients}
       summary={[step.detail?.[0]?.[1], step.notice].filter(Boolean).join(' · ')} live={!!step.notice}
       expandLabel={`Show the ${step.title} step`} onExpand={() => setUnfolded(step.key)}
       actions={step.options.filter((option) => option.action !== 'dismiss' && !option.picks).map((option) => ({

@@ -85,6 +85,8 @@ type RightRailProps = {
   onPinnedDocument?: (id:string,source:PinnedExtractionSource|null)=>void
   onReviewProgress?:(progress:DurableReviewProgress|null)=>void
   onReviewFinalized?:()=>void
+  pdfRecipients?: RailChatProps['pdfRecipients']
+  onRetryModels?: () => void
   /** Run extraction from the chat's step, where the workspace offers it. */
   run?: { start: () => void; available: boolean; restartUnavailableReason?: string | null } | null
   /** The latest Extraction's commands, which the chat's step offers while it can go on. */
@@ -138,6 +140,8 @@ function RightRail({
   onPinnedDocument,
   onReviewProgress,
   onReviewFinalized,
+  pdfRecipients,
+  onRetryModels,
   run = null,
   control = null,
   project = null,
@@ -249,7 +253,10 @@ function RightRail({
       workflow={{ shown, resultCount }}
       template={{ schema, onClearDraft, sourceDocumentName, sourceRepresentationId, schemaName, onRenameSchema, recordScope }}
       guidance={{
-        chat, corrections, readOnly: shownReadOnly,
+        chat, corrections, readOnly: shownReadOnly, pdfRecipients,
+        executableBlocker: pdfRecipients === null
+          ? onRetryModels ? 'Check the saved models before starting.' : 'Loading extraction models…'
+          : null,
         onGenerate: shownReadOnly ? undefined : onGenerateInstructions,
         run: localHistoricalCutReadOnly ? null : run && { ...run, unavailableReason: runUnavailableReason ?? null },
         control: localHistoricalCutReadOnly ? null : control && (() => {
@@ -267,6 +274,10 @@ function RightRail({
         project: localHistoricalCutReadOnly ? null : project,
       }}
       alerts={<>
+        {open && onRetryModels && <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-2">
+          <span role="alert" className="text-compact text-danger">Could not load the saved models.</span>
+          <Button onClick={onRetryModels}>Retry loading models</Button>
+        </div>}
         {/* Status belongs to the latest run, including an unanswered re-run while prior results remain visible. Mounted only
             while open, so expanding announces its alert. */}
         {open&&shown&&(extraction.admitting||extraction.retryAdmission)&&<p role="status" className="m-0 shrink-0 border-b border-line px-3 py-2 text-compact text-ink-muted">A new extraction has not been acknowledged yet. These are previous results.</p>}

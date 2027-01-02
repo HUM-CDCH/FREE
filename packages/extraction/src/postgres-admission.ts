@@ -221,7 +221,7 @@ export async function admitInteractiveExtraction(
 
       const admittedMethod = { models: pins.requestedModels, settings: pins.requestedSettings }
       refuseIncompatibleGliformer(admittedMethod, pins.schemaTree)
-      refuseUnsupportedCalculations(admittedMethod, pins.schemaTree)
+      refuseUnsupportedCalculations(admittedMethod, pins.schemaTree, pins.strategy)
       // ADR 0020, as Studio's Run: a single run waits while the newest Extraction on this revision, a batch member
       // included, is unfinished. Read under the document lock, so of two concurrent runs one is refused.
       const { heads, candidates } = await documentAttempts(transaction.orm, pins.sourceDocumentId)
@@ -414,7 +414,7 @@ export async function admitBatchExtraction(
         return 'method-changed' as const
 
       refuseIncompatibleGliformer(method, schema.schemaTree)
-      refuseUnsupportedCalculations(method, schema.schemaTree)
+      refuseUnsupportedCalculations(method, schema.schemaTree, input.strategy)
       // R2-9: Lock the parent ExtractionSchema FOR SHARE before inserting BatchExtraction/Extractions
       // so a concurrent non-force schema deletion (`lockExtractionSchemaRow`) serializes with this admission.
       const lockedBatchSchema = await client.query(

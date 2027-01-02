@@ -207,10 +207,13 @@ readings. Score all OCR arms with the same adapter version.
 
 Both runners set `KEI_NO_DOTENV=1` to skip automatic dotenv discovery.
 Run in a clean environment with `FREE_DESKTOP` unset. Both default to
-`--scan-marks off` for the historical baseline. Use `--scan-marks on` with
-Tesseract and `eng+dan+deu+fra` installed for a separate experiment. Check
-`scan_marks_available` in each `run.json`. An unavailable reader emits a
-warning and cannot refine boxes. See the [service settings](../../apps/parsing_service/README.md#runtime)
+`--scan-marks off` for the historical baseline. Use `--scan-marks on` for
+a separate experiment with the service's local RapidOCR PP-OCRv6 small
+reader on CPU. This leaves the selected transcription unchanged. The
+`scan_marks_available` flag in each `run.json` records whether the local
+reader is enabled. The worker verifies model files when reading a crop.
+A failed read leaves the original box in place.
+See the [service settings](../../apps/parsing_service/README.md#runtime)
 for the service default and Desktop consent. Mixed batch summaries report
 `mixed` for differing settings.
 
@@ -221,9 +224,10 @@ For a separate public retry on previously prepared documents, use
 of the frozen bundle. They require a trusted local vLLM server with a
 32,768-token context, exact `/tokenize`, and structured JSON output
 supporting `prefixItems` and `disable_any_whitespace`. Package the full
-service source including `kie/extract/desktop_tesseract.json`. The runner
-imports the value-mark dependencies before inference. The usual pilot,
-Desktop and durable workers keep their existing settings.
+service source, including `kie/vision/desktop_rapidocr.json`, with its
+locked RapidOCR dependencies. The runner imports the value-mark
+dependencies before inference. The usual pilot, Desktop and durable
+workers keep their existing settings.
 
 ```python
 from recovery import recover
@@ -291,8 +295,10 @@ To freeze a different setting, include the override in the candidate's
 that lack these settings. For development runs, compare recipes across
 the batch before attributing a score change to the extraction code.
 
-Version 4 hashes the four Paddle modules and `kei_exp/files.py` in addition
-to earlier runtime files. Evaluation hashes cover `harness.py` and
+New version 4 manifests hash the four Paddle modules, `kei_exp/files.py`,
+the shared OCR reader (`kie/local_ocr.py`), its worker (`kie/vision/rapid.py`)
+and `kie/vision/desktop_rapidocr.json` in addition to earlier runtime files.
+Evaluation hashes cover `harness.py` and
 `historical_rescore.py` separately. Use the staged runner with `--frozen`
 and its matching manifest for holdout. Earlier freezes will fail live
 verification when source hashes differ. Only the offline `test6` scorer
@@ -393,8 +399,11 @@ Keep the original metadata and its hash with the private evaluation record.
 
 The default uses PDF text. It skips nonpainting glyphs and text objects
 with an explicit clipping path reported by PDFium. Add `--ocr` for a
-single-threaded Tesseract pass on cited pages with missing text. This
-requires local Tesseract with English data. Numeric matches use a decimal
+local RapidOCR pass on cited pages with missing text. The CPU reader
+receives a grayscale render with a maximum edge of 2,550 pixels. Each
+call has at most 45 seconds within the remaining document budget.
+A failed or late read aborts the replay. A disabled reader or an empty
+read leaves missing boxes unresolved. Numeric matches use a decimal
 point and optional comma thousands separators. The check for conflicting
 printed amounts also considers a decimal comma and dot thousands separators,
 including for amounts stored as strings. This extra interpretation can
@@ -410,8 +419,9 @@ A successful service-pilot replay writes `prediction.json` and
 prediction and `sealed.json`. Both retain the parent digest and add the
 replay time to the original duration. The budget is 30 minutes per document,
 or the parent's smaller service-pilot limit. The final metadata file marks
-completion. Discard any directory without it. `evidence.json.gz` lists the
-method for each citation in order (`existing`, `pdf`, `tesseract` or
+completion. Discard any directory without it. The `methods` array records
+the requested OCR pass (`["rapidocr"]` or `[]`). `evidence.json.gz` lists the
+method for each citation in order (`existing`, `pdf`, `rapidocr` or
 `unresolved`). Boxes are normalized `[left, top, width, height]` relative
 to the displayed crop, with the origin at top left. Keep outputs private.
 Report replay and original results separately and retain every failed case

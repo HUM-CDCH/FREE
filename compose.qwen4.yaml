@@ -1,6 +1,6 @@
 # Opt-in after compose.gpu.yaml: the instruction model runs as Qwen/Qwen4-35B-A3B-FP8 (a mixture of experts with
 # about 3B active parameters) on vLLM's qwen4 image, under the same service name, so every client address stays the
-# same. This is the reasoning server the DGX Spark deployment runs; compose.nvfp4.yaml remains its rollback.
+# same. This serves both PDF extraction roles on DGX Spark. compose.nvfp4.yaml remains its rollback.
 # Unlike the other servers it runs code from the model repository (--trust-remote-code: the Qwen4 tokenizer, chat
 # encoding, processor and tool-call detector), bounded by the commit and image digest pinned here
 # (docs/adr/0010-serve-extraction-models-from-vllm.md, amendment of 2026-12-07).
@@ -8,7 +8,8 @@ services:
   extraction_model:
     image: vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286
     environment:
-      VLLM_USE_RUST_FRONTEND: "1"
+      # Use vLLM's Python OpenAI handler for multi-megabyte inline image_url requests.
+      VLLM_USE_RUST_FRONTEND: "0"
     command: !override
       - Qwen/Qwen4-35B-A3B-FP8
       - --revision
@@ -17,7 +18,10 @@ services:
       - 0.0.0.0
       - --port
       - "8000"
-      - --language-model-only
+      - --limit-mm-per-prompt
+      - '{"image":4,"video":0}'
+      - --chat-template-content-format
+      - openai
       - --trust-remote-code
       - --enable-prefix-caching
       - --tensor-parallel-size

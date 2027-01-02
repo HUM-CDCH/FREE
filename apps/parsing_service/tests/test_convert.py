@@ -134,10 +134,11 @@ def test_an_accepted_outcome_replaces_the_existing_markdown(workspace, fake):
     assert run() == 0 and OUTPUT.read_text(encoding="utf-8") == "complete output"
 
 
-def test_the_result_dir_reaches_the_execution_and_gets_the_version_4_files(workspace, fake):
+def test_the_result_dir_reaches_the_execution_and_gets_the_canonical_files(workspace, fake):
     assert run("--result-dir", "result") == 0 and fake.calls[-1][0].result_dir == Path("result")
     manifest = json.loads(Path("result/result.json").read_text(encoding="utf-8"))
-    assert manifest["status"] == "success" and list(manifest["pages"]) == ["1"]  # version 4: pages by number
+    assert manifest["result_version"] == 5
+    assert manifest["status"] == "success" and list(manifest["pages"]) == ["1"]
     assert json.loads(Path("result/pages/1.json").read_text(encoding="utf-8"))["markdown"] == "complete output"
     assert manifest["source_name"] == "input.pdf"  # the path's name, without a name of its own
 

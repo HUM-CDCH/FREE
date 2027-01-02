@@ -179,26 +179,26 @@ test('extraction: a durable Extraction is admitted and completes', { timeout: 30
   assert.equal(configured.status, 200, JSON.stringify(configured.body))
 
   state.extractionId = crypto.randomUUID()
-  const start = (article) => session.api('/extractions', {
+  const start = (method) => session.api('/extractions', {
     method: 'POST',
     body: JSON.stringify({
       id: state.extractionId,
       sourceRepresentationRevisionId: state.sourceRepresentationRevisionId,
       schemaRevisionId: state.schemaRevisionId,
       strategy: 'ARTICLE',
-      method: { models: null, settings: { article } },
+      method,
     }),
   })
-  // An old summary must be rejected without reserving the Extraction ID.
-  const stale = await start({ grounding_overflow: 'windows' })
-  assert.equal(stale.status, 409, JSON.stringify(stale.body))
+  // Refuse the retired start protocol and a stale model choice without reserving the ID.
+  const legacy = await start({ models: null, settings: { article: { grounding_overflow: 'windows' } } })
+  assert.equal(legacy.status, 422)
+  assert.equal(legacy.body.error.code, 'invalid_request')
+  const settings = { reader: 'vision-v1' }
+  const stale = await start({ models: { fields: 'instruct' }, settings })
+  assert.equal(stale.status, 409)
   assert.equal(stale.body.error.code, 'method_changed')
 
-  // With no saved choice, admission pins the shared Article defaults.
-  const extraction = await start({
-    grounding_overflow: 'windows', reading: 'source_spans', document_overflow: 'batches',
-    batches_version: 2, row_blocks: 'auto', object_batches: 'split',
-  })
+  const extraction = await start({ models: null, settings })
   assert.equal(extraction.status, 201, JSON.stringify(extraction.body))
   assert.equal(extraction.body.extractionId, state.extractionId)
   const deadline = Date.now() + 280_000
@@ -214,9 +214,14 @@ test('extraction: a durable Extraction is admitted and completes', { timeout: 30
   const values = await session.api(`/extractions/${state.extractionId}/durable/values`)
   assert.equal(values.status, 200, JSON.stringify(values.body))
   assert.ok(values.body.snapshotVersion > 0)
-  assert.ok(values.body.values.length > 0)
+  assert.equal(values.body.values.length, 3)
+  for (const value of values.body.values) {
+    assert.ok(value.evidence.some(({ producer }) =>
+      producer.kind === 'box' && producer.page === 1 && producer.boxes_pt?.length > 0))
+  }
   assert.ok(values.body.values.some(value => value.node.name === 'author' && value.modelValue === 'Margaret Cavendish'))
   assert.ok(values.body.values.some(value => value.node.name === 'year' && value.modelValue === 1666))
+  assert.ok(values.body.values.some(value => value.node.name === 'place' && value.modelValue === 'London'))
   state.completedExtraction = saved
   state.savedValues = values.body
 

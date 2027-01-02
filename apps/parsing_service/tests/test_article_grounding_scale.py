@@ -307,7 +307,7 @@ def article_requests(article_options: dict | None, reasoning: int) -> tuple[list
         if "items" in schema["properties"]:
             return {"publisher": "Viega", "currency": "USD", "items": []}
         return keeps_every_reading(schema) if resolving(user) else labelling([])(system, user, schema)
-    options = {"strategy": "article", **({"article": article_options} if article_options is not None else {})}
+    options = {"strategy": "article", "article": article_options if article_options is not None else run.REFERENCE}
     request = run.ExtractRequest.model_validate({"schema": {**SCHEMA.model_dump(by_alias=True, exclude_none=True),
         "recordScope": "document"}, "options": options})
     result = run.dispatch(None, evidence(passages(OVERFLOWING)), request, CountingChat(script),

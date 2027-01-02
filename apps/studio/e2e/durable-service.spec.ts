@@ -21,6 +21,19 @@ type Method=typeof methods[number]
 /** A readable CSV header names a field's column after it, or flattens the field into path columns under it (`sites.0.site`). */
 const hasColumn=(header:string,name:string)=>header.split(',').some(column=>column===name||column.startsWith(`${name}.`))
 
+// Historical text projections, table structure and Surya assertions need explicit conversion settings.
+async function loginWithNativeConversion(page: Page) {
+  await loginResearcher(page, randomUUID())
+  const current = await page.request.get('/api/model_config')
+  expect(current.ok(), await current.text()).toBe(true)
+  const { config } = getModelConfigResponseSchema.parse(await current.json())
+  const saved = await page.request.put('/api/model_config', {
+    headers: { Origin: E2E_ORIGIN },
+    data: { config: { ...config, ingestionModels: { ocr: 'surya' } } },
+  })
+  expect(saved.ok(), await saved.text()).toBe(true)
+}
+
 async function seedNative(page:Page,project:string,sourceId:string,method:Method,
   options:{nodes?:SchemaNode[];schemaRevisionId?:string;articleContext?:'full'|'bounded';models?:{fields:'gliformer'|'instruct';reasoning:'instruct'};defaults?:12;entry_version?:10|11|12|13}={}) {
   const reopen=await (await page.request.get(`/api/project-contexts/${project}/source-documents/${sourceId}/reopen`)).json()
@@ -87,7 +100,7 @@ for (const article of continuedArticles) {
       },
     })
     try {
-      await loginResearcher(page, randomUUID())
+      await loginWithNativeConversion(page)
       const created = await page.request.post('/api/project-contexts', {
         headers: { Origin: E2E_ORIGIN }, data: { name: 'Continued Article evidence' },
       })
@@ -140,7 +153,7 @@ for(const method of methods) {
     test.skip(Boolean(process.env.FREE_REAL_EXTRACT_URL),'The drain assertion needs the counted provider hold.')
     const service=await startRealService(testInfo.outputPath('durable-worker.log'))
     try {
-      await loginResearcher(page,randomUUID())
+      await loginWithNativeConversion(page)
       const headers={Origin:E2E_ORIGIN}
       const created=await page.request.post('/api/project-contexts',{headers,data:{name:`Native durable ${method}`}})
       expect(created.status()).toBe(201)
@@ -191,8 +204,8 @@ for(const method of methods) {
       if(method==='article')expect(value.modelValue).toContainEqual({site:'Hill',finds:'pottery',year:1801})
       else expect(['Hill','Valley','pottery','flint']).toContain(value.modelValue)
       expect(proofs.some((proof:DurableValue['evidence'][number]['producer'])=>
-        ('raw' in proof ? proof.raw : proof.location?.raw)===expectedRaw)).toBe(true)
-      expect(saved.values.some((row:DurableValue)=>row.evidence.some(link=>link.producer.context?.length))).toBe(true)
+        ('raw' in proof ? proof.raw : 'text' in proof ? proof.text : proof.location?.raw)===expectedRaw)).toBe(true)
+      expect(saved.values.some((row:DurableValue)=>row.evidence.some(link=>'context' in link.producer && link.producer.context?.length))).toBe(true)
       await page.goto(`/projects/${project}/documents/${sourceId}?extractionId=${id}&value=${encodeURIComponent(value.id)}`)
       await openRailView(page,'Results')
       const review=page.getByRole('region',{name:`Review ${value.node.name}`,exact:true})
@@ -223,7 +236,7 @@ test('native unified: a Pause while discovery still reads keeps and shows every 
   test.skip(Boolean(process.env.FREE_REAL_EXTRACT_URL),'The pause needs the counted provider hold.')
   const service=await startRealService(info.outputPath('durable-worker.log'),{discoveryTokensPerRecord:4000})
   try {
-    await loginResearcher(page,randomUUID())
+    await loginWithNativeConversion(page)
     const project=(await (await page.request.post('/api/project-contexts',{headers:{Origin:E2E_ORIGIN},data:{name:'Pipelined pause'}})).json()).projectContext.projectContextId as string
     const pages=[1,3,5].map(n=>[`${n}. Hill: pottery dated ${1800+n}.`,`${n+1}. Valley: flint dated ${1801+n}.`])
     const ingestion=await settle(page,project,await admit(page,project,textPdf(pages),'pipelined.pdf'),180_000)
@@ -285,7 +298,7 @@ test(`native ${context} Article: an ungrounded UI correction guides a later work
   test.skip(Boolean(process.env.FREE_REAL_EXTRACT_URL),'Guidance attribution uses the counted provider hold.')
   const service=await startRealService(info.outputPath('durable-guidance-worker.log'))
   try {
-    await loginResearcher(page,randomUUID())
+    await loginWithNativeConversion(page)
     const headers={Origin:E2E_ORIGIN}
     const created=await page.request.post('/api/project-contexts',{headers,data:{name:'Native correction guidance'}})
     expect(created.status()).toBe(201)
@@ -429,7 +442,7 @@ test('deleting a project fences its held native worker and retains another proje
   test.skip(Boolean(process.env.FREE_REAL_EXTRACT_URL),'Deletion uses the counted provider hold.')
   const service=await startRealService(info.outputPath('durable-deletion-worker.log'))
   try {
-    await loginResearcher(page,randomUUID())
+    await loginWithNativeConversion(page)
     const projects:string[]=[],sources:string[]=[]
     for(const name of ['Delete native work','Keep shared source']) {
       const created=await page.request.post('/api/project-contexts',{headers:{Origin:E2E_ORIGIN},data:{name}})
@@ -479,7 +492,7 @@ for(const {method,label,entry_version} of [
     test.skip(method==='unified'&&!process.env.FREE_REAL_GLIFORMER_URL,'Requires the real native fields server.')
     const service=await startRealService(info.outputPath('durable-live-worker.log'))
     try {
-      await loginResearcher(page,randomUUID())
+      await loginWithNativeConversion(page)
       const created=await page.request.post('/api/project-contexts',{headers:{Origin:E2E_ORIGIN},data:{name:`Native live ${label}`}})
       expect(created.status()).toBe(201)
       const project=(await created.json()).projectContext.projectContextId as string
@@ -618,7 +631,7 @@ function liveCataloguePages(): string[][] {
 
 // ADR 0017's live results on a real worker and reasoning server; live-results-evidence.json keeps what the researcher
 // saw and what the model received.
-// The current method pipelines entries after discovery.
+// The saved unified method pipelines entries after discovery.
 for(const defaults of [12] as const) test(`native unified live results (defaults ${defaults}): discovery progress, then each record and its Evidence while the run reads; a mid-run edit guides later admissions; pause and resume`,async({page},info)=>{
   test.setTimeout(30*60_000)
   test.skip(!process.env.FREE_REAL_EXTRACT_URL,'Requires an explicitly selected real reasoning server.')
@@ -626,7 +639,7 @@ for(const defaults of [12] as const) test(`native unified live results (defaults
   const shot=(name:string)=>page.screenshot({path:info.outputPath(`${name}.png`)})
   const timeline:unknown[]=[]
   try {
-    await loginResearcher(page,randomUUID())
+    await loginWithNativeConversion(page)
     const project=(await (await page.request.post('/api/project-contexts',{headers:{Origin:E2E_ORIGIN},data:{name:'Live results catalogue'}})).json()).projectContext.projectContextId as string
     const ingestion=await settle(page,project,await admit(page,project,textPdf(liveCataloguePages()),'live-catalogue.pdf'),300_000)
     if(ingestion.status!=='succeeded')throw new Error(`Live source was not published: ${JSON.stringify(ingestion)}`)
@@ -766,7 +779,7 @@ test('a real bounded Article retains two title readings through worker publicati
     title:prompt.includes('ARTICLE TITLE:')?'Ecology of Rivers':prompt.includes('CITED TITLE:')?'A History of Clocks':null,
   })})
   try {
-    await loginResearcher(page,randomUUID())
+    await loginWithNativeConversion(page)
     const headers={Origin:E2E_ORIGIN}
     const created=await page.request.post('/api/project-contexts',{headers,data:{name:'Bounded title readings'}})
     expect(created.status()).toBe(201)
@@ -1025,16 +1038,175 @@ async function fetchAllDurableValues(page: Page, extractionId: string) {
   return values
 }
 
-test('full Studio API -> DBOS -> Parsing Service: Article row_blocks="auto" + parallel source_batch NeedsCall', async ({ page }, info) => {
+async function startPdfCatalog(page: Page, pdf: Buffer) {
+  await loginResearcher(page, randomUUID())
+  const headers = { Origin: E2E_ORIGIN }
+  const created = await page.request.post('/api/project-contexts', { headers, data: { name: 'PDF catalogue' } })
+  expect(created.status(), await created.text()).toBe(201)
+  const project = (await created.json()).projectContext.projectContextId as string
+  const ingestion = await settle(page, project, await admit(page, project, pdf, 'catalogue.pdf'), 120_000)
+  if (ingestion.status !== 'succeeded') throw new Error('The catalogue PDF was not published.')
+  const sourceId = ingestion.sourceDocumentId
+  const reopen = await page.request.get(`/api/project-contexts/${project}/source-documents/${sourceId}/reopen`)
+  const { sourceRepresentation } = documentReopenResponseSchema.parse(await reopen.json())
+  const schema = await page.request.post('/api/schema-revisions', {
+    headers, data: { projectContextId: project, recordScope: 'records', recordDescription: 'One numbered site. Copy only the site name, the material found and the year. Ignore headings.', schemaNodes: siteNodes },
+  })
+  expect(schema.status(), await schema.text()).toBe(201)
+  const id = randomUUID()
+  const admitted = await page.request.post('/api/extractions', {
+    headers, data: { id, sourceRepresentationRevisionId: sourceRepresentation.sourceRepresentationId,
+      schemaRevisionId: (await schema.json()).revision.schemaRevisionId, strategy: 'CATALOG', method: activeMethod(null, {}, 'CATALOG') },
+  })
+  expect(admitted.status(), await admitted.text()).toBe(201)
+  const root = `/api/extractions/${id}/durable`
+  const head = async () => (await page.request.get(root)).json()
+  const status = async () => {
+    const current = await head()
+    if (current.status === 'FAILED') throw new Error('The PDF catalogue extraction failed.')
+    return current.status
+  }
+  return { id, root, project, sourceId, head, status }
+}
+
+const firstSites = [
+  { site: 'Hill', finds: 'pottery', year: 1801 },
+  { site: 'Valley', finds: 'flint', year: 1802 },
+]
+
+async function reviewPdfCatalog(page: Page, run: Awaited<ReturnType<typeof startPdfCatalog>>,
+  expected: typeof firstSites, pages: number[]) {
+  const { id, project, sourceId, head } = run
+  const state = await head()
+  expect(state.selection.resolved.options).toMatchObject({ reader: 'vision-v1', strategy: 'catalog' })
+  expect(state.recordsFinal).toBe(true)
+  const values = await fetchAllDurableValues(page, id)
+  // Pagination orders values by ID. The path carries the order of the records on the page.
+  const groups = Map.groupBy(values, value => value.recordId)
+  const records = [...groups.values()].sort((a, b) => Number(a[0]!.path[1]) - Number(b[0]!.path[1]))
+  expect(records.map((record, index) => {
+    expect(record).toHaveLength(3)
+    const expectedPage = pages[index]
+    for (const value of record) {
+      expect(value.path[1]).toBe(index)
+      expect(value.links.some(link => link.evidenceAnchorId.startsWith('b_p' + expectedPage + '_'))).toBe(true)
+    }
+    return Object.fromEntries(record.map(value => [value.fieldId, value.modelValue]))
+  })).toEqual(expected)
+  const site = values.find(value => value.modelValue === 'Hill')!
+  const anchor = site.links.find(link => link.evidenceAnchorId.startsWith('b_p1_'))
+  expect(anchor).toBeDefined()
+  await page.goto(`/projects/${project}/documents/${sourceId}?extractionId=${id}&value=${encodeURIComponent(site.id)}`)
+  await openRailView(page, 'Results')
+  await expect(page.getByRole('region', { name: 'Review site', exact: true })).toBeVisible()
+  await expect(page.locator(`.parsed-evidence-highlight[data-evidence-anchor-id="${anchor!.evidenceAnchorId}"]`).first()).toBeVisible({ timeout: 30_000 })
+  return values
+}
+
+test('a default Catalog run keeps physical order and review links across nine pages', async ({ page }, info) => {
+  const scripted = !process.env.FREE_REAL_EXTRACT_URL
+  test.setTimeout(scripted ? 300_000 : 20 * 60_000)
+  const service = await startRealService(info.outputPath('pdf-catalog-worker.log'))
+  try {
+    // Three windows. The middle one is already admitted at Pause, the last must wait until Resume.
+    const divider = ['Catalogue notes']
+    const pdf = textPdf([
+      ['Site catalogue', '1. Hill: pottery dated 1801.', '2. Valley: flint dated 1802.'],
+      divider, divider, divider, ['3. Ridge: flint dated 1803.'],
+      divider, divider, divider, ['4. Lake: pottery dated 1804.'],
+    ])
+    if (scripted) service.holdExtractionMatching(/Ridge: flint/)
+    const run = await startPdfCatalog(page, pdf)
+    const { id, project, sourceId, head, status } = run
+    const savedBeforeResume: Awaited<ReturnType<typeof fetchAllDurableValues>> = []
+    if (scripted) {
+      await expect.poll(async () => {
+        await status()
+        return service.extractionHeld()
+      }, { timeout: 120_000 }).toBe(true)
+      const prefix = await fetchAllDurableValues(page, id)
+      expect(prefix).toHaveLength(6)
+      expect((await head()).recordsFinal).toBe(false)
+      await page.goto(`/projects/${project}/documents/${sourceId}?extractionId=${id}`)
+      await openRailView(page, 'Results')
+      await page.getByRole('button', { name: 'Pause extraction', exact: true }).click()
+      await expect(page.getByText('Pausing', { exact: true }).first()).toBeVisible()
+      service.releaseExtraction()
+      await expect.poll(status, { timeout: 60_000 }).toBe('PAUSED')
+      const paused = await fetchAllDurableValues(page, id)
+      expect(paused).toHaveLength(9)
+      expect(paused.find(value => value.modelValue === 'Ridge')?.links.some(
+        link => link.evidenceAnchorId.startsWith('b_p5_'))).toBe(true)
+      savedBeforeResume.push(...prefix, ...paused)
+      expect(service.modelCalls()).toBe(2)
+      expect((await head()).counts.inFlight).toBe(0)
+      await page.getByRole('button', { name: 'Resume extraction', exact: true }).click()
+    }
+    await expect.poll(status, { timeout: scripted ? 120_000 : 900_000 }).toBe('COMPLETED')
+    if (scripted) expect(service.modelCalls()).toBe(3)
+    const values = await reviewPdfCatalog(page, run, [
+      ...firstSites,
+      { site: 'Ridge', finds: 'flint', year: 1803 },
+      { site: 'Lake', finds: 'pottery', year: 1804 },
+    ], [1, 1, 5, 9])
+    for (const saved of savedBeforeResume) {
+      expect(values.find(v => v.id === saved.id)).toMatchObject({
+        path: saved.path, modelValue: saved.modelValue, links: saved.links,
+      })
+    }
+  } finally {
+    await service.close()
+  }
+})
+
+test('local RapidOCR positions reach Catalog review on a raster-only source', async ({ page }, info) => {
+  test.setTimeout(process.env.FREE_REAL_EXTRACT_URL ? 20 * 60_000 : 300_000)
+  const service = await startRealService(info.outputPath('pdf-scan-worker.log'))
+  try {
+    const pdf = await rasterPdf(page, [
+      '<!doctype html><html><body style="font:40px/2 Arial,sans-serif;margin:80px;color:#111;background:white">' +
+      '<h1 style="font-size:48px">Site catalogue</h1><p>1. Hill: pottery dated 1801.</p>' +
+      '<p>2. Valley: flint dated 1802.</p></body></html>',
+    ])
+    expect(pdf.includes(Buffer.from('/Font'))).toBe(false)
+    expect(pdf.includes(Buffer.from('/Subtype /Image'))).toBe(true)
+    const run = await startPdfCatalog(page, pdf)
+    await expect.poll(run.status, { timeout: process.env.FREE_REAL_EXTRACT_URL ? 900_000 : 120_000 }).toBe('COMPLETED')
+    const values = await reviewPdfCatalog(page, run, firstSites, [1, 1])
+    const marks = new Set<string>()
+    for (const value of values) {
+      expect(value.processing).toBe('saved')
+      const box = value.evidence.find(({ producer }) => 'kind' in producer && producer.kind === 'box')
+      expect(box?.producer).toMatchObject({
+        kind: 'box', source: 'ocr', page: 1, boxes_pt: [expect.any(Array)], text: expect.stringMatching(/\S/),
+      })
+      expect(value.links.some(link => link.evidenceAnchorId === box!.anchorId)).toBe(true)
+      marks.add(box!.anchorId)
+    }
+    expect(marks.size).toBe(6)
+
+    const history = await (await page.request.get(`${run.root}/history`)).json()
+    const captures = history.captures.filter((item: { request: unknown }) => item.request)
+    expect(captures).toHaveLength(1)
+    expect(captures[0].request.composer).toBe(2)
+    expect(captures[0].request.body.imageRefs).toHaveLength(1)
+    expect(captures[0].outputDigest).toBeTruthy()
+    expect(JSON.stringify(captures).includes('data:image/')).toBe(false)
+  } finally {
+    await service.close()
+  }
+})
+
+test('full Studio API -> DBOS -> Parsing Service: Article reads the original table PDF with image references', async ({ page }, info) => {
   test.setTimeout(20 * 60_000)
   test.skip(!process.env.FREE_REAL_EXTRACT_URL, 'Requires an explicitly selected real reasoning server.')
-  const service = await startRealService(info.outputPath('real-article-row-blocks-worker.log'))
+  const service = await startRealService(info.outputPath('real-article-pdf-worker.log'))
   try {
     await loginResearcher(page, randomUUID())
     const headers = { Origin: E2E_ORIGIN }
     const created = await page.request.post('/api/project-contexts', {
       headers,
-      data: { name: 'Real Article row_blocks E2E' },
+      data: { name: 'Real Article PDF E2E' },
     })
     expect(created.status(), await created.text()).toBe(201)
     const project = (await created.json()).projectContext.projectContextId as string
@@ -1076,7 +1248,7 @@ test('full Studio API -> DBOS -> Parsing Service: Article row_blocks="auto" + pa
     expect(configRes.ok(), await configRes.text()).toBeTruthy()
     const modelConfig = getModelConfigResponseSchema.parse(await configRes.json())
     const method = activeMethod(modelConfig.config.extractionModels, modelConfig.config.extractionSettings, 'ARTICLE')
-    expect('article' in method.settings && method.settings.article.row_blocks).toBe('auto')
+    expect(method.settings).toEqual({ reader: 'vision-v1' })
 
     const extractionId = randomUUID()
     const admitRes = await page.request.post('/api/extractions', {
@@ -1099,28 +1271,27 @@ test('full Studio API -> DBOS -> Parsing Service: Article row_blocks="auto" + pa
     }, { timeout: 900_000, intervals: [1000] }).toBe('COMPLETED')
 
     const durable = await (await page.request.get(root)).json()
-    expect(durable.selection?.resolved?.options?.article?.row_blocks).toBe('auto')
+    expect(durable.selection?.resolved?.options).toMatchObject({ reader: 'vision-v1', strategy: 'article' })
     expect(durable.attempt?.id).toBeTruthy()
 
     const historyRes = await page.request.get(`${root}/history`)
     expect(historyRes.ok(), await historyRes.text()).toBeTruthy()
     const history = await historyRes.json() as {
-      effective: { configuration?: { options?: { article?: { row_blocks?: string } } } }[]
-      captures: { id: string; descriptor: { stage: string }; request: { provider?: { model?: string } } | null; outputDigest: string | null }[]
+      effective: { configuration?: { options?: { reader?: string } } }[]
+      captures: { id: string; request: { composer: number; body: { imageRefs?: unknown[] }; provider?: { model?: string } } | null; outputDigest: string | null }[]
     }
     expect(history.effective.length).toBeGreaterThan(0)
-    expect(history.effective[0]?.configuration?.options?.article?.row_blocks).toBe('auto')
+    expect(history.effective[0]?.configuration?.options?.reader).toBe('vision-v1')
 
     const captures = history.captures.filter((capture) => capture.request !== null)
-    const recordCaptures = captures.filter((capture) => capture.descriptor.stage === 'record')
-    const groundingCaptures = captures.filter((capture) => capture.descriptor.stage === 'grounding')
-    expect(recordCaptures.length).toBeGreaterThanOrEqual(2)
-    expect(groundingCaptures.length).toBeGreaterThanOrEqual(1)
+    expect(captures.length).toBeGreaterThan(0)
+    expect(captures.every(({ request }) => request?.composer === 2 && Boolean(request.body.imageRefs?.length))).toBe(true)
+    expect(JSON.stringify(captures)).not.toContain('data:image/')
     expect(captures.every((capture) => Boolean(capture.outputDigest))).toBe(true)
     expect(captures.some((capture) => capture.request?.provider?.model === process.env.FREE_REAL_EXTRACT_MODEL)).toBe(true)
 
     const callWorkflows = await service.keiWorkflows(`kei-call:${durable.attempt.id as string}:`)
-    expect(callWorkflows.length).toBeGreaterThanOrEqual(2)
+    expect(callWorkflows.length).toBeGreaterThanOrEqual(1)
     expect(callWorkflows.every((wf) => wf.status === 'SUCCESS')).toBe(true)
 
     const savedValues = await fetchAllDurableValues(page, extractionId)
@@ -1132,7 +1303,7 @@ test('full Studio API -> DBOS -> Parsing Service: Article row_blocks="auto" + pa
     expect(entriesValue!.evidence.length).toBeGreaterThan(0)
     expect(entriesValue!.evidence.some((link) => {
       const producer = link.producer
-      return producer.page >= 1 && (producer.bbox_pt !== null || ('location' in producer && (producer.location?.spans.length ?? 0) > 0))
+      return 'kind' in producer && producer.kind === 'box' && producer.page >= 1 && Boolean(producer.boxes_pt?.length)
     })).toBe(true)
 
     await page.goto(`/projects/${project}/documents/${sourceId}?extractionId=${extractionId}`)
@@ -1179,7 +1350,7 @@ test('Real OCR (surya-ocr-2 + KEI_OCR_PREFETCH=1): Studio/API -> DBOS -> Parsing
   if (process.env.KEI_OCR_PREFETCH === undefined) process.env.KEI_OCR_PREFETCH = '1'
   const service = await startRealService(info.outputPath('real-ocr-prefetch-worker.log'))
   try {
-    await loginResearcher(page, randomUUID())
+    await loginWithNativeConversion(page)
     const headers = { Origin: E2E_ORIGIN }
     const created = await page.request.post('/api/project-contexts', {
       headers,
@@ -1265,7 +1436,7 @@ test('Real OCR (surya-ocr-2 + KEI_OCR_PREFETCH=1): Studio/API -> DBOS -> Parsing
     expect(configRes.ok(), await configRes.text()).toBeTruthy()
     const modelConfig = getModelConfigResponseSchema.parse(await configRes.json())
     const method = activeMethod(modelConfig.config.extractionModels, modelConfig.config.extractionSettings, 'ARTICLE')
-    expect('article' in method.settings && method.settings.article.row_blocks).toBe('auto')
+    expect(method.settings).toEqual({ reader: 'vision-v1' })
 
     const extractionId = randomUUID()
     const admitRes = await page.request.post('/api/extractions', {
@@ -1291,7 +1462,7 @@ test('Real OCR (surya-ocr-2 + KEI_OCR_PREFETCH=1): Studio/API -> DBOS -> Parsing
     expect(savedValues.some((value) => value.processing === 'saved')).toBe(true)
     expect(savedValues.some((value) => value.processing === 'saved' && value.evidence.some((link) => {
       const producer = link.producer
-      return producer.page >= 1 && (producer.bbox_pt !== null || ('location' in producer && (producer.location?.spans.length ?? 0) > 0))
+      return 'kind' in producer && producer.kind === 'box' && producer.page >= 1 && Boolean(producer.boxes_pt?.length)
     }))).toBe(true)
   } finally {
     if (previousPrefetch === undefined) delete process.env.KEI_OCR_PREFETCH

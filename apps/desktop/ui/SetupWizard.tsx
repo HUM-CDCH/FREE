@@ -4,6 +4,7 @@ import type { Spec } from '../src/connections.ts'
 import { recommend, type HardwareAdvice } from '../src/hardware.ts'
 import { COMPONENT_KINDS, MODEL_KINDS, OCR_MODEL_LABELS, OCR_MODELS, models, type OcrModel } from '../src/models.ts'
 import type { ComponentInventory, ComponentKind, QueueItemStatus, Status } from '../src/preparation.ts'
+import { rapidocr, rapidocrVersion } from '../src/rapidocr.ts'
 import {
   CodexRuntimeCard,
   NewConnection,
@@ -55,10 +56,10 @@ const CARD_META: Record<ComponentKind, { title: string; role: string; descriptio
     role: 'OCR',
     description: 'Alternative local OCR engine for scanned pages and dense layouts.',
   },
-  tesseract: {
-    title: 'Word highlights on scans — Tesseract 5',
+  rapidocr: {
+    title: 'Word highlights on scans — RapidOCR',
     role: 'Optional',
-    description: 'Locate individual words on scanned pages. Includes English, Danish, German and French. Your OCR engine stays the same.',
+    description: 'Locate words on scans offline. The PDF reader works without this download. Your OCR engine for imports stays the same.',
   },
   cuda: {
     title: 'NVIDIA GPU Acceleration (CUDA)',
@@ -88,7 +89,7 @@ export function initialWizardSelection(
     support: false,
     surya: !suryaInstalled && !ocrInstalled,
     ocr: ocrInstalled || preferredOcr === 'granite_docling_v2_2b',
-    tesseract: false,
+    rapidocr: false,
     cuda: !cudaInstalled && cudaOffered && !!advice?.cuda.preselect,
   }
 }
@@ -164,7 +165,7 @@ export function remainingQueueItems(
     for (const item of preparation.queue) {
       if (item.state === 'ready') continue
       const inv = inventory.find(entry => entry.kind === item.kind)
-      const revision = inv?.revision ?? (item.kind !== 'cuda' && item.kind !== 'tesseract' ? models[item.kind].revision : undefined)
+      const revision = inv?.revision ?? (item.kind !== 'cuda' && item.kind !== 'rapidocr' ? models[item.kind].revision : undefined)
       if (revision) remaining.push({ kind: item.kind, revision })
     }
     return remaining
@@ -174,7 +175,7 @@ export function remainingQueueItems(
   }
   if (preparation && preparation.state !== 'ready' && !isKindInstalled(inventory, preparation.kind)) {
     const inv = inventory.find(entry => entry.kind === preparation.kind)
-    const revision = inv?.revision ?? (preparation.kind !== 'cuda' && preparation.kind !== 'tesseract' ? models[preparation.kind].revision : undefined)
+    const revision = inv?.revision ?? (preparation.kind !== 'cuda' && preparation.kind !== 'rapidocr' ? models[preparation.kind].revision : undefined)
     if (revision) return [{ kind: preparation.kind, revision }]
   }
   return []
@@ -213,6 +214,10 @@ export function queueRowStatus(item: QueueItemStatus): { label: string; tone: 'n
   }
 }
 
+export function componentSource(item: ComponentInventory) {
+  return item.kind === 'rapidocr' ? `PyPI · RapidOCR ${rapidocrVersion} (${item.repo})` : item.repo
+}
+
 export function fallbackInventory(cuda: { repo: string; revision: string; size: number; expanded: number; installed: boolean } | null): ComponentInventory[] {
   const base: ComponentInventory[] = MODEL_KINDS.map(kind => ({
     kind,
@@ -222,6 +227,14 @@ export function fallbackInventory(cuda: { repo: string; revision: string; size: 
     installed: false,
     partialBytes: 0,
   }))
+  base.push({
+    kind: 'rapidocr',
+    repo: rapidocr.repo,
+    revision: rapidocr.revision,
+    size: rapidocr.files[0].size,
+    installed: false,
+    partialBytes: 0,
+  })
   if (cuda) {
     base.push({
       kind: 'cuda',
@@ -563,7 +576,7 @@ export default function SetupWizard({
                             <dl className="mt-1 space-y-0.5 text-compact">
                               <div>
                                 <dt className="inline font-semibold text-ink">Repository: </dt>
-                                <dd className="inline font-mono text-ink">{kind === 'tesseract' && 'PyPI tesserocr 2.13.0 + GitHub '}{inv.repo}</dd>
+                                <dd className="inline font-mono text-ink">{componentSource(inv)}</dd>
                               </div>
                               <div>
                                 <dt className="inline font-semibold text-ink">Revision: </dt>
@@ -612,7 +625,7 @@ export default function SetupWizard({
                   Total download size for missing selected items: {formatBytes(missingBytes)}
                 </p>
                 <p>
-                  Downloads from Hugging Face, PyPI or GitHub start only when you confirm and are verified locally with SHA-256. Your PDFs stay on this device.
+                  FREE downloads the selected components from Hugging Face or PyPI only when you confirm. It verifies each download locally with SHA-256. No PDF content is sent during setup.
                 </p>
               </div>
 

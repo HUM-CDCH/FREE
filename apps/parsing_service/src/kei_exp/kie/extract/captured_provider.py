@@ -1,7 +1,9 @@
-"""Version 1 transport: send the saved HTTP body without recomposition; a streamed call adds only the provider's
-stream and usage options."""
+"""Captured transport for version 1 text requests and version 2 (`composer=2`) reference-only multimodal
+hydration: sends the saved HTTP body without recomposition (attaching verified `image_url` data URIs
+strictly in memory for `composer=2`), and adds only the provider's stream and usage options."""
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 import json
 import threading
 import time
@@ -9,21 +11,45 @@ import unicodedata
 
 import requests
 
-_ORIG_REQUESTS_POST = requests.post
+from kei_exp.provider_http import post, require_success
+from kei_exp.kie.extract.calls import WHITESPACE_LOOP
+from kei_exp.kie.extract.llm import UNSUPPORTED, ModelOutputError, RateLimitError, Reply, _reply, _with_images
+
+
 _THREAD_LOCAL = threading.local()
 
 
-def _http_post(url: str, *, json: dict, timeout: float, stream: bool = False):
-    if requests.post is not _ORIG_REQUESTS_POST:
-        return requests.post(url, json=json, timeout=timeout, **({"stream": True} if stream else {}))
-    session = getattr(_THREAD_LOCAL, "session", None)
-    if session is None:
-        session = requests.Session()
-        _THREAD_LOCAL.session = session
-    return session.post(url, json=json, timeout=timeout, **({"stream": True} if stream else {}))
+def _http_post(url, **options):
+    return post(url, pool=_THREAD_LOCAL, **options)
 
-from kei_exp.kie.extract.calls import WHITESPACE_LOOP
-from kei_exp.kie.extract.llm import UNSUPPORTED, ModelOutputError, Reply, _reply
+
+def render_vision_images(image_refs: list[dict], pdf_path: Path) -> list[tuple[str, bytes]]:
+    """Render the same verified images for the durable worker and Desktop."""
+    from kei_exp.kie.vision.page_index import durable_index
+    from kei_exp.kie.vision.protocol import ImageRef
+
+    doc = durable_index(pdf_path, ocr_words=False)
+    if doc.error is not None:
+        raise ValueError(f"cannot hydrate vision imageRefs: {doc.error}")
+    return doc.verified_images([ImageRef(**ref) for ref in image_refs])
+
+
+def hydrate_vision_http_request(body: dict, pdf_path: Path, *, adapter: str = "instruct") -> dict:
+    """Keep operator CLI and HTTP templates text-only at rest. Hydrate only after digest checks."""
+    from kei_exp.kie.extract.durable import vision_image_reserve
+
+    http_request = body["httpRequest"]
+    refs = body.get("imageRefs")
+    if not refs or len(refs) > 4:
+        raise ValueError("invalid vision image count")
+    rendered = render_vision_images(refs, pdf_path)
+    if adapter in ("codex-cli", "claude-code"):
+        return {**http_request, "images": rendered, "image_reserve": vision_image_reserve(refs)}
+    messages = [dict(msg) for msg in http_request.get("messages") or ()]
+    if len(messages) != 2 or messages[1].get("role") != "user" or not isinstance(messages[1].get("content"), str):
+        raise ValueError("vision httpRequest requires text-only template messages before hydration")
+    messages[1]["content"] = _with_images(messages[1]["content"], rendered)
+    return {**http_request, "messages": messages}
 
 # Consecutive whitespace between JSON tokens that ends a first schema-constrained reply as a loop. The longest run in
 # normal entry replies measured 13; the 2026-12-02 loops reached 256 within 364 characters, not at the 32k context.
@@ -178,6 +204,8 @@ class CapturedChat:
         if self.on_text is not None or guard is not None:
             return self._streamed(started, guard)
         response=_http_post(self.provider["url"],json=self.payload,timeout=self.provider["timeout"])
+        if getattr(response, "status_code", None) == 429:
+            raise RateLimitError("HTTP 429 rate limited", response=response)
         if "response_format" in self.payload and response.status_code==400 and UNSUPPORTED.search(response.text):
             raise FormatRefused()
         return _reply(response,started,(), on_content=self.capture_scores if self.payload.get("logprobs") else None)
@@ -185,6 +213,8 @@ class CapturedChat:
     def _streamed(self, started, guard):
         body={**self.payload,"stream":True,"stream_options":{"include_usage":True}}
         with _http_post(self.provider["url"],json=body,timeout=self.provider["timeout"],stream=True) as response:
+            if getattr(response, "status_code", None) == 429:
+                raise RateLimitError("HTTP 429 rate limited", response=response)
             if "response_format" in self.payload and response.status_code==400 and UNSUPPORTED.search(response.text):
                 raise FormatRefused()
             if not response.headers.get("content-type","").startswith("text/event-stream"):
@@ -194,7 +224,7 @@ class CapturedChat:
                 if self.on_text is not None:
                     self.on_text(reply.text)
                 return reply
-            response.raise_for_status()
+            require_success(response)
             text,finish,usage=[],None,{}
             probabilities = [] if self.payload.get("logprobs") else None
             for line in response.iter_lines():

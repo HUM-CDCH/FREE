@@ -13,7 +13,7 @@ import json
 import threading
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 from uuid import uuid4
 
 from kei_exp.kie.extract.calls import MAX_WHITESPACE, Call, looped
@@ -113,6 +113,16 @@ def call_identity_key(
     return digest([base, ordinal]), scope, ordinal
 
 
+def vision_image_reserve(image_refs) -> int:
+    """Upper-bound image token reserve, always >= 1500 per page to satisfy `vision.sql`."""
+    total = 0
+    for ref in image_refs:
+        w = int(ref["width_px"] if isinstance(ref, dict) else ref.width_px)
+        h = int(ref["height_px"] if isinstance(ref, dict) else ref.height_px)
+        total += max(1500, ((w * h) // 784) + 128)
+    return total
+
+
 def validate_call_budget(
     counter,
     system: str,
@@ -170,6 +180,7 @@ class CapturePlanner:
         self.discovery = None  # discovery's progress while its windows are called (retained.discovering)
         self._lines = threading.local()  # labelled source lines for the next discovery capture
         self._ordinals = {}
+        self._vision_windows = {}
         self._lock = threading.Lock()
 
     def discovering(self, found, lines):
@@ -222,14 +233,21 @@ class CapturePlanner:
             raise Boundary()
 
     def plan_execution(self, stage, execution):
-        """A method's execution record (its effective settings, discovery windows included) kept as the attempt's
-        plan for `stage`, with no units: a record of how the run reads, never a gate. `stage` names the record's
-        digest, so a changed record is another plan, never a publication conflict. While the attempt does not run it
-        is left for the next planning round to publish."""
+        """Keep an immutable execution record. Historical discovery names its stage by digest."""
         manifest = {"plannerVersion": 1, "selectionId": self.selection["id"],
                     "sourceGeneration": self.lease.state["source"]["generation"], "units": [], "coverage": {},
                     "execution": execution}
-        self.lease.call("publish_plan", str(uuid4()), stage, manifest)
+        return self.lease.call("publish_plan", str(uuid4()), stage, manifest)
+
+    def check_index(self) -> None:
+        if getattr(self.lease, "control_requested", False):
+            raise Boundary()
+
+    def pin_vision_index(self, index_digest: str) -> None:
+        # A fixed stage makes an OCR change a plan conflict before it can create new paid calls.
+        if self.plan_execution("vision-index", {"indexDigest": index_digest}) is None:
+            raise Boundary()
+        self._vision_windows = self.lease.call("read_vision_windows")
 
     # shortcut: already-affected Extractions stay absent because completed contexts are masked, upgrade with an
     # explicit backfill; today reprocessing a saved sibling unmasks the whole Article record and restores them.
@@ -542,6 +560,185 @@ class CapturePlanner:
                 continue
             examples = proposed
         return examples, omissions
+
+    @staticmethod
+    def _vision_window_key(stage, window_id, schema, policy):
+        # A logical window has one immutable request in a generation. Re-encoding
+        # a page, or changing the prompt, cannot mint a fresh paid unit on Resume.
+        # Distinct synthesis groups can select the very same physical pages.
+        group = ()
+        if (policy or {}).get("synthesis"):
+            target = (schema or {}).get("properties", {}).get("data", {})
+            group = sorted(target.get("properties", {}))
+        return digest(["vision-v1", stage, window_id, group])
+
+    def _has_saved_subwindow(self, refs):
+        """A saved child also pins the split when the parent had no billable request."""
+        from kei_exp.kie.vision.protocol import reading_window_id
+
+        # At most four pages. Include nested splits and either half of a partial replay.
+        if self._vision_windows and len(refs) > 1:
+            for i, first in enumerate(refs):
+                for last in refs[i:]:
+                    child = reading_window_id(first.page, last.page)
+                    if self._vision_window_key("extract", child, None, None) in self._vision_windows:
+                        return True
+        return False
+
+    def _vision_unit(self, chat, stage, window_id, refs, system, user, schema, max_tokens, policy):
+        key = self._vision_window_key(stage, window_id, schema, policy)
+        scope = digest([chat.model, system, user, schema, max_tokens, refs, policy])
+        if key in self._vision_windows and self._vision_windows[key] not in ("split", scope):
+            raise ValueError("PDF window changed since admission")
+        return key, scope
+
+    def vision_fits_budget(self, chat, *, stage, window_id, system, user, schema, max_tokens, image_refs,
+                           reply_policy=None):
+        """Replay a saved partition before consulting today's tokenizer or context."""
+        key, _ = self._vision_unit(chat, stage, window_id, [asdict(r) for r in image_refs],
+                                   system, user, schema, max_tokens, reply_policy)
+        if key in self._vision_windows:
+            return self._vision_windows[key] != "split"
+        if stage == "extract" and not reply_policy and self._has_saved_subwindow(image_refs):
+            return False
+        role = ROLE.get(stage, "fields")
+        if role not in self.counters:
+            self.counters[role] = counter_for(chat)
+        try:
+            count, limit, reserve = validate_call_budget(
+                self.counters[role], system, user, schema, max_tokens, None, chat,
+            )
+            fits = count + vision_image_reserve(image_refs) + reserve <= limit
+        except ValueError:
+            fits = False
+        # A real call records its own plan. Only a split needs an extra marker.
+        if not fits and stage == "extract" and len(image_refs) > 1 and not reply_policy:
+            if self.plan_execution("vision-split:" + key, {"split": True}) is None:
+                raise Boundary()
+        return fits
+
+    def _fallback_vision(self, parent, parent_key, *, priority: int) -> dict:
+        """Separately captured `composer=2` retry without `response_format`, preserving `imageRefs`."""
+        key = digest([parent_key, "vision-format-fallback", 1])
+        manifest = {
+            "plannerVersion": 1,
+            "selectionId": self.selection["id"],
+            "sourceGeneration": self.lease.state["source"]["generation"],
+            "units": [{"key": key}],
+            "coverage": {"dependency": parent["checkpoint"]["outputDigest"]},
+        }
+        plan = self.lease.call("publish_plan", str(uuid4()), "fallback:" + key, manifest)
+        if plan is None:
+            raise Boundary()
+        descriptor = {**parent["descriptor"], "ordinal": 0, "planDigest": plan["digest"], "derivedFrom": parent["id"]}
+        capture = self.lease.call("capture_unit", str(uuid4()), key, descriptor)
+        if capture is None:
+            raise Boundary()
+        if capture["checkpoint"] is not None:
+            fb_out = capture["checkpoint"]["output"]
+            refused_calls = list(parent["checkpoint"]["output"].get("calls") or [])
+            fb_calls = list(fb_out.get("calls") or [])
+            return {**fb_out, "calls": [*refused_calls, *fb_calls]}
+        if capture["input"] is None:
+            request = deepcopy(parent["input"]["request"])
+            request["body"]["httpRequest"].pop("response_format", None)
+            self.lease.call("finalize_input", capture["id"], request)
+        with self._lock:
+            self.pending[capture["id"]] = key
+            self.roles[capture["id"]] = parent["descriptor"]["role"]
+            self.priorities[capture["id"]] = priority
+        raise NeedsCall()
+
+    def complete_vision(
+        self,
+        chat,
+        *,
+        stage: str,
+        window_id: str,
+        pages: tuple[int, ...],
+        image_refs: tuple,
+        system: str,
+        user: str,
+        schema: dict | None,
+        max_tokens: int,
+        reply_policy: dict | None = None,
+    ) -> dict | None:
+        """Durable `composer=2` capture storing lightweight `imageRefs` descriptors ONLY (zero base64 in Postgres).
+
+        Returns the saved checkpoint output dict once executed, or raises `NeedsCall` to schedule it.
+        """
+        role = ROLE.get(stage, "fields")
+        priority = call_priority(self.lease.state["effective"]["options"].get("start_page"), pages[0] if pages else None)
+        if not 1 <= len(image_refs) <= 4 or len(set(pages)) != len(pages) or tuple(ref.page for ref in image_refs) != pages:
+            raise ValueError("the PDF capture must reference each window page exactly once")
+        ref_dicts = [asdict(ref) for ref in image_refs]
+        key, scope = self._vision_unit(chat, stage, window_id, ref_dicts, system, user, schema, max_tokens, reply_policy)
+        if self._vision_windows.get(key) == "split":
+            raise ValueError("Cannot capture an already partitioned PDF window")
+        ordinal = 0
+        source = self.lease.state["source"]
+        manifest = {"plannerVersion": 1, "selectionId": self.selection["id"], "sourceGeneration": source["generation"],
+                    "units": [{"key": key, "scope": scope, "ordinal": ordinal}],
+                    "coverage": {"primarySource": digest({"user": user, "imageRefs": ref_dicts})}}
+        plan = self.lease.call("publish_plan", str(uuid4()), "call:" + key, manifest)
+        if plan is None:
+            raise Boundary()
+        self._vision_windows[key] = scope
+        capture = self.lease.call("capture_unit", str(uuid4()), key,
+            {"stage": stage, "scope": scope, "ordinal": ordinal, "planDigest": plan["digest"], "role": role})
+        if capture is None:
+            raise Boundary()
+        if capture["checkpoint"] is not None:
+            output = capture["checkpoint"]["output"]
+            if output.get("formatRefused"):
+                return self._fallback_vision(capture, key, priority=priority)
+            return output
+        if capture["input"] is None:
+            counter = self.counters.get(role) or counter_for(chat)
+            text_count, context, reserve = validate_call_budget(counter, system, user, schema, max_tokens, None, chat)
+            image_reserve = vision_image_reserve(ref_dicts)
+            candidates = capture.get("candidates", [])
+            if stage == "verification":
+                examples = []
+                omissions = [{"id": item["id"], "reason": "stage"} for item in candidates]
+            else:
+                examples, omissions = self._feedback(candidates, system, user, schema, reserve + image_reserve, counter)
+            if examples:
+                system += self._guidance(examples)
+                text_count = counter.request_tokens(system, user, schema)
+            count = text_count + image_reserve
+            if count + reserve > context:
+                raise ValueError("vision image and reply budget exceed the served context")
+            body = {
+                "stage": stage,
+                "record": None,
+                "system": system,
+                "user": user,
+                "schema": schema,
+                "max_tokens": reserve,
+                "max_whitespace": None,
+                "imageRefs": ref_dicts,
+            }
+            if reply_policy:
+                body["replyPolicy"] = reply_policy
+            if hasattr(chat, "request_body"):
+                body["httpRequest"] = chat.request_body(system=system, user=user, schema=schema, max_tokens=reserve)
+            effective = self.lease.state["effective"]["models"][role]
+            finalized = {
+                "provider": effective,
+                "composer": 2,
+                "tokenizer": counter.identity(),
+                "budget": {"counted": count, "context": context, "reserve": reserve},
+                "examples": examples,
+                "omissions": omissions,
+                "body": body,
+            }
+            self.lease.call("finalize_input", capture["id"], finalized)
+        with self._lock:
+            self.pending[capture["id"]] = key
+            self.roles[capture["id"]] = role
+            self.priorities[capture["id"]] = priority
+        raise NeedsCall()
 
     def saved_record(self, fields, scope, *, record=0, links=(), primary=(), disagreements=(), item_segments=None,
                      coverage_scopes=None, scope_index=None):

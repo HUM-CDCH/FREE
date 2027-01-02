@@ -35,8 +35,7 @@ LIGATURE = "\xae"  # StandardEncoding's fi, the built-in encoding of the standar
 
 @pytest.fixture(autouse=True)
 def no_reader(monkeypatch):
-    """These cases hold the text layer's rule alone, with Tesseract installed or not; a scan that rule does not place
-    is read from its page image in test_scan_mark.py."""
+    """Exercise the text layer alone. Image-only placement is covered in test_scan_mark.py."""
     monkeypatch.setattr(scan_mark, "available", lambda: False)
 
 
@@ -448,7 +447,7 @@ def assert_marked(links, evidence: Evidence) -> None:
 
 def test_article_links_carry_their_value_marks_while_running_and_when_final(tmp_path, caplog):
     run_dir, evidence = source(tmp_path, ["1. Hill 1827.", "2. Valley 1828."], pages=False)
-    request = run.ExtractRequest(schema=SCHEMA, options={"strategy": "article"})
+    request = run.ExtractRequest(schema=SCHEMA, options=run.historical_options("article"))
 
     def answer(system, user, schema):
         if "### Claims" in user:

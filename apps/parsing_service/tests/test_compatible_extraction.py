@@ -63,7 +63,7 @@ def test_compatible_endpoint_can_serve_multiple_models_and_read_source_selection
     monkeypatch.setattr(requests, "get", server.get)
     monkeypatch.setattr(requests, "post", server.post)
     assert api.list_extraction_models()["models"][0]["serving"]
-    request = run.ExtractRequest(schema=TREE, options={"strategy": "article"})
+    request = run.ExtractRequest(schema=TREE, options=run.historical_options("article"))
     result = run.dispatch(None, evidence(passages(["Été"])), request, models.chats_for(request.options))
     assert result["records"] == [{"title": "Été"}]
     assert result["evidence"][0]["location"]["raw"] == "Été"
@@ -130,3 +130,90 @@ def test_durable_capture_and_stream_keep_original_endpoint_and_context_across_co
     parsed, calls = complete(chat, counter=counter, **CALL)
     assert parsed == {"title": "Été"} and calls[-1].ok and calls[-1].counted_input_tokens > 100
     assert "".join(seen) == '{"title":"Été"}'
+
+
+@pytest.mark.parametrize("metadata, images", [
+    ({"input_modalities": ["text"]}, False),
+    ({"inputModalities": ["text", "IMAGE"]}, True),
+    ({"architecture": {"input_modalities": ["text"]}}, False),
+    ({"capabilities": {"vision": False}}, False),
+    ({"supports_vision": True}, True),
+    ({"input_modalities": ["text", "image"], "capabilities": {"vision": False}}, False),
+    ({"inputModalities": ["images"], "architecture": {"input_modalities": ["text"]}}, False),
+    ({"input_modalities": ["vision"], "architecture": {"inputModalities": ["text"]}}, False),
+    ({"supports_vision": True, "supportsVision": False}, False),
+    ({"vision": True, "capabilities": {"supportsVision": False}}, False),
+    ({"supportsVision": True, "capabilities": {"inputModalities": ["text"]}}, False),
+    ({"architecture": {"vision": False}, "capabilities": {"supports_vision": True}}, False),
+    ({"architecture": {"inputModalities": [" VISION "]}, "supports_vision": "false"}, True),
+    ({"capabilities": {"supportsVision": True}}, True),
+    ({"capabilities": ["chat"]}, None),
+    ({"input_modalities": []}, None),
+    ({}, None),
+])
+def test_pdf_destinations_respect_declared_modalities_before_checkpointing(monkeypatch, metadata, images):
+    from kei_exp import api
+
+    class Lease(MemoryLease):
+        pinned = None
+
+        def call(self, name, value):
+            assert name == "resolve_selection"
+            if value is not None:
+                self.pinned = {"configuration": deepcopy(value)}
+            return deepcopy(self.pinned)
+
+    probes = []
+
+    def catalog(url, **kwargs):
+        assert url == "https://gateway.test/v1/models"
+        assert kwargs == {"timeout": 3, "allow_redirects": False}
+        probes.append(1)
+        return Response(200, {"data": [
+            {"id": "other", "supports_vision": False},
+            {"id": ENV["KEI_EXTRACT_MODEL"], **metadata},
+        ]})
+
+    monkeypatch.setattr(models, "EXTRACT_MODELS", models.registry(ENV))
+    monkeypatch.setattr(requests, "get", catalog)
+    monkeypatch.setattr(requests, "post", lambda *_a, **_kw: pytest.fail("unexpected completion"))
+    listed, = api.list_extraction_models()["models"]
+    assert listed["serving"] and listed.get("images") is images
+    assert ("images" in listed) == (images is not None)
+    lease = Lease({**TREE, "recordScope": "document"})
+    lease.state["selection"]["resolved"] = {"options": {"strategy": "article", "reader": "vision-v1"}}
+    if images is False:
+        with pytest.raises(ValueError, match="cannot read PDF images"):
+            worker.effective(lease)
+        with pytest.raises(ValueError, match="cannot read PDF images"):
+            models.chats_for(run.Options())
+        assert not lease.pinned
+    else:
+        worker.effective(lease)
+        worker.effective(lease)  # A retry reopens the pinned selection without discovery.
+        models.chats_for(run.Options())
+    assert len(probes) == 3  # Listing, admission (one URL for both roles), direct CLI.
+
+
+@pytest.mark.parametrize("expected", [None, "reader"])
+@pytest.mark.parametrize("first, second, images", [
+    ({"inputModalities": ["text", "image"]}, {"vision": False}, False),
+    ({"vision": False}, {"supports_vision": True}, False),
+    ({}, {"architecture": {"inputModalities": ["images"]}}, True),
+    ({"vision": True}, {}, True),
+    ({}, {}, None),
+])
+def test_one_listing_combines_only_declarations_for_the_same_model(monkeypatch, expected, first, second, images):
+    from kei_exp.runtime import served_model
+
+    probes = []
+
+    def catalog(url, **kwargs):
+        probes.append(url)
+        return Response(200, {"data": [
+            {"id": "reader", **first}, {"id": "other", "vision": False}, {"id": "reader", **second},
+        ]})
+
+    monkeypatch.setattr(requests, "get", catalog)
+    assert served_model(ENV["KEI_EXTRACT_URL"], expected=expected) == (True, "reader", images)
+    assert probes == ["https://gateway.test/v1/models"]

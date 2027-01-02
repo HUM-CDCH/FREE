@@ -5,6 +5,11 @@ value mark; decides its open items "narrowing a mark to its value ... and the ga
 inside a table cell") and the Parsing Service's rule that Extraction reads canonical results only (it also reads the
 run's own `input.pdf`, to place a box and for nothing else).
 
+Amended 2027-01-02. [0050](0050-vision-first-extraction-and-box-evidence.md)
+defines new PDF Extractions. The block rules here continue to apply to
+historical text selections. The measurements below describe the reader
+used at capture. New crop readings use the shared RapidOCR worker.
+
 ## Context
 
 Every Evidence mark is its Evidence Anchor's block box ([0029](0029-article-evidence-locates-its-value.md)). The
@@ -94,16 +99,18 @@ placed from the page image, inside its Evidence Anchor's box. The anchor's own m
   position is then the text layer's, and some scans carry one shifted against the image. So the page is rendered and
   two things are required. The page must be in register: of the tokens its text layer places in OCR-read blocks, at
   least 20 can be judged and at least 80% lie on ink, with most of the nearby ink inside the box and a word gap beside
-  each side edge. And each of the value's own boxes must lie on ink. A block counts as read from the PDF's own text
-  only under the `native` or `hybrid` transcriber and with no crop; every other block is checked. A scan without a
+  each side edge. And each of the value's own boxes must lie on ink. A block without a crop counts as PDF text
+  under the `native` or `hybrid` transcriber or on a `page_index` page with word source `pdf`.
+  Every other block is checked. A scan without a
   text layer, or a page with too few tokens to judge, is left to the page image.
 - **Scanned pages from the page image, where no text layer places the value** (amended 2026-11-10, 2026-12-07,
   2026-12-19). A block the OCR model read, of one box and not a table cell (including a coarse OCR `Table` block with
   `table is None`), that the rule above did not place is read once more, only for where
   its words print: its crop of the rendered page (the block's box and 2 pt around it, bordered in its own paper
-  tone) goes to Tesseract, which returns words with their boxes. Words lying wholly outside the unpadded crop are
+  tone) goes to RapidOCR, which returns words with their boxes. Words lying wholly outside the unpadded crop are
   discarded as border artifacts, and words overlapping the crop that overshoot only into the paper-tone padding are
-  clamped to the crop bounds; `Scan.place` still grows every chosen word box by one pixel and refuses any mark that
+  clamped to the crop bounds. For words clear of the top and bottom edges, trim only leading and trailing pixel
+  rows that exactly match the paper tone across the entire crop. `Scan.place` grows every chosen word box by one pixel and refuses any mark that
   reaches past the crop's edge (`"at the crop's edge"`). Canonical text stays the only text; the second
   reading changes no value, span or anchor. Both readings are folded as above and aligned whole, and an occurrence is
   placed only if all of this holds:
@@ -120,7 +127,7 @@ placed from the page image, inside its Evidence Anchor's box. The anchor's own m
     independently (per-occurrence partial success, up to 64 marks total), rather than refused as `"printed twice"`;
   - the reading is in the order of its places: every word box lies in the crop, the words of a line overlap
     vertically, and the middles of the words rise along each line and of the lines down the crop. Each of the
-    value's word boxes, grown by one pixel (a third of a point: Tesseract's boxes shave the outermost ink), lies
+    value's word boxes, grown by one pixel (a third of a point) to include the outermost ink, lies
     inside the crop and clear of every other word's box. A touch between two boxes refuses only the occurrence beside it,
     not its block or validly isolated sibling occurrences.
 
@@ -131,11 +138,13 @@ placed from the page image, inside its Evidence Anchor's box. The anchor's own m
   seconds are left. Desktop reads within a 45-second round instead: a block is begun while at least 5 of its
   seconds are left and read for at most what is left, and a reading cut short by the round's end is not remembered.
   The reason counted is then the page image's, under `scan:`, in place of the text layer's.
-  Without Tesseract and its four language models installed nothing is read and nothing else changes.
+  The paper border shrinks on each axis as needed to fit 2,550 pixels. The crop keeps its
+  original resolution. If the crop itself exceeds this limit or the models are unavailable,
+  the block keeps its original mark.
   In the service, leave `FREE_SCAN_MARKS` unset or use `1`, `on`, `true` or `yes` to keep this default.
   The service trims whitespace and ignores case. Any other value, including an empty string, disables crop
-  readings. On Desktop (`FREE_DESKTOP=1`), only `FREE_SCAN_MARKS=1` opts in and the trusted system or
-  verified downloaded reader must have the pinned language files.
+  readings. On Desktop (`FREE_DESKTOP=1`), only `FREE_SCAN_MARKS=1` with the verified RapidOCR model
+  archive permits a local reading.
 - **Checked again and drawn by Studio.** `EvidenceLink.valueBoxes` and `EvidenceLink.alternativeBoxes` carry the
   boxes along with each group's occurrence index, canonical spans, and optional cell ID. Studio draws them for every
   placed occurrence directly from those groups, the active occurrence stronger, inside each anchor's mark, and
@@ -157,8 +166,8 @@ placed from the page image, inside its Evidence Anchor's box. The anchor's own m
   from, beside and at the value, repeated values, two columns the readers took in different orders and broke into
   different words, touching and nested boxes, words and lines out of order, punctuation, quotation marks and a
   hyphen at a line end; the alignment is held to
-  every alignment enumerated; and a scan with no text layer is placed with a stand-in reader and, where Tesseract
-  is installed (the worker image, CI), with Tesseract itself. On real documents the check uses a reader the rule
+  every alignment enumerated. Tests use both a stand-in reader and RapidOCR to place a value on a
+  scan without a text layer. On real documents the check uses a reader the rule
   does not:
   every box is compared with docling-parse's word cells, and each disagreement is looked at on a rendered page. Its
   pass rule is no box on a place the page does not print the value. That check needs documents that cannot be
@@ -189,11 +198,10 @@ placed from the page image, inside its Evidence Anchor's box. The anchor's own m
   Extractions audited hold no citation with spans on a page with no text layer), how often a cited value is whole
   words, a value of several words on real pixels (it is placed as the same per-word boxes), scripts and languages
   beyond the four models, and a block set in several columns under one box (constructed cases only).
-- The worker image carries Tesseract 5 (Debian's, with its English, Danish, German and French models; the packages
-  are not pinned), run as a process on one thread: 0.3 to 1.4 s a block on the measured crops, on the production
-  host. Its output there was byte for byte that of the build the measurements used. A reading is kept in the
+- The historical host took 0.3 to 1.4 s per block with four language models. This measurement predates
+  the switch to RapidOCR and does not estimate its latency. A reading is kept in the
   worker's memory, by the crop's pixels, for the later placements of the same block (512 readings, the least
-  recently used dropped first). Other languages are read with those four models and mostly refused.
+  recently used dropped first).
 - A mark from the page image is not deterministic as one from the PDF's characters is: a reading that fails, or a
   call that runs out of time after the worker dropped the reading, leaves a later placement of the same link without
   the mark an earlier one had. The snapshot that carries it is then another snapshot, never a conflicting one.

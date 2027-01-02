@@ -168,7 +168,7 @@ def test_native_health_listing_does_not_probe_a_chat_api(monkeypatch):
     from fastapi.testclient import TestClient
     from kei_exp import api
 
-    monkeypatch.setattr(api, "loaded_model", lambda _: (False, None))
+    monkeypatch.setattr(api, "served_model", lambda _, **kw: (False, None, None))
     monkeypatch.setattr(GLiFormerFields, "info", lambda _: {"protocol": 1, "model": gliformer.MODEL})
     listing = TestClient(api.app).get("/api/extraction-models").json()
     native = next(row for row in listing["models"] if row["key"] == "gliformer")

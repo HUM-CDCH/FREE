@@ -8,9 +8,11 @@ import json
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pypdfium2
 import pytest
+from PIL import Image
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject, RectangleObject
 
@@ -18,6 +20,7 @@ import ground_prediction as ground
 import grounding_words
 from grounding_match import locate, number
 from grounding_words import Word
+from kei_exp.kie import local_ocr
 
 
 def make_pdf(*pages):
@@ -95,6 +98,7 @@ def test_cli_separate_immutable_inputs_and_outputs(tmp_path, visual):
         assert not (out / "run.json").exists()
         payload = (out / "prediction.json").read_bytes()
     assert meta["prior"] == key and meta["key"] == ground.digest(payload)
+    assert meta["methods"] == []
     assert meta["ground_seconds"] > 0 and meta["duration"] == 3.25 + meta["ground_seconds"]
     methods = json.loads(gzip.decompress((out / "evidence.json.gz").read_bytes()))
     assert methods == ["existing", "pdf", "unresolved", "unresolved", "pdf", "unresolved", "unresolved"]
@@ -231,27 +235,88 @@ def test_ocr_for_missing_text_preserves_native_ambiguity_and_page_scope(monkeypa
     with pypdfium2.PdfDocument((doc / "input.pdf").read_bytes()) as pdf:
         result, methods = ground.annotate(pdf, prediction, time.monotonic() + 10, use_ocr=True)
     assert len(seen) == 1
-    assert methods[2:4] == ["unresolved", "tesseract"]
+    assert methods[2:4] == ["unresolved", "rapidocr"]
     assert result["field_citations"][2]["bbox"] is None
     assert prediction["field_citations"][3]["bbox"] is None
 
 
-def test_tesseract_uses_one_thread_and_only_normalized_word_boxes(monkeypatch):
-    from PIL import Image
+def test_rapidocr_normalizes_only_valid_pixel_boxes(monkeypatch):
+    def read(image, *, seconds):
+        assert image.mode == "L" and image.size == (100, 200)
+        assert 0 < seconds <= 10
+        return [
+            local_ocr.Word("Name", (2, 4, 12, 12), (1,)),
+            local_ocr.Word("Outside", (152, 50, 162, 58), (2,)),
+            local_ocr.Word("Negative", (-1, 50, 15, 58), (2,)),
+            local_ocr.Word("Empty", (0, 10, 0, 20), (2,)),
+        ]
 
-    def run(args, **kwargs):
-        assert args[0] == "tesseract" and args[-1] == "tsv"
-        assert kwargs["env"]["OMP_THREAD_LIMIT"] == "1"
-        assert 0 < kwargs["timeout"] <= 10
-        return subprocess.CompletedProcess(args, 0, stdout=(
-            b"level\tleft\ttop\twidth\theight\ttext\n"
-            b"5\t2\t4\t10\t8\tName\n"
-            b"5\t152\t50\t10\t8\tOutside\n"
-        ))
-
-    monkeypatch.setattr(grounding_words.subprocess, "run", run)
-    page = Image.new("L", (100, 200))
+    monkeypatch.setattr(local_ocr, "read_words", read)
+    page = Image.new("RGB", (100, 200))
     assert grounding_words.image_words(page, time.monotonic() + 10) == [Word("Name", .02, .02, .12, .06)]
+
+
+def test_large_render_uses_actual_ocr_dimensions_and_preserves_input(monkeypatch):
+    def read(image, *, seconds):
+        assert image.mode == "L" and image.size == (2550, 1275)
+        assert seconds == 45
+        return [local_ocr.Word("Title", (255, 255, 1275, 510), (1,))]
+
+    monkeypatch.setattr(local_ocr, "read_words", read)
+    page = Image.new("L", (3000, 1500))
+    assert grounding_words.image_words(page, time.monotonic() + 90) == [Word("Title", .1, .2, .5, .4)]
+    assert page.size == (3000, 1500)
+
+
+@pytest.mark.parametrize(("remaining", "budget"), [(2.5, 2.5), (90, 45)])
+def test_ocr_honors_both_deadlines_and_rejects_late_results(monkeypatch, remaining, budget):
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(grounding_words, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+    def read(image, *, seconds):
+        assert seconds == budget
+        clock.now += seconds
+        return [local_ocr.Word("Late", (1, 2, 5, 6), (0,))]
+
+    monkeypatch.setattr(local_ocr, "read_words", read)
+    page = Image.new("L", (10, 10))
+    with pytest.raises(TimeoutError, match="OCR deadline"):
+        grounding_words.image_words(page, clock.now)
+    with pytest.raises(TimeoutError, match="OCR deadline"):
+        grounding_words.image_words(page, clock.now + remaining)
+
+
+@pytest.mark.parametrize("visual", [False, True])
+def test_replay_records_only_rapidocr_boxes_for_missing_text(monkeypatch, tmp_path, visual):
+    doc, parent, out, key, original = sample(tmp_path, visual=visual)
+
+    def read(image, *, seconds):
+        assert image.mode == "L" and image.size == (2550, 2550)
+        return [local_ocr.Word("Only", (255, 510, 510, 561), (1,)),
+                local_ocr.Word("here", (525, 510, 765, 561), (1,))]
+
+    monkeypatch.setattr(local_ocr, "read_words", read)
+    audit = ground.replay(doc, parent, out, expected=key, use_ocr=True)
+    assert audit["methods"] == ["rapidocr"]
+    assert audit["sources"] == {"existing": 1, "pdf": 2, "rapidocr": 1, "unresolved": 3}
+    methods = json.loads(gzip.decompress((out / "evidence.json.gz").read_bytes()))
+    assert methods[2:4] == ["unresolved", "rapidocr"]
+    payload = (gzip.decompress((out / f"{audit['key']}.json.gz").read_bytes()) if visual
+               else (out / "prediction.json").read_bytes())
+    result = json.loads(payload)
+    ground.verify(original, result, 2)
+    assert result["field_citations"][3]["bbox"] == pytest.approx([.1, .2, .2, .02])
+
+
+def test_transient_ocr_failure_aborts_replay_but_no_words_leave_citations_unresolved(monkeypatch, tmp_path):
+    doc, parent, out, key, _ = sample(tmp_path)
+    monkeypatch.setattr(local_ocr, "read_words", lambda image, *, seconds: None)
+    with pytest.raises(RuntimeError, match="RapidOCR failed"):
+        ground.replay(doc, parent, out, expected=key, use_ocr=True)
+    assert not out.exists()
+    monkeypatch.setattr(local_ocr, "read_words", lambda image, *, seconds: [])
+    audit = ground.replay(doc, parent, out, expected=key, use_ocr=True)
+    assert audit["sources"] == {"existing": 1, "pdf": 2, "unresolved": 4}
 
 
 def test_rotated_crop_coordinates():
@@ -325,7 +390,7 @@ def test_ocr_cannot_reverse_a_sign_even_for_string_amounts(monkeypatch, predicte
     monkeypatch.setattr(ground, "ocr", lambda page, deadline: row(str(predicted), "Item"))
     with pypdfium2.PdfDocument(make_pdf([])) as pdf:
         result, methods = ground.annotate(pdf, prediction, time.monotonic() + 10, use_ocr=True)
-    assert methods == ["unresolved", "tesseract"]
+    assert methods == ["unresolved", "rapidocr"]
     assert result["field_citations"][0]["bbox"] is None
 
 

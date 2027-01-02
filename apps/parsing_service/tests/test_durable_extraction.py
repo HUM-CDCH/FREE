@@ -147,7 +147,7 @@ def test_article_metadata_batches_have_independent_captures_and_replay():
         {"id": "record", "name": "record", "type": "string"},
         *[{"id": name, "name": name, "type": "string", "valueSource": "document",
            "description": "printed metadata " * 850} for name in ("early", "late")]]}
-    request = run.ExtractRequest(schema=tree, options={"strategy": "article"})
+    request = run.ExtractRequest(schema=tree, options=run.historical_options("article"))
     source = evidence(passages(["Start " + "word " * 1750, "End " + "word " * 1750]))
     lease = MemoryLease(tree)
     chat = CountingChat(lambda s, u, spec: {key: None if key == "record" else key for key in spec["properties"]})
@@ -214,7 +214,7 @@ def test_each_method_uses_call_checkpoints_and_retains_validated_values(tmp_path
             return run.dispatch(None, source, request, router, counter=counter, chunks=2)
     else:
         source=evidence(passages(["1. Hill 1827.","2. Valley 1828."]))
-        request=run.ExtractRequest(schema=SCHEMA,options={"strategy":"article" if method=="article" else "catalog"})
+        request=run.ExtractRequest(schema=SCHEMA,options=run.historical_options("article"))
         def answer(system,user,schema):
             if "record boundaries" in system:
                 return {"starts":["B1","B2"],"end":None}
@@ -252,8 +252,7 @@ def test_boolean_results_keep_their_typed_review_value_and_evidence_state(tmp_pa
             return run.dispatch(None, source, request, router, counter=counter)
     else:
         source = evidence(passages([f"1. Hill. {claim}.", f"2. Valley. {claim}."]))
-        request = run.ExtractRequest.model_validate({"schema": tree, "options": {
-            "strategy": "article" if method == "article" else "catalog"}})
+        request = run.ExtractRequest.model_validate({"schema": tree, "options": run.historical_options("article")})
 
         def answer(system, user, schema):
             if "record boundaries" in system:
@@ -402,7 +401,7 @@ def test_a_changed_execution_record_adds_a_plan_instead_of_failing_the_attempt()
 
 def test_article_grounding_batch_publishes_its_links_before_the_run_finishes():
     source=evidence(passages(["1. Hill 1827.","2. Valley 1828."]))
-    request=run.ExtractRequest(schema=SCHEMA,options={"strategy":"article"})
+    request=run.ExtractRequest(schema=SCHEMA,options=run.historical_options("article"))
     def answer(system,user,schema):
         if "### Claims" in user:
             return {claim:shape["enum"][0] for claim,shape in schema["properties"].items()}

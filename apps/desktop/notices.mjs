@@ -281,7 +281,16 @@ export function notices(root) {
       metadata.match(/^License: (.{1,60})$/im)?.[1] ??
       metadata.match(/^Classifier: License :: .* :: (.+)/im)?.[1]
     if (pending.get(name) === version) pending.delete(name)
-    rows.push(['Wheel', name, version, id, packaged(root, dir, metadata)])
+    const refs = packaged(root, dir, metadata)
+    // ONNX Runtime ships both texts beside its Python modules, outside .dist-info.
+    if (name === 'onnxruntime') {
+      for (const file of ['LICENSE', 'ThirdPartyNotices.txt']) {
+        const path = site + '/onnxruntime/' + file
+        const text = entry(root, path)
+        refs.push(typeof text === 'string' && text ? path : 'GAP missing onnxruntime ' + file)
+      }
+    }
+    rows.push(['Wheel', name, version, id, refs])
   }
   for (const [name, version] of pending) rows.push(['Wheel', name, version])
   try {

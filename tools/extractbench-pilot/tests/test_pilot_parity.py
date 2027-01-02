@@ -1,4 +1,5 @@
 """Synthetic checks of inference and evaluation parity without a scorer installation."""
+import hashlib
 import importlib.util
 import json
 import sys
@@ -214,13 +215,13 @@ def test_resume_respects_historical_default_and_current_availability(tmp_path, m
         model="m", limit_seconds=1800, cache_mode="cold", max_tokens=8192, reserve_seconds=0,
         concurrency=1, seed=20261216, scan_marks="off",
     )
-    monkeypatch.setattr(infer_base.scan_mark, "available", lambda: False)
+    monkeypatch.setattr(infer_base.local_ocr, "available", lambda: False)
     infer_base._verify_resumed_run(tmp_path, previous, args, None)
     args.scan_marks = "on"
     previous.update(scan_marks="on", scan_marks_available=True)
     with pytest.raises(ValueError, match="scan_marks_available"):
         infer_base._verify_resumed_run(tmp_path, previous, args, None)
-    monkeypatch.setattr(infer_base.scan_mark, "available", lambda: True)
+    monkeypatch.setattr(infer_base.local_ocr, "available", lambda: True)
     infer_base._verify_resumed_run(tmp_path, previous, args, None)
 
 
@@ -267,6 +268,27 @@ def test_v4_freeze_binds_pilot_code_and_keeps_scorer_separate(harness, tmp_path,
     for verify in (harness.verify_freeze_manifest, infer_pilot.verify_freeze_manifest):
         with pytest.raises(PermissionError, match="ocr_vl"):
             verify(pilot, repo_root=tmp_path, expected_binding=dict(config, ocr_vl={"table_bands": 3}))
+    verifiers = (harness.verify_freeze_manifest, infer_pilot.verify_freeze_manifest, infer_base.verify_freeze_manifest)
+    for rel in infer_pilot.LOCAL_OCR_FILES:
+        path = tmp_path / rel
+        assert freeze["files_sha256"][rel] == infer_pilot.sha256_file(path)
+        path.write_text("# changed", encoding="utf-8")
+        for verify in verifiers:
+            with pytest.raises(PermissionError, match=path.name):
+                verify(pilot, repo_root=tmp_path)
+        path.write_text("# source", encoding="utf-8")
+    # Earlier v4 manifests did not have these files. Only offline rescoring may accept them.
+    older = dict(freeze)
+    del older["freeze_sha256"]
+    older["files_sha256"] = {k: v for k, v in freeze["files_sha256"].items() if k not in harness.LOCAL_OCR_FILES}
+    payload = json.dumps(older, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    older["freeze_sha256"] = hashlib.sha256(payload).hexdigest()
+    prior = pilot / "older.json"
+    prior.write_text(json.dumps(older), encoding="utf-8")
+    harness.verify_freeze_manifest(pilot, freeze_manifest_path=prior, verify_disk_hashes=False)
+    for verify in verifiers:
+        with pytest.raises(PermissionError, match="local_ocr"):
+            verify(pilot, repo_root=tmp_path, freeze_manifest_path=prior)
     (pilot / "harness.py").unlink()
     infer_pilot.verify_freeze_manifest(pilot, repo_root=tmp_path)
     (pilot / "paddle_result.py").write_text("# changed", encoding="utf-8")

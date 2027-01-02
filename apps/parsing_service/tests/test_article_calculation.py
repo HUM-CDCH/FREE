@@ -45,7 +45,7 @@ def test_article_computes_the_declared_change_only_from_independently_selected_o
         return {"0": {"basis": "Closing less opening", "left": left, "right": right,
                       "sources": ["1.1", "2.1"] if check == "missing excerpt" else ["1.2", "2.1", "3.1"]}}
     schema = {"recordDescription": "A report", "schemaNodes": [field("difference")]}
-    result = run.dispatch(None, doc, run.ExtractRequest(schema=schema, options={"strategy": "article"}),
+    result = run.dispatch(None, doc, run.ExtractRequest(schema=schema, options=run.historical_options("article")),
                           Router(InstructionModel(propose), InstructionModel(verify)),
                           counter={role: WordCounter() for role in ("fields", "reasoning")})
     assert result["records"] == [{"delta": expected}]
