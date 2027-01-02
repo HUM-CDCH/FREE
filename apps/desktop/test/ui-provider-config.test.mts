@@ -33,9 +33,9 @@ const {
   ClaudeCodeRuntimePanel,
   computeProviderDestinationDiff,
   createDesktopProviderConfigApi,
-  desktopArticleIssue,
   desktopBaseUrlIssue,
   formatDesktopExtractionModelKey,
+  desktopArticleIssue,
   isLoopbackHttpUrl,
   normalizeDesktopBaseUrl,
   shouldAutoProbeDesktopConnection,
@@ -628,7 +628,7 @@ test('the Models tab shows missing local weights and directs a connected user to
   }
 })
 
-test('Desktop <Connections /> mounts Studio ProviderConfigPage over IPC with zero fetch/localStorage, all 8 providers, manual remote probe, session-only key default, CLI runtimes, dual routes, and Advanced gate', async () => {
+test('Desktop <Connections /> mounts Studio ProviderConfigPage over IPC with zero fetch/localStorage, all 8 providers, manual remote probe, session-only key default, CLI runtimes, dual routes, and PDF model guidance', async () => {
   const dom = await setupJsdom()
   dom.trapFetchAndStorage()
   setDefaultProviderConfigApiForbidden(true)
@@ -802,39 +802,13 @@ test('Desktop <Connections /> mounts Studio ProviderConfigPage over IPC with zer
     assert.equal(appliedRoutes?.fields?.connectionId, CONN_OPENAI)
     assert.equal(appliedRoutes?.reasoning?.connectionId, CONN_ANTHROPIC)
 
-    // The guide offers the same bounded and structured examples in both apps.
-    const advancedTab = [...dom.container.querySelectorAll('button[role="tab"]')].find(b => b.textContent?.includes('Advanced')) as HTMLButtonElement
-    assert.ok(advancedTab)
-    await act(async () => { advancedTab.click() })
+    const tabs = [...dom.container.querySelectorAll('button[role="tab"]')]
+    assert.ok(!tabs.some(tab => tab.textContent?.includes('Advanced')))
+    const models = tabs.find(tab => tab.textContent?.includes('Models')) as HTMLButtonElement
+    assert.ok(models)
+    await act(async () => { models.click() })
     await flushTicks(4)
-    const setting = dom.container.querySelector<HTMLSelectElement>('select[aria-label="One-record setting"]')!
-    const verification = [...setting.options].find(option => option.textContent?.endsWith('Verification'))!
-    await act(async () => {
-      setting.value = verification.value
-      setting.dispatchEvent(new Event('change', { bubbles: true }))
-    })
-    const radio = (label: string) => [...dom.container.querySelectorAll('label')]
-      .find(node => node.textContent?.trim() === label)!.querySelector<HTMLInputElement>('input[type=radio]')!
-    assert.equal(radio('Check in windows').checked, true)
-    assert.equal(radio('Off').disabled, false, 'Switching verification off also clears large checks')
-    await act(async () => { radio('Off').click() })
-    assert.equal(radio('Off').checked, true)
-    assert.equal(radio('Leave unchecked').checked, true)
-    assert.equal(radio('Check in windows').disabled, true)
-    await act(async () => { radio('Source labels').click() })
-    await act(async () => { radio('Check in windows').click() })
-    assert.equal(radio('Check in windows').checked, true)
-    const helpBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('How this works')) as HTMLButtonElement
-    assert.ok(helpBtn, 'Expected How this works button in Advanced tab')
-    await act(async () => { helpBtn.click() })
-    await flushTicks(4)
-    const guideText = dom.container.textContent ?? ''
-    assert.doesNotMatch(guideText, /source-spans reader only/i)
-    const useSettingsBtns = [...dom.container.querySelectorAll('button')].filter(b => b.textContent?.includes('Use these settings')) as HTMLButtonElement[]
-    assert.ok(useSettingsBtns.length >= 2)
-    const preview = useSettingsBtns.at(-1)!.closest('section')!.querySelector('button[aria-expanded]') as HTMLButtonElement
-    await act(async () => { preview.click() })
-    assert.equal(useSettingsBtns.at(-1)?.disabled, false, 'Bounded source spans must be selectable after preview')
+    assert.match(dom.container.textContent ?? '', /accept PDF page images/i)
   } finally {
     await act(async () => { root.unmount() })
     setDefaultProviderConfigApiForbidden(false)
@@ -1109,6 +1083,23 @@ test('P4-8: effectiveRoleTarget, assignedTarget, and destination resolve distinc
     effectiveRoles: { extract: CONN_OPENAI, chat: CONN_OPENAI, schema: CONN_OPENAI },
   })
   assert.equal(effectiveRoleTarget(wsFallback, 'schema')?.model, 'gpt-5-chat')
+})
+
+test('Change inputs keeps a historical vLLM template visible and ineligible for PDF pages', async () => {
+  const historical: Target = { ...TARGET_FIELDS, provider: 'vllm', model: 'NuExtract3-FP8' }
+  const compatible: Target = { ...TARGET_ALT, provider: 'openai-compatible', model: historical.model }
+  const ws = makeWorkspace({
+    connections: [historical, compatible],
+    roles: { extract: historical, fields: historical, reasoning: compatible },
+  })
+  const api = createDesktopDurableApi(undefined, { getWorkspace: () => ws })
+  const listing = await api.readExtractionModels()
+  assert.ok(listing)
+  const fields = listing.models.find(model => model.key === listing.defaults.fields)
+  const reasoning = listing.models.find(model => model.key === listing.defaults.reasoning)
+  assert.ok(fields && reasoning)
+  assert.equal(fields.images, false)
+  assert.notEqual(reasoning.images, false)
 })
 
 test('P4-9 & P4-18: desktopDurableApi uses model-specific keys, preserves reasoning on settings-only saves, and combines dual-role limits', async () => {

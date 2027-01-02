@@ -74,9 +74,9 @@ async function statusOf(workflowId: string) {
 }
 
 async function eventually(check: () => Promise<boolean>, what: string, timeoutMs = 15_000) {
-  const deadline = Date.now() + timeoutMs
+  const deadline = performance.now() + timeoutMs
   while (!(await check())) {
-    if (Date.now() > deadline) assert.fail(`Timed out waiting until ${what}.`)
+    if (performance.now() > deadline) assert.fail(`Timed out waiting until ${what}.`)
     await delay(50)
   }
 }

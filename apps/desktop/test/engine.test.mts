@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import { appendFileSync } from 'node:fs'
 import { definition, fixture, makeParse } from './archive.mts'
 import { Library } from '../src/library.ts'
@@ -122,20 +123,17 @@ test('a single restart commits Stop only with its replacement and protects pendi
   assert.deepEqual(starts.map(job => job.id), [next.id])
 })
 
-test('NuExtract pins new Fields only and keeps unknown legacy calls until Reasoning is valid', async t => {
+test('new PDF admissions reject NuExtract while unknown historical calls await valid Reasoning', async t => {
   const { q, req, a, b, engine } = await setup(t)
   const fields = { ...target, id: randomUUID(), provider: 'vllm', baseUrl: 'https://example.invalid/v1', model: 'NuExtract3' }
   const reasoningTarget = { ...fields, model: 'instruction' }
   const request = { ...req, mode: 'single', sourceIds: [a.id], target: fields, reasoningTarget }
-  const [fresh] = engine.admit(request)
-  assert.equal(fresh.inputs.nuExtractVersion, 1)
+  assert.throws(() => engine.admit(request), /vision_unsupported/)
+  assert.throws(() => engine.admit({ ...request, mode: 'sample', request: randomUUID(), sourceIds: [b.id] }), /vision_unsupported/)
+  const [fresh] = engine.admit({ ...request, target: reasoningTarget })
   await engine.idle()
-  assert.equal(engine.admit(request)[0].id, fresh.id)
-  const [pilot] = engine.admit({ ...request, mode: 'sample', request: randomUUID(), sourceIds: [b.id] })
-  assert.equal(pilot.inputs.nuExtractVersion, 1)
-  await engine.idle()
-  const legacy = { ...fresh.inputs, selectionId: randomUUID() }
-  delete legacy.nuExtractVersion
+  const legacy = { ...fresh.inputs, selectionId: randomUUID(), target: fields, model: fields.model,
+    replayKeyVersion: 3, options: { strategy: 'article', article: REFERENCE_ARTICLE } }
   delete legacy.reasoningTarget
   const { id } = q.admit(randomUUID(), legacy)
   const attempt = q.claim()!
@@ -148,6 +146,27 @@ test('NuExtract pins new Fields only and keeps unknown legacy calls until Reason
   assert.deepEqual(q.get(id), head)
   engine.resume(id, true, undefined, undefined, reasoningTarget)
   assert.equal(q.get(id).inputs.nuExtractVersion, undefined, 'adding Reasoning must keep legacy Fields')
+  await engine.idle()
+})
+
+test('PDF admission requires instruction models in both roles without guessing from a generic endpoint ID', async t => {
+  const { req, a, engine, starts } = await setup(t)
+  const single = { ...req, mode: 'single', sourceIds: [a.id] }
+  const template = { ...updated, provider: 'vllm', baseUrl: 'http://localhost/v1', model: 'NuExtract3' }
+  assert.throws(() => engine.admit({ ...single, target: template, reasoningTarget: target }), /vision_unsupported/)
+  assert.throws(() => engine.admit({ ...single, reasoningTarget: template }), /vision_unsupported/)
+  assert.throws(() => engine.admitBatch({
+    batchId: randomUUID(), projectId: req.projectId, schemaRevisionId: req.schemaId, strategy: 'ARTICLE',
+    trial: true, selectionDigest: 'a'.repeat(64), createdAt: new Date().toISOString(),
+    target: template, reasoningTarget: target, startPage: null, catalogConcurrency: 1,
+    options: { strategy: 'article', reader: 'vision-v1' }, schema: definition, members: [{
+      sourceDocumentId: a.documentId, sourceRevisionId: a.id, sourceName: a.name, sourceSha256: a.sha256,
+      sourceDigest: a.digest, generation: a.generation, incompletePages: [],
+    }],
+  }), /vision_unsupported/)
+  assert.equal(starts.length, 0)
+  const [job] = engine.admit({ ...single, target: { ...template, provider: 'openai-compatible' } })
+  assert.equal(job.inputs.replayKeyVersion, 4)
   await engine.idle()
 })
 
@@ -185,7 +204,7 @@ test('unapproved single and pilot (up to 5 docs) allowed; batch gated on approva
   await engine.idle()
   for (const job of pilotJobs) assert.equal(q.get(job.id).state, 'complete')
 
-  // Single-doc sample gets a fresh batchId and preserves pinned inputs & Article v2 options.
+  // Single-doc sample gets a fresh batchId and pins the PDF reader alongside the other inputs.
   const [job] = engine.admit({ ...req, request: randomUUID(), mode: 'sample', sourceIds: [a.id] })
   const inputs = job.inputs
   assert.ok(inputs.batchId)
@@ -198,21 +217,8 @@ test('unapproved single and pilot (up to 5 docs) allowed; batch gated on approva
   assert.deepEqual(inputs.target, target)
   assert.equal(inputs.model, target.model)
   assert.equal(inputs.strategy, 'ARTICLE')
-  assert.deepEqual(inputs.options, {
-    strategy: 'article',
-    article: {
-      context: 'full',
-      context_tokens: 12288,
-      overlap_passages: 0,
-      grounding: 'semantic',
-      grounding_overflow: 'windows',
-      reading: 'source_spans',
-      document_overflow: 'batches',
-      batches_version: 2,
-      row_blocks: 'auto',
-      object_batches: 'split',
-    },
-  })
+  assert.deepEqual(inputs.options, { strategy: 'article', reader: 'vision-v1' })
+  assert.equal(inputs.replayKeyVersion, 4)
   assert.ok(inputs.selectionId)
   await engine.idle()
   assert.equal(q.get(job.id).state, 'complete')
@@ -385,6 +391,11 @@ test('unknown call requires confirmation, explicit rebind same job and replay', 
   const id = jobs[0].id
   assert.equal(q.get(id).state, 'failed')
   assert.throws(() => engine.resume(id, false))
+  const incompatible = { ...updated, provider: 'vllm', baseUrl: 'http://localhost/v1', model: 'NuExtract3' }
+  const before = q.get(id)
+  assert.throws(() => engine.resume(id, true, incompatible), /vision_unsupported/)
+  assert.deepEqual(q.unknown(id), ['unknown'])
+  assert.deepEqual(q.get(id), before)
   engine.resume(id, true, updated)
   await engine.idle()
   assert.equal(q.get(id).state, 'complete')
@@ -448,7 +459,7 @@ test('switching Article readers preserves the admitted object splitting policy',
   }
 })
 
-test('supportedOptions accepts current v13/v2 and historical v12/article pins and rejects tampered options', async (t) => {
+test('new jobs pin the PDF reader while historical v12/v13 and Article selections keep their own reader', async (t) => {
   const articleLegacy = {
     strategy: 'article',
     article: {
@@ -474,7 +485,19 @@ test('supportedOptions accepts current v13/v2 and historical v12/article pins an
 
   const draft = { article: articleLegacy.article }
   const current = { ...articleV2, article: { ...articleV2.article, object_batches: 'split' } }
-  assert.deepEqual(buildValidatedOptions('ARTICLE', undefined, draft, null, target), current)
+  for (const strategy of ['ARTICLE', 'CATALOG'] as const) {
+    const expected = { strategy: strategy.toLowerCase(), reader: 'vision-v1' }
+    assert.deepEqual(buildValidatedOptions(strategy, undefined, undefined, 2, target), expected)
+    assert.deepEqual(buildValidatedOptions(strategy, expected, { reader: 'vision-v1' }, null, target), expected)
+    assert.equal(supportedOptions(strategy, expected), true)
+    assert.equal(supportedOptions(strategy, { ...expected, ...draft }), false)
+    assert.equal(supportedOptions(strategy, { ...expected, reader: 'unknown' }), false)
+    assert.equal(supportedOptions(strategy, { ...expected, start_page: 2 }), false)
+    assert.throws(() => buildValidatedOptions(strategy, undefined, draft, null, target), /selection_invalid/)
+    assert.throws(() => buildValidatedOptions(strategy, undefined, { unified: catalogV13.unified }, null, target), /selection_invalid/)
+  }
+  assert.throws(() => buildValidatedOptions('ARTICLE', articleLegacy, { ...draft, reader: 'vision-v1' }, null, target),
+    /selection_invalid/)
   for (const previous of [articleLegacy, articleV2WithoutRowBlocks, articleV2, current]) {
     // Editing a display setting must not change the reader or its replay binding.
     assert.deepEqual(buildValidatedOptions('ARTICLE', previous, draft, 4, target), { ...previous, start_page: 4 })
@@ -511,7 +534,7 @@ test('supportedOptions accepts current v13/v2 and historical v12/article pins an
 
   // Simulate resuming a historical Desktop archive pinned before Phase 3C (batches_version: 2, without row_blocks).
   const currentJob = q.get(legacyJob.id)
-  const v2WithoutRowBlocksInputs = { ...currentJob.inputs, options: articleV2WithoutRowBlocks }
+  const v2WithoutRowBlocksInputs = { ...currentJob.inputs, replayKeyVersion: 3, options: articleV2WithoutRowBlocks }
   db.prepare('UPDATE selection SET inputs=? WHERE job=? AND id=?').run(
     JSON.stringify(v2WithoutRowBlocksInputs),
     legacyJob.id,
@@ -524,7 +547,7 @@ test('supportedOptions accepts current v13/v2 and historical v12/article pins an
   assert.equal(starts.length, 2)
 
   // Simulate resuming a historical Desktop archive pinned before PR #511 (without batches_version and row_blocks).
-  const pausedInputs = { ...currentJob.inputs, options: articleLegacy }
+  const pausedInputs = { ...currentJob.inputs, replayKeyVersion: 3, options: articleLegacy }
   db.prepare('UPDATE selection SET inputs=? WHERE job=? AND id=?').run(
     JSON.stringify(pausedInputs),
     legacyJob.id,
@@ -942,7 +965,8 @@ test('incomplete initial uploads stay readable but cannot dispatch any extractio
   assert.equal(db.prepare('SELECT count(*) n FROM job').get().n, 0)
   const legacy = q.admit(randomUUID(), {
     ...members[1], projectId, selectionId: randomUUID(), schemaRevisionId: schemaId,
-    target, model: target.model, options, strategy: 'ARTICLE', schema: lib.schema(schemaId).definition,
+    target, model: target.model, options: { strategy: 'article', article: REFERENCE_ARTICLE },
+    replayKeyVersion: 3, strategy: 'ARTICLE', schema: lib.schema(schemaId).definition,
   })
   engine.reopen()
   await engine.idle()

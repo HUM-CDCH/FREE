@@ -6,11 +6,13 @@ import { z } from 'zod'
 import { BATCH_EXTRACTION_SELECTION_LIMIT } from 'extraction/batch'
 import {
   activeSettings,
+  canonicalUnified,
   canonicalExtractionSettings,
   extractionSettingsIssues,
   extractionSettingsSchema,
   type ExtractionSettings,
 } from 'extraction/extraction-method'
+import { boxEvidenceLink } from 'extraction/kei-evidence'
 import { isRecord, recordScopeSchema } from 'extraction/schema'
 import type { ParsedDocument } from 'extraction/parsed-document'
 import {
@@ -29,10 +31,11 @@ import {
   type ModelConnection,
   type Route,
 } from '../../studio/shared/modelConfig.contract.ts'
-import { supportsReasoning } from '../../studio/shared/providerCatalog.ts'
+import { supportsPageInstructions, supportsReasoning } from '../../studio/shared/providerCatalog.ts'
 import { CHAT_OFFER_LIMIT, chatHistorySchema, chatViewSchema } from '../../studio/shared/schemaChat.contract.ts'
 import { extractionSchemaNameSchema as schemaNameSchema, schemaRevisionOriginSchema as schemaOriginSchema } from '../../studio/shared/schemaRevision.contract.ts'
 import { MAX_NAMED_INGESTIONS } from '../../studio/shared/sourceDocumentIngestion.contract.ts'
+import { boxEvidenceAnchor } from '../../studio/src/boxEvidence.ts'
 import { supportsDesktopArticlePins } from './article-pins.ts'
 import { BatchStore } from './batch.ts'
 import { SuggestionStore } from './suggestions.ts'
@@ -1367,10 +1370,7 @@ export class Workspace {
     return {}
   }
 
-  /**
-   * P4R3-14 + P4R4-11: Validates saved/submitted Catalog budgets against the EXACT final planned
-   * `fields`/`reasoning` route limits. Shared across BOTH `providerConfigApply` AND Setup's `assign`.
-   */
+  /** Check legacy preferences only when an older client actually modifies them. */
   private validateExtractionSettingsForRoutes(
     settings: ExtractionSettings,
     plannedRoutes: Readonly<Partial<Record<RouteRole, RouteRecord>>>,
@@ -1389,8 +1389,8 @@ export class Workspace {
             maxTokens: Math.min(fLim.maxTokens, rLim.maxTokens),
           }
         : (fLim ?? rLim)
-    const catActive = activeSettings(settings, 'CATALOG')
-    if (!supportedOptions('CATALOG', { strategy: 'catalog', ...catActive }, bounds)) {
+    const unified = { ...canonicalUnified(settings.catalog.unified), entry_version: 13, document_links: 'lexical' }
+    if (!supportedOptions('CATALOG', { strategy: 'catalog', unified }, bounds)) {
       throw Error('selection_invalid')
     }
   }
@@ -1451,7 +1451,7 @@ export class Workspace {
     const reasoningKey = reasoningRoute ? this.encodeExtractionModelKey(reasoningRoute.connectionId, reasoningRoute.modelId) : undefined
 
     const byConnId = new Map(connRecords.map(c => [c.id, c]))
-    const optionMap = new Map<string, { key: string; repo: string; roles: ('fields' | 'reasoning')[]; reachable: boolean; serving: boolean }>()
+    const optionMap = new Map<string, ExtractionModelListing['models'][number]>()
     const addOption = (connectionId: string, modelId: string | null | undefined) => {
       if (!modelId) return
       const conn = byConnId.get(connectionId)
@@ -1461,6 +1461,7 @@ export class Workspace {
       optionMap.set(k, {
         key: k,
         repo: `${conn.name} · ${modelId}`,
+        ...(!supportsPageInstructions(conn.provider, modelId) && { images: false }),
         roles: supportsReasoning(conn.provider, modelId) ? ['fields', 'reasoning'] : ['fields'],
         reachable: true,
         serving: true,
@@ -2656,15 +2657,11 @@ export class Workspace {
             throw Error('secret_in_message')
           }
 
-          // Validate the saved preferences and the method they would produce for new work.
+          // Keep the historical preference format valid without applying it to new jobs.
           const settingsIssues = extractionSettingsIssues(p.config.extractionSettings)
           if (settingsIssues.length > 0) throw Error('selection_invalid')
           if (p.config.extractionSettings.article) {
             if (!supportsDesktopArticlePins(p.config.extractionSettings.article)) {
-              throw Error('selection_invalid')
-            }
-            const artActive = activeSettings(p.config.extractionSettings, 'ARTICLE')
-            if (!supportedOptions('ARTICLE', { strategy: 'article', ...artActive })) {
               throw Error('selection_invalid')
             }
           }
@@ -2716,8 +2713,12 @@ export class Workspace {
             keys: p.keys,
             removedKeys: p.removedKeys,
             expectedConfigRevision: p.expectedConfigRevision,
-            validatePlannedRoutes: plannedRoutes =>
-              this.validateExtractionSettingsForRoutes(p.config.extractionSettings, plannedRoutes),
+            validatePlannedRoutes: plannedRoutes => {
+              // Old preferences no longer constrain changing the PDF reader's destinations.
+              if (!isDeepStrictEqual(this.readExtractionSettings(), canonicalSettings)) {
+                this.validateExtractionSettingsForRoutes(canonicalSettings, plannedRoutes)
+              }
+            },
             onCommitInTx: () => {
               const upsert = this.q.db.prepare(
                 'INSERT INTO preference(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
@@ -2903,8 +2904,6 @@ export class Workspace {
           .assignSerialized(rolePatch, {
             replaceSeparateReasoning: p.replaceSeparateReasoning === true,
             ...(p.onlyIfUnset ? { onlyIfUnset: p.onlyIfUnset } : {}),
-            validatePlannedRoutes: plannedRoutes =>
-              this.validateExtractionSettingsForRoutes(this.readExtractionSettings(), plannedRoutes),
           })
           .then(() => {
             this.clearPins()
@@ -3060,13 +3059,6 @@ export class Workspace {
           pin = this.consumeExtractPin(p.extractToken)
           this.validateExtractPinSync(pin, p.target, distinctReasoning)
         }
-        const savedSettings = this.readExtractionSettings()
-        const effectiveMethod =
-          p.method !== undefined
-            ? p.method
-            : Object.keys(savedSettings).length > 0
-              ? { models: null, settings: activeSettings(savedSettings, p.strategy) }
-              : undefined
         const batchInput = {
           projectId: p.projectId,
           schemaRevisionId: p.schemaRevisionId,
@@ -3075,7 +3067,7 @@ export class Workspace {
           expectedSourceRevisionIds: p.expectedSourceRevisionIds,
           force: p.force,
           trial: p.trial,
-          method: effectiveMethod,
+          method: p.method,
           currentSettings: () => activeSettings(this.readExtractionSettings(), p.strategy),
           startPage: p.startPage,
           catalogConcurrency: p.catalogConcurrency,
@@ -3203,21 +3195,6 @@ export class Workspace {
           pin = this.consumeExtractPin(extractToken)
           this.validateExtractPinSync(pin, target, distinctReasoning)
         }
-        // Apply saved AdvancedTab extractionSettings when caller did not supply explicit methodSettings.
-        let reqWithSettings = admitInput as Request
-        if (reqWithSettings.methodSettings === undefined) {
-          const savedSettings = this.readExtractionSettings()
-          if (Object.keys(savedSettings).length > 0 && typeof reqWithSettings.schemaId === 'string') {
-            try {
-              const rev = library.schema(reqWithSettings.schemaId)
-              const recScope = isRecord(rev.definition) ? rev.definition.recordScope : null
-              if (recScope === 'document' || recScope === 'records') {
-                const strat = recScope === 'records' ? 'CATALOG' : 'ARTICLE'
-                reqWithSettings = { ...reqWithSettings, methodSettings: activeSettings(savedSettings, strat) }
-              }
-            } catch { /* Engine.admit validates schemaId */ }
-          }
-        }
         // P4R5-2 + P4R6-1: Synchronously capture credential generations (for BOTH session & remembered
         // connections), session configs, & auth epochs BEFORE the first await so replacing ANY
         // participating credential while keychain load or Claude verification is pending can NEVER
@@ -3265,7 +3242,7 @@ export class Workspace {
             }
             return engine
               .admit(
-                reqWithSettings,
+                admitInput as Request,
                 initialConfig,
                 pin?.codexAccountFingerprint,
                 reasoningConfig,
@@ -3280,7 +3257,7 @@ export class Workspace {
         }
         return engine
           .admit(
-            reqWithSettings,
+            admitInput as Request,
             preSessionFields,
             pin?.codexAccountFingerprint,
             preSessionReasoning,
@@ -4169,18 +4146,26 @@ export class Workspace {
             } catch {
               if (p.evidence.length > 0) throw Error('invalid_request')
             }
-            // Validate every supplied correction anchor and occurrence ID against the pinned ParsedDocument (#9).
             if (p.evidence.length > 0) {
               if (!parsed) throw Error('invalid_request')
-              const anchors = parsed.document.evidence_index.anchors
-              for (const selected of p.evidence) {
-                const anchor = anchors.find(a => a.anchor_id === selected.anchorId)
-                if (
-                  !anchor ||
-                  selected.occurrenceIds.some(
-                    occ => !anchor.producer_observations.some(obs => obs.occurrence_id === occ),
-                  )
-                ) {
+              for (const { anchorId, occurrenceIds } of p.evidence) {
+                let anchor
+                if (anchorId.startsWith('b_p')) {
+                  // Direct boxes belong to this Snapshot value. Rebuild them from its saved
+                  // geometry against the pinned pages, never from coordinates supplied by the caller.
+                  const saved = targetValue.value.evidence.find(entry => entry.anchorId === anchorId)
+                  if (
+                    !saved || !('kind' in saved.producer) ||
+                    new Set(occurrenceIds).size !== occurrenceIds.length ||
+                    occurrenceIds.some(id => !saved.occurrenceIds.includes(id))
+                  ) {
+                    throw Error('invalid_request')
+                  }
+                  anchor = boxEvidenceAnchor(parsed.document, boxEvidenceLink(saved.producer, anchorId))
+                } else {
+                  anchor = parsed.document.evidence_index.anchors.find(entry => entry.anchor_id === anchorId)
+                }
+                if (!anchor || occurrenceIds.some(id => !anchor.producer_observations.some(obs => obs.occurrence_id === id))) {
                   throw Error('invalid_request')
                 }
               }

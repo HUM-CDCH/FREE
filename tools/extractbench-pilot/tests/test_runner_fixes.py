@@ -18,7 +18,7 @@ import infer_pilot
 import prep_pp_structurev3 as pps
 import pypdfium2 as pdfium
 import pytest
-from kei_exp.kie.extract import scan_mark
+from kei_exp.kie import local_ocr
 
 PILOT_DIR = Path(__file__).resolve().parents[1]
 
@@ -319,6 +319,9 @@ def test_freeze_bindings_and_control_provenance_include_scan_marks_and_files() -
     assert "files.py" in infer_base.CONTROL_PROVENANCE_MODULES
     assert "apps/parsing_service/src/kei_exp/files.py" in infer_pilot.CRITICAL_V4_REPO_FILES
     assert "paddle_result.py" in infer_pilot.CRITICAL_V4_PILOT_FILES
+    for module in ("kie/local_ocr.py", "kie/vision/rapid.py", "kie/vision/desktop_rapidocr.json"):
+        assert module in infer_base.CONTROL_PROVENANCE_MODULES
+        assert f"apps/parsing_service/src/kei_exp/{module}" in infer_pilot.CRITICAL_V4_REPO_FILES
 
     _, _, _, base_binding, startup_binding = infer_pilot._build_startup_binding(
         model="Qwen/Qwen4-35B-A3B-FP8",
@@ -339,7 +342,7 @@ def test_freeze_bindings_and_control_provenance_include_scan_marks_and_files() -
     assert base_binding["scan_marks"] == "on"
     assert startup_binding["scan_marks"] == "on"
     assert startup_binding["unified_options"] == {
-        **infer_pilot.run.Options(strategy="catalog").dumped()["unified"], "row_blocks": "auto",
+        **infer_pilot.run.historical_options("catalog")["unified"], "row_blocks": "auto",
     }
 
 
@@ -378,7 +381,6 @@ def test_infer_pilot_cli_prep_dir_single_and_batch_with_mixed_scan_marks(
 ) -> None:
     monkeypatch.delenv("FREE_DESKTOP", raising=False)
     monkeypatch.delenv("FREE_SCAN_MARKS", raising=False)
-    monkeypatch.setattr(scan_mark, "_service_available", lambda: True)
 
     doc1 = tmp_path / "corpus" / "case_1"
     doc2 = tmp_path / "corpus" / "case_2"
@@ -416,7 +418,7 @@ def test_infer_pilot_cli_prep_dir_single_and_batch_with_mixed_scan_marks(
             return {"source": "dummy"}
 
     def _fake_dispatch(_run_dir, ev, req, _chat, **_kwargs):
-        observed_modes.append((ev.passages[0].id, os.environ.get("FREE_SCAN_MARKS"), scan_mark.available()))
+        observed_modes.append((ev.passages[0].id, os.environ.get("FREE_SCAN_MARKS"), local_ocr.available()))
         return {
             "schema": req.schema_.model_dump(mode="json") if hasattr(req, "schema_") else req.schema,
             "records": [{"title": "Synthetic Title"}],

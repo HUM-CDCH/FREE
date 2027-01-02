@@ -10,6 +10,11 @@ export { stableJson }
 export function stripDisplayEvidence(evidence: DurableValue['evidence']): DurableValue['evidence'] {
   return evidence.map(link => {
     const p = link.producer as Record<string, unknown>
+    if (p.kind === 'box') {
+      if (!('boxes_pt' in p)) return link
+      const { boxes_pt: _boxes, ...rest } = p
+      return { ...link, producer: rest as typeof link.producer }
+    }
     if (!('location' in p) && !('value_boxes_pt' in p) && !('alternative_boxes_pt' in p)) return link
     const { location: _l, value_boxes_pt: _b, alternative_boxes_pt: _ab, ...rest } = p
     return { ...link, producer: rest as typeof link.producer }
@@ -24,9 +29,15 @@ export function correctionSourceContext(document: ParsedDocument, markdown: stri
   const selected=evidence.length?evidence:value.evidence
   const excerpts=selected.flatMap(link=> {
     const anchor=document.evidence_index.anchors.find(each=>each.anchor_id===link.anchorId)
-    if(!anchor)return []
-    const text=anchorText(document,anchor)
-    return text===undefined?[]:[{anchorId:link.anchorId,occurrenceIds:link.occurrenceIds,text}]
+    if (anchor) {
+      const text=anchorText(document,anchor)
+      return text===undefined?[]:[{anchorId:link.anchorId,occurrenceIds:link.occurrenceIds,text}]
+    }
+    const savedBox=value.evidence.find(each=>each.anchorId===link.anchorId && 'kind' in each.producer && each.producer.kind==='box' && each.producer.text)
+    if (savedBox && 'kind' in savedBox.producer && savedBox.producer.kind==='box') {
+      return [{anchorId:link.anchorId,occurrenceIds:link.occurrenceIds,text:savedBox.producer.text}]
+    }
+    return []
   })
   return {
     source:excerpts.length?{scope:evidence.length?'correction-anchors':'model-anchors',excerpts}:{scope:'document',text:markdown},

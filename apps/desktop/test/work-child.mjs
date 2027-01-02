@@ -1,4 +1,5 @@
 import { createInterface } from 'node:readline'
+import { createHash } from 'node:crypto'
 const mode = process.argv[2]
 let inputs,
   answers,
@@ -55,6 +56,44 @@ for await (const line of createInterface({ input: process.stdin })) {
         }
       : {}),
   })).filter((p) => !answers[p.key])
+  if (mode.startsWith('vision-') && pending.length) {
+    const bytes = Buffer.from('synthetic image')
+    const ref = { page: 1, dpi: 150, format: 'png', crop_norm: null, width_px: 300, height_px: 400,
+      sha256: createHash('sha256').update(bytes).digest('hex') }
+    const image = { mimeType: 'image/png', base64: bytes.toString('base64') }
+    const budget = { source: 'desktop-vision-v1', indexDigest: 'a'.repeat(64), windowDigest: 'b'.repeat(64),
+      counted: 2000, context: 32768, reserve: 256 }
+    Object.assign(pending[0], {
+      stage: 'vision:extract', role: 'fields', promptDigest: 'a'.repeat(64), budget, imageRefs: [ref], images: [image],
+    })
+    if (mode === 'vision-digest') ref.sha256 = 'f'.repeat(64)
+    if (mode === 'vision-metadata') ref.base64 = image.base64
+    if (mode === 'vision-index') delete budget.indexDigest
+    if (mode === 'vision-window') delete budget.windowDigest
+    if (mode === 'vision-budget') budget.counted = budget.context
+    if (mode === 'vision-text') pending[0].images = []
+    if (mode === 'vision-role') pending[0].role = 'reasoning'
+    if (mode === 'vision-verifier-role') pending[0].stage = 'vision:verification'
+    if (mode.startsWith('vision-audit-')) {
+      const { id, candidate } = currentGuidance[0]
+      const { fieldId, value, meaning } = candidate
+      const example = { id, fieldId, meaning, value }
+      const omission = { id, reason: 'budget' }
+      const request = pending[0]
+      request.captureDigest = 'b'.repeat(64)
+      request.guidanceExamples = [example]
+      if (mode === 'vision-audit-unknown') example.id = 'other'
+      if (mode === 'vision-audit-value') example.value = image.base64
+      if (mode === 'vision-audit-missing') request.guidanceExamples = []
+      if (mode === 'vision-audit-omission') {
+        request.guidanceExamples = []
+        request.guidanceOmissions = [{ ...omission, base64: image.base64 }]
+      }
+      if (mode === 'vision-audit-duplicate') request.guidanceOmissions = [omission]
+      if (mode === 'vision-audit-verify') Object.assign(request, { stage: 'vision:verification', role: 'reasoning' })
+      if (mode === 'vision-audit-digest') request.captureDigest = [request.captureDigest]
+    }
+  }
   if (mode === 'repeat' && round === 1) pending.push(pending[0])
   const done = pending.length === 0
   const packet = {

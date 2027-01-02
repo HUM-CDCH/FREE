@@ -6,7 +6,9 @@ by [0017](0017-durable-extraction-control-and-call-checkpoints.md) (the pin
 applies to each durable input selection), on 2026-10-12 (single Run shows
 no method and submits the saved one), on 2026-11-02 (Studio's Article
 default). [0045](0045-an-article-runs-one-method.md) will pin one Article
-method on every new Producing Input Selection.
+method on every new Producing Input Selection. [0050](0050-vision-first-extraction-and-box-evidence.md)
+supersedes those reader defaults and the single Run display rule for new
+Extractions. See the 2027-01-01 amendment below.
 
 ## Context
 
@@ -91,9 +93,8 @@ saved Article settings: the whole source, with large checks in windows
 `options.article` without windows, and admission still accepted the explicit
 `article: null` sent by an older Studio page for such an account.
 
-Today Studio and the Parsing Service share the windowed reference method.
-Omitting `options.article` selects it. The service and Studio admission both
-refuse explicit null.
+At this stage Studio and the Parsing Service shared the windowed reference
+method. Omitting `options.article` selected it. Both refused explicit null.
 
 ## Amendment (2026-11-16)
 
@@ -124,3 +125,11 @@ record for that selection, including both versions when a run resumed after an u
 first model call. A snapshot's own execution record, when present, describes its publication; retained values can
 come from earlier executions and keep their lineage. History never infers a missing execution record from the
 migrated method pin or another snapshot.
+
+## Amendment (2027-01-01)
+
+New Article and Catalog starts pin the PDF reader under [ADR 0050](0050-vision-first-extraction-and-box-evidence.md).
+Single Run, pilot and batch starts show the field and reasoning models that can receive page images.
+A Run or project start can retry a method refusal once if both saved model keys still match the
+ones displayed at the click. A change to either key stops the start and lets the researcher review
+the updated choices. Resume and Change inputs keep the reader of the original selection.

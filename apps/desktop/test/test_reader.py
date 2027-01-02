@@ -1,4 +1,4 @@
-"""Tests for native reader.py truncation recovery classification."""
+"""Desktop reader replay, budgeting and recovery."""
 from __future__ import annotations
 
 import hashlib
@@ -495,6 +495,381 @@ def test_unrecovered_leaf_after_halving_is_emitted_for_retry(tmp_path: Path):
     assert bad_leaf_key is not None and ok_child_key is not None
     assert bad_leaf_key in state["truncated"]
     assert ok_child_key not in state["truncated"]
+
+def test_vision_replay_binds_image_prompt_role_and_budget(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from kei_exp.kie.extract import captured_provider
+    from kei_exp.kie.extract.schema import Schema
+    from kei_exp.kie.vision.protocol import ImageRef
+
+    reader = _load_reader()
+    inputs = _make_fixture(tmp_path, ["Discarded layout text"])
+    inputs.update(replayKeyVersion=4, options={"strategy": "article", "reader": "vision-v1"})
+    image = b"synthetic-image"
+    ref = ImageRef(1, 150, "png", None, 600, 800, hashlib.sha256(image).hexdigest())
+    monkeypatch.setattr(captured_provider, "render_vision_images", lambda *_: [("image/png", image)])
+    chat = reader.Offline(url="", model=inputs["model"], max_tokens=inputs["maxTokens"])
+
+    def replay(answers, **changes):
+        item = reader.Replay({**inputs, **changes}, inputs["sourceDigest"], answers, pdf=tmp_path / "input.pdf")
+        item.pin_vision_index("a" * 64)
+        return item
+
+    from kei_exp.kie.vision.prompt import envelope_response_schema
+    response = envelope_response_schema(Schema.model_validate(inputs["schema"]))
+    request = dict(stage="extract", system="Read", user="Page 1", schema=response,
+                   max_tokens=8192, image_refs=(ref,))
+    window = {**request, "window_id": "first", "pages": (1,)}
+    runtime = replay({})
+    assert runtime.vision_fits_budget(chat, **request)
+    assert not runtime.vision_fits_budget(chat, **{**request, "user": "a" * 32768})
+    assert not runtime.vision_fits_budget(chat, **{**request, "image_refs": (ref,) * 30})
+    with pytest.raises(reader.NeedsCall):
+        runtime.complete_vision(chat, **window)
+    key, call = next(iter(runtime.pending.items()))
+    assert call["max_tokens"] == call["budget"]["reserve"] == 1024
+    assert call["budget"]["counted"] > 1500
+    assert call["imageRefs"][0]["sha256"] == ref.sha256
+    assert call["images"][0]["mimeType"] == "image/png"
+    answer = {
+        "text": json.dumps({"data": {"title": "Aurora"}, "refs": [], "more": False, "cursor": None}),
+        "inputTokens": 1500, "outputTokens": 32, "stage": "vision:extract", "promptDigest": call["promptDigest"],
+        "request": {"budget": call["budget"], "examples": [], "omissions": [], "imageRefs": call["imageRefs"]},
+    }
+    answers = {key: answer}
+    assert call["budget"]["indexDigest"] == "a" * 64
+    resumed = replay(answers)
+    with pytest.raises(ValueError, match="stale_source"):
+        resumed.pin_vision_index("b" * 64)
+    assert not resumed.pending
+    peer = {**inputs["target"], "model": "other-model"}
+    assert replay(answers, reasoningTarget=peer).complete_vision(chat, **window)["rawText"] == answer["text"]
+    verification = replay(answers, reasoningTarget={**peer, "maxTokens": 512, "contextTokens": 8192})
+    with pytest.raises(reader.NeedsCall):
+        verification.complete_vision(chat, **{**window, "stage": "verification"})
+    verify = next(iter(verification.pending.values()))
+    assert verify["role"] == "reasoning" and verify["max_tokens"] == 512
+    assert verify["budget"]["context"] == 8192 and verify["imageRefs"] == call["imageRefs"]
+    partial = {**answer, "text": '{"data":{"title":"Aurora"},"refs":[', "finish": "length"}
+    retry = replay({key: partial})
+    assert retry.complete_vision(chat, **window)["rawText"] == partial["text"]
+    assert not retry.truncated and not retry.pending
+    for changed_ref in (replace(ref, dpi=120), replace(ref, sha256="a" * 64), replace(ref, width_px=601)):
+        with pytest.raises(ValueError, match="stale_source"):
+            resumed.complete_vision(chat, **{**window, "image_refs": (changed_ref,)})
+        assert not resumed.pending
+    for change in ({"user": "Other"}, {"system": "Other"}, {"reply_policy": {"missing": [["title"]]}}):
+        for old in ("answered", "prior_answers", "post_adoption_answers"):
+            pinned = reader.Replay(inputs, inputs["sourceDigest"], **{
+                "answered": {}, old: answers, "pdf": tmp_path / "input.pdf",
+            })
+            pinned.pin_vision_index("a" * 64)
+            with pytest.raises(ValueError, match="stale_source"):
+                pinned.complete_vision(chat, **{**window, **change})
+            assert not pinned.pending
+    # A change in the preflight counter cannot repartition a paid request.
+    assert resumed.vision_fits_budget(chat, **{**request, "user": "a" * 32768, "window_id": "first"})
+    for change in ({"window_id": "next"}, {"stage": "continue"}):
+        next_read = replay(answers)
+        with pytest.raises(reader.NeedsCall):
+            next_read.complete_vision(chat, **{**window, **change})
+        assert key not in next_read.pending
+    with pytest.raises(reader.NeedsCall):
+        replay(answers, target=peer).complete_vision(chat, **window)
+    with pytest.raises(ValueError, match="stale_source"):
+        replay(answers).complete_vision(chat, **{**window, "pages": (2,)})
+    for change in ({"request": {**answer["request"], "imageRefs": []}}, {"promptDigest": "0" * 64},
+                   {"text": '{"title":"old-text-format"}'}, {"stage": "record"},
+                   {"text": '{"data":{"title":123}}'}, {"text": '{"data":{"title":"Auro', "finish": "length"}):
+        with pytest.raises(ValueError, match="invalid_answer"):
+            replay({key: {**answer, **change}}).complete_vision(chat, **window)
+    for change in ({"inputTokens": call["budget"]["counted"] + 1}, {"outputTokens": 1025}):
+        with pytest.raises(ValueError, match="invalid_budget"):
+            replay({key: {**answer, **change}}).complete_vision(chat, **window)
+
+
+@pytest.mark.parametrize("history", ["answered", "prior_answers", "post_adoption_answers"])
+def test_paid_descendant_pins_the_original_pdf_splits(tmp_path, monkeypatch, history):
+    from kei_exp.kie.extract import captured_provider
+    from kei_exp.kie.extract.schema import Schema
+    from kei_exp.kie.vision.prompt import envelope_response_schema
+    from kei_exp.kie.vision.protocol import ImageRef
+
+    reader = _load_reader()
+    inputs = _make_fixture(tmp_path, ["Layout"])
+    inputs.update(replayKeyVersion=4, options={"strategy": "article", "reader": "vision-v1"})
+    refs = tuple(ImageRef(n, 150, "jpeg", None, 600, 800, "a" * 64) for n in range(1, 5))
+    monkeypatch.setattr(captured_provider, "render_vision_images", lambda *_: [("image/jpeg", b"page")])
+    schema = envelope_response_schema(Schema.model_validate(inputs["schema"]))
+
+    def replay(answers):
+        runtime = reader.Replay(inputs, inputs["sourceDigest"], **{
+            "answered": {}, history: answers, "pdf": tmp_path / "input.pdf",
+        })
+        runtime.pin_vision_index("b" * 64)
+        return runtime
+
+    def request(first, last):
+        return dict(stage="extract", system="Read", user="Page", max_tokens=1024, schema=schema,
+                    image_refs=refs[first-1:last], window_id=f"p{first}-{last}:0")
+
+    initial = replay({})
+    with pytest.raises(reader.NeedsCall):
+        initial.complete_vision(initial.fields_chat, pages=(3,), **request(3, 3))
+    key, paid = initial.pending.popitem()
+    answer = {"stage": paid["stage"], "promptDigest": paid["promptDigest"], "inputTokens": 100,
+              "outputTokens": 30, "text": '{"data":{"title":"First"}}',
+              "request": {"budget": paid["budget"], "examples": [], "omissions": [], "imageRefs": paid["imageRefs"]}}
+    resumed = replay({key: answer})
+    fits = lambda **kwargs: resumed.vision_fits_budget(resumed.fields_chat, **kwargs)
+    # Both ancestors fit today's budget. Neither may replace the already paid child.
+    assert initial.vision_fits_budget(initial.fields_chat, **request(1, 4))
+    assert not fits(**request(1, 4)) and not fits(**request(3, 4))
+    assert fits(**request(1, 2)) and fits(**request(4, 4)) and fits(**request(3, 3))
+    assert fits(**{**request(3, 4), "stage": "verification"})
+    assert fits(**{**request(3, 4), "reply_policy": {"synthesis": True}})
+    assert resumed.complete_vision(resumed.fields_chat, pages=(3,), **request(3, 3))["rawText"] == answer["text"]
+    assert not resumed.pending
+
+
+def test_vision_indexing_keeps_the_pipe_active_with_one_json_frame(tmp_path, monkeypatch, capsys):
+    from pypdf import PdfWriter
+    from kei_exp.kie.vision import page_index
+
+    reader = _load_reader()
+    pdf = tmp_path / "input.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=150)
+    writer.write(pdf)
+    inputs = _make_fixture(tmp_path, ["Synthetic layout"], pdf_bytes=pdf.read_bytes())
+    inputs.update(replayKeyVersion=4, options={"strategy": "article", "reader": "vision-v1"})
+    monkeypatch.setattr(reader, "__name__", "__main__")
+    monkeypatch.setattr(page_index, "read_page_words", lambda _: ())
+    result = reader.step(inputs, tmp_path, {})
+    prefix = capsys.readouterr().out
+    assert prefix and set(prefix) == {" "}
+    assert json.loads(prefix + json.dumps(result))["pending"][0]["stage"] == "vision:extract"
+    assert reader.step(inputs, tmp_path, {}) == result
+    assert capsys.readouterr().out == ""
+
+
+def test_vision_resume_refuses_changed_jpeg_before_preflight_even_with_same_word_index(tmp_path, monkeypatch):
+    from pypdf import PdfWriter
+    from kei_exp.kie.vision import page_index
+
+    reader = _load_reader()
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=150)
+    pdf = tmp_path / "input.pdf"
+    writer.write(pdf)
+    content = pdf.read_bytes()
+    inputs = _make_fixture(tmp_path, ["Synthetic layout"], pdf_bytes=content)
+    inputs.update(replayKeyVersion=4, options={"strategy": "article", "reader": "vision-v1"})
+    original, changed = (page_index.DocumentIndex(content, ocr_words=False, jpeg_quality=q) for q in (88, 89))
+    assert original.index_digest == changed.index_digest
+    monkeypatch.setattr(page_index, "durable_index", lambda *_args, **_kwargs: original)
+    call, = reader.step(inputs, tmp_path, {})["pending"]
+    ref, = call["imageRefs"]
+    assert changed.render_page(1, dpi=ref["dpi"], image_format="JPEG")[3] != ref["sha256"]
+    answers = {call["key"]: {
+        "stage": call["stage"], "promptDigest": call["promptDigest"], "inputTokens": 100, "outputTokens": 30,
+        "request": {"budget": call["budget"], "examples": [], "omissions": [], "imageRefs": call["imageRefs"]},
+        "text": '{"data":{"title":"First"},"refs":[],"more":false,"cursor":null}',
+    }}
+    original_run = reader.step(inputs, tmp_path, answers)
+    assert original_run["done"]
+    with monkeypatch.context() as checks:
+        from kei_exp.kie import vision
+        base = vision.VisionOptions
+
+        class SmallerWindows(base):
+            def __init__(self):
+                super().__init__(max_pages_per_window=2)
+
+        checks.setattr(vision, "VisionOptions", SmallerWindows)
+        with pytest.raises(ValueError, match="stale_source"):
+            reader.step(inputs, tmp_path, answers)
+    snapshot = original_run["snapshot"]
+    adopted = {"adopted_snapshot": snapshot, "reprocess_value_ids": [snapshot["values"][0]["id"]]}
+    switched = {**inputs, "selectionId": "next", "reasoningTarget": {**inputs["target"], "model": "other"}}
+    monkeypatch.setattr(page_index, "durable_index", lambda *_args, **_kwargs: changed)
+    with monkeypatch.context() as checks:
+        checks.setattr(reader.Replay, "_vision_budget", lambda *_: pytest.fail("stale render reached preflight"))
+        with pytest.raises(ValueError, match="stale_source"):
+            reader.step(inputs, tmp_path, answers)
+        with pytest.raises(ValueError, match="stale_source"):
+            reader.step(switched, tmp_path, {}, prior_answers=answers)
+        with pytest.raises(ValueError, match="stale_source"):
+            reader.step(switched, tmp_path, {}, **adopted, post_adoption_answers=answers)
+    # A requested reread can replace the original image, even for an otherwise identical window.
+    fresh, = reader.step(switched, tmp_path, {}, **adopted, prior_answers=answers)["pending"]
+    assert fresh["imageRefs"][0]["sha256"] != ref["sha256"]
+
+
+@pytest.mark.parametrize("stage,policy", [
+    ("extract", None), ("extract", {"synthesis": True}), ("verification", None), ("continue", {"prior": []}),
+])
+def test_vision_multi_page_length_only_splits_a_regular_extraction(tmp_path, monkeypatch, stage, policy):
+    from kei_exp.kie.extract import captured_provider
+    from kei_exp.kie.extract.schema import Schema
+    from kei_exp.kie.vision.prompt import envelope_response_schema
+    from kei_exp.kie.vision.protocol import ImageRef
+
+    reader = _load_reader()
+    inputs = _make_fixture(tmp_path, ["Synthetic layout"])
+    inputs.update(replayKeyVersion=4, options={"strategy": "article", "reader": "vision-v1"})
+    refs = tuple(ImageRef(page, 150, "jpeg", None, 600, 800, "a" * 64) for page in (1, 2))
+    monkeypatch.setattr(captured_provider, "render_vision_images", lambda *_: [("image/jpeg", b"page")] * 2)
+    runtime = reader.Replay(inputs, inputs["sourceDigest"], {}, pdf=tmp_path / "input.pdf")
+    runtime.pin_vision_index("b" * 64)
+    window = dict(stage=stage, system="Read", user="Two pages", schema=envelope_response_schema(
+        Schema.model_validate(inputs["schema"])), image_refs=refs, max_tokens=1024, pages=(1, 2),
+        window_id="test", reply_policy=policy)
+    with pytest.raises(reader.NeedsCall):
+        runtime.complete_vision(runtime.fields_chat, **window)
+    key, call = runtime.pending.popitem()
+    split = stage == "extract" and policy is None
+    assert bool(call.get("splitOnLength")) is split
+    runtime.answered[key] = {
+        "stage": call["stage"], "promptDigest": call["promptDigest"], "inputTokens": 100, "outputTokens": 30,
+        "request": {"budget": call["budget"], "examples": [], "omissions": [], "imageRefs": call["imageRefs"]},
+        "text": '{"data":{"title":"First"},"refs":[', "finish": "length",
+    }
+    if split:
+        # Even old checkpoints holding a discarded fragment replay only the marker.
+        for text in (runtime.answered[key]["text"], ""):
+            runtime.answered[key]["text"] = text
+            assert runtime.complete_vision(runtime.fields_chat, **window)["rawText"] == ""
+    else:
+        with pytest.raises(ValueError, match="invalid_answer"):
+            runtime.complete_vision(runtime.fields_chat, **window)
+
+
+@pytest.mark.parametrize("stage,context,reason", [
+    ("extract", 2006, None), ("continue", 2005, "budget"), ("verification", 2006, "stage"),
+])
+def test_vision_corrections_reserve_pages_and_reply_and_replay_the_original_audit(
+    tmp_path, monkeypatch, stage, context, reason,
+):
+    from types import SimpleNamespace
+    from kei_exp.kie.extract import captured_provider
+    from kei_exp.kie.extract.schema import Schema
+    from kei_exp.kie.vision.protocol import ImageRef
+
+    reader = _load_reader()
+    inputs = _make_fixture(tmp_path, ["Synthetic page"], context_tokens=context)
+    inputs.update(replayKeyVersion=4, options={"strategy": "article", "reader": "vision-v1"})
+    node = inputs["schema"]["schemaNodes"][0]
+    revision = {"id": "sample", "candidate": {
+        "fieldId": node["id"], "node": node, "value": "Corrected", "sourceContext": "Only in the prompt",
+    }}
+    ref = ImageRef(1, 150, "png", None, 600, 800, "a" * 64)
+    monkeypatch.setattr(captured_provider, "render_vision_images", lambda *_: [("image/png", b"page")])
+    from kei_exp.kie.vision.prompt import envelope_response_schema
+    response = envelope_response_schema(Schema.model_validate(inputs["schema"]))
+    window = dict(stage=stage, system="Read", user="Page 1", schema=response,
+                  image_refs=(ref,), max_tokens=256, pages=(1,), window_id="first")
+
+    def replay(answers, guidance=(), cache=None):
+        runtime = reader.Replay(inputs, inputs["sourceDigest"], answers, pdf=tmp_path / "input.pdf",
+                                guidance=guidance, unit_cache=cache)
+        runtime.pin_vision_index("a" * 64)
+        role = "reasoning" if stage == "verification" else "fields"
+        runtime.budgets[role] = SimpleNamespace(
+            context_tokens=context, request_tokens=lambda system, *_: 250 if "Corrected" in system else 32,
+        )
+        return runtime
+
+    planned = replay({}, [revision, {**revision, "id": "off", "included": False}])
+    plain = replay({})
+    for runtime in [planned, plain]:
+        with pytest.raises(reader.NeedsCall):
+            runtime.complete_vision(runtime.fields_chat, **window)
+    key, call = next(iter(planned.pending.items()))
+    assert key in plain.pending
+    assert call["role"] == ("reasoning" if stage == "verification" else "fields")
+    assert (call["promptDigest"] != plain.pending[key]["promptDigest"]) == (reason is None)
+    assert call["budget"]["counted"] == 1500 + (32 if reason else 250)
+    assert call["budget"]["reserve"] == 256
+    assert ("Only in the prompt" in call["system"]) == (reason is None)
+    assert call["guidanceOmissions"] == ([{"id": "sample", "reason": reason}] if reason else [])
+    assert [ex["id"] for ex in call["guidanceExamples"]] == ([] if reason else ["sample"])
+    audit = {"examples": call["guidanceExamples"], "omissions": call["guidanceOmissions"],
+             "budget": call["budget"], "imageRefs": call["imageRefs"]}
+    assert "Only in the prompt" not in json.dumps(audit)
+    answer = {
+        "text": json.dumps({"data": {"title": "Aurora"}, "refs": [], "more": False, "cursor": None}),
+        "inputTokens": call["budget"]["counted"], "outputTokens": 256, "stage": call["stage"],
+        "promptDigest": call["promptDigest"], "captureDigest": call["captureDigest"], "request": audit,
+    }
+    for cache in [planned.unit_cache, {}]:
+        resumed = replay({key: answer}, cache=cache)
+        assert resumed.complete_vision(resumed.fields_chat, **window)["rawText"] == answer["text"]
+        for damaged in [
+            {"promptDigest": "0" * 64}, {"captureDigest": "0" * 64},
+            {"request": {**audit, "examples": [{"id": "other"}]}},
+            {"request": {**audit, "omissions": [{"id": "other", "reason": "budget"}]}},
+            {"request": {**audit, "budget": {**audit["budget"], "counted": 1751}}},
+        ]:
+            with pytest.raises(ValueError, match="invalid_answer"):
+                replay({key: {**answer, **damaged}}, cache=cache).complete_vision(resumed.fields_chat, **window)
+        with pytest.raises(ValueError, match="invalid_budget"):
+            replay({key: {**answer, "inputTokens": answer["inputTokens"] + 1}}, cache=cache).complete_vision(
+                resumed.fields_chat, **window,
+            )
+
+
+def test_vision_cli_keeps_role_framing_and_page_reserves(tmp_path):
+    from kei_exp.kie.extract.claude_code import ClaudeCodeCounter
+    from kei_exp.kie.extract.codex import CodexCounter
+    from kei_exp.kie.vision.protocol import ImageRef
+
+    reader = _load_reader()
+    inputs = _make_fixture(tmp_path, ["Synthetic page"])
+    inputs.update(
+        replayKeyVersion=4,
+        options={"strategy": "article", "reader": "vision-v1"},
+        target={**inputs["target"], "provider": "codex-cli", "baseUrl": "codex://local"},
+        reasoningTarget={"provider": "claude-code", "baseUrl": "claude://local", "model": "sonnet",
+                         "contextTokens": 16384, "maxTokens": 512},
+    )
+    replay = reader.Replay(inputs, inputs["sourceDigest"], {})
+    replay.pin_vision_index("b" * 64)
+    pages = [ImageRef(page, 150, "png", None, 600, 800, "a" * 64) for page in [1, 2]]
+    prompt = ("Read", "Page 1 and 2", {"type": "object"})
+    for stage, chat, reference, reserve in [
+        ("extract", replay.fields_chat, CodexCounter(inputs["model"], 32768), 1024),
+        ("continue", replay.fields_chat, CodexCounter(inputs["model"], 32768), 1024),
+        ("verification", replay.reasoning_chat, ClaudeCodeCounter("sonnet", 16384), 512),
+    ]:
+        budget = replay._vision_budget(chat, stage, *prompt, 8192, pages)
+        assert budget == {"source": "desktop-vision-v1", "indexDigest": "b" * 64, "context": reference.context_tokens,
+                          "counted": reference.request_tokens(*prompt) + 3000, "reserve": reserve}
+        with pytest.raises(ValueError, match="context_exceeded"):
+            replay._vision_budget(chat, stage, *prompt, 8192, pages * 10)
+
+
+def test_vision_requires_matching_pin_and_source_before_dispatch(tmp_path):
+    reader = _load_reader()
+    legacy = _make_fixture(tmp_path, ["Any text"])
+    pin = {"strategy": "article", "reader": "vision-v1"}
+    inputs = {**legacy, "options": pin, "replayKeyVersion": 4}
+    for invalid in ({**legacy, "replayKeyVersion": 4}, {**inputs, "replayKeyVersion": 3},
+                    {**inputs, "options": {**pin, **legacy["options"]}},
+                    {**legacy, "options": {"strategy": "article"}},
+                    {**legacy, "options": {**legacy["options"], "vision": True}}):
+        with pytest.raises(ValueError, match="unsupported_reader"):
+            reader.step(invalid, tmp_path, {})
+    with pytest.raises(ValueError, match="stale_source"):
+        reader.step(inputs, tmp_path, {})
+    (tmp_path / "input.pdf").write_bytes(b"reader-test-pdf")
+    for invalid in [True, "2", 0, -1]:
+        with pytest.raises(ValueError, match="invalid_budget"):
+            reader.step({**inputs, "startPage": invalid}, tmp_path, {})
+    (tmp_path / "input.pdf").write_bytes(b"wrong source")
+    with pytest.raises(ValueError, match="stale_source"):
+        reader.step(inputs, tmp_path, {})
+
 
 
 def test_bounded_article_overlaps_one_passage_and_resumes_only_the_unpaid_window(tmp_path):

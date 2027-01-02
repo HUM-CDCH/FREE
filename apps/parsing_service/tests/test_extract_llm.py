@@ -152,9 +152,11 @@ def test_parse_json_strips_thinking_and_fences(text):
     assert parse_json(text) == {"a": 1}
 
 
-def test_parse_json_names_the_reply_it_could_not_read():
-    with pytest.raises(ModelOutputError, match="did not return JSON"):
-        parse_json("Sure! Here is the data")
+def test_parse_json_does_not_echo_the_failed_reply():
+    with pytest.raises(ModelOutputError, match="did not return JSON") as error:
+        parse_json("synthetic-content-marker")
+    assert "synthetic-content-marker" not in str(error.value)
+    assert error.value.__suppress_context__
 
 
 @pytest.mark.parametrize("text", ["NaN", "Infinity", "-Infinity", "1e400",
@@ -375,3 +377,50 @@ def test_the_bounded_grammar_admits_at_most_its_whitespace_between_json_tokens()
     assert complete.accept_string('{"finds": [], "site": null}') and complete.is_terminated()
     assert accepts('{"finds": [' + "\r " * 8)
     assert not accepts('{"finds": [' + "\r " * 8 + " ")
+
+
+@pytest.mark.parametrize("status", [302, 307, 308])
+@pytest.mark.parametrize("operation", ["direct", "fallback", "captured", "stream", "tokens", "native", "native_count"])
+def test_provider_never_forwards_a_document_to_a_redirect(monkeypatch, status, operation):
+    from kei_exp.kie.extract import captured_provider, gliformer, tokens
+
+    url = "https://provider.invalid/v1/chat/completions"
+    sent = []
+
+    def send(_adapter, request, **kwargs):
+        sent.append(request.url)
+        response = requests.Response()
+        response.request = request
+        response.url = request.url
+        response.status_code = status
+        response.headers["Location"] = "https://other.invalid/documents"
+        response._content = b""
+        if operation == "fallback" and len(sent) == 1:
+            response.status_code = 400
+            response._content = b"response_format is not supported (synthetic-refusal)"
+        if len(sent) > 2 or request.url.startswith("https://other.invalid"):
+            raise AssertionError("document was forwarded")
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    chat = OpenAIChat(url=url, model="m")
+    args = dict(system="S", user="U", images=[("image/jpeg", b"synthetic-image")], schema={"type": "object"})
+    native = gliformer.GLiFormerFields("https://provider.invalid")
+    with pytest.raises(requests.HTTPError, match=str(status)) as failure:
+        if operation in ("captured", "stream"):
+            model = {"url": url, "model": "m", "timeout": 1}
+            captured_provider.CapturedChat(model, chat.request_body(**args),
+                                           on_text=(lambda _: None) if operation == "stream" else None).complete()
+        elif operation == "tokens":
+            tokens.TokenCounter("vllm:/tokenize", "m", 4096, _chat=chat, _http=requests,
+                                _base="https://provider.invalid")._post({"prompt": "synthetic"})
+        elif operation == "native":
+            native.structure("synthetic", {}, {})
+        elif operation == "native_count":
+            gliformer.NativeCounter(native, {"max_input_tokens": 4096, "identity": {}}).request_tokens("", "U", {})
+        else:
+            chat.complete(**args)
+    assert len(sent) == (2 if operation == "fallback" else 1)
+    assert all(item.startswith("https://provider.invalid/") for item in sent)
+    if operation == "fallback":
+        assert len(failure.value.attempts) == 1 and "synthetic-refusal" not in repr(failure.value.attempts)

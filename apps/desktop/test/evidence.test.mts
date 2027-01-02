@@ -284,3 +284,91 @@ test('validator(source, q) accepts retained values from earlier selections of th
   emptyRecord.snapshot.recordScopes[2] = emptyRecord.snapshot.recordScopes[0]
   assert.throws(() => check3(job3, emptyRecord))
 })
+
+test('validates direct box Evidence, supporting links, page-only grounding rules, p-page disagreements, and vision record scopes', () => {
+  const { job, packet, check, value } = fixture('article')
+  const literalProducer = {
+    kind: 'box' as const,
+    path: value.path,
+    page: 1,
+    boxes_pt: [[10, 10, 80, 22] as [number, number, number, number]],
+    text: 'Atlante',
+    source: 'pdf' as const,
+    support: 'literal' as const,
+  }
+  const literalAnchorId = 'b_p1_1000_1000_8000_2200'
+  const boxPacket = structuredClone(packet)
+  boxPacket.snapshot.values[0] = {
+    ...value,
+    grounding: 'grounded',
+    evidence: [{ anchorId: literalAnchorId, occurrenceIds: [`${literalAnchorId}_0`], producer: literalProducer }],
+  }
+  check(job, boxPacket)
+  const [exactCit] = evidence(boxPacket.snapshot.values[0], value.path)
+  assert.equal(exactCit.kind, 'exact')
+  assert.equal(exactCit.page, 1)
+  assert.deepEqual(exactCit.boxes, literalProducer.boxes_pt)
+
+  // Supporting box link projects as indirect.
+  const supportingPacket = structuredClone(boxPacket)
+  supportingPacket.snapshot.values[0].evidence[0].producer = { ...literalProducer, support: 'supporting' }
+  check(job, supportingPacket)
+  assert.equal(evidence(supportingPacket.snapshot.values[0], value.path)[0].kind, 'indirect')
+
+  // Page-only box link cannot claim `grounded`, but is accepted as `ungrounded`.
+  const pageOnlyProducer = {
+    kind: 'box' as const,
+    path: value.path,
+    page: 1,
+    text: '',
+    source: 'ocr' as const,
+    support: 'supporting' as const,
+  }
+  const pageOnlyPacket = structuredClone(boxPacket)
+  pageOnlyPacket.snapshot.values[0].evidence = [{ anchorId: 'p1', occurrenceIds: [], producer: pageOnlyProducer }]
+  assert.throws(() => check(job, pageOnlyPacket))
+  pageOnlyPacket.snapshot.values[0].grounding = 'ungrounded'
+  check(job, pageOnlyPacket)
+  assert.equal(evidence(pageOnlyPacket.snapshot.values[0], value.path)[0].kind, 'indirect')
+
+  // Out-of-bounds box and non-empty text without boxes are both rejected.
+  const outOfBounds = structuredClone(boxPacket)
+  outOfBounds.snapshot.values[0].evidence[0].producer = { ...literalProducer, boxes_pt: [[10, 10, 99999, 22]] }
+  assert.throws(() => check(job, outOfBounds))
+  const textWithoutBoxes = structuredClone(pageOnlyPacket)
+  textWithoutBoxes.snapshot.values[0].evidence[0].producer = { ...pageOnlyProducer, text: 'Atlante' }
+  assert.throws(() => check(job, textWithoutBoxes))
+
+  // Disagreement with `p1` page segment passes; nonexistent `p99` fails.
+  const disputed = structuredClone(boxPacket)
+  disputed.snapshot.records[0].title = null
+  disputed.snapshot.values[0] = {
+    ...disputed.snapshot.values[0],
+    modelValue: null,
+    grounding: 'ungrounded',
+    evidence: [],
+    disagreement: [{ path: [], alternatives: [{ value: 'Atlante', segments: ['p1'] }, { value: 'Alt', segments: ['p1'] }] }],
+  }
+  check(job, disputed)
+  const badDisputed = structuredClone(disputed)
+  badDisputed.snapshot.values[0].disagreement[0].alternatives[0].segments = ['p99']
+  assert.throws(() => check(job, badDisputed))
+
+  // Vision Catalog record scope `{ page, line, row }` passes; invalid page fails.
+  const cat = fixture('catalog')
+  const visionScope = { page: 1, line: 3, row: 0 }
+  const catPacket = structuredClone(cat.packet)
+  const oldRec0 = catPacket.snapshot.recordScopes[0]
+  const oldRec0Id = fingerprint(['record', cat.source.id, oldRec0])
+  const newRec0Id = fingerprint(['record', cat.source.id, visionScope])
+  catPacket.snapshot.recordScopes[0] = visionScope
+  catPacket.snapshot.values = catPacket.snapshot.values.map((v: any) =>
+    v.recordId === oldRec0Id
+      ? { ...v, recordId: newRec0Id, id: fingerprint([newRec0Id, v.fieldId]), evidence: [], grounding: 'ungrounded' }
+      : v,
+  )
+  cat.check(cat.job, catPacket)
+  const badScope = structuredClone(catPacket)
+  badScope.snapshot.recordScopes[0] = { page: 99, line: 3, row: 0 }
+  assert.throws(() => cat.check(cat.job, badScope))
+})

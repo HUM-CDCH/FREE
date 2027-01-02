@@ -137,7 +137,7 @@ def check_recording_source(source_pin, admission):
 
 def drive(connection_url, case_directory, extraction_id, attempt_id, mode, routes=None):
     """Run the worker steps serially on a Studio-admitted extraction. Live routes are used only by Tape."""
-    from kei_exp.kie.extract import tokens
+    from kei_exp.kie.extract import models, tokens
     from .dispatch import dispatch
     from kei_exp.workflows import config, durable_extract as worker
     from .tape import Tape, alias_url
@@ -170,7 +170,7 @@ def drive(connection_url, case_directory, extraction_id, attempt_id, mode, route
                 raise FileExistsError(path)
         selection, = admission["extraction_runtime.selection"]
         options = worker.Options.model_validate(selection["resolved"]["options"])
-        for key in worker.routes(options).values():
+        for key in models.routes(options).values():
             if MODEL_ALIASES.get(key) not in (routes or {}):
                 raise ValueError(f"no evaluation route for selected model {key!r}")
         deployment = capture_deployment()

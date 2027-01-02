@@ -21,7 +21,6 @@ import {
   type ProviderConfigLoadResult,
 } from '../providerConfigApi'
 import { Button } from '../ui'
-import { AdvancedTab } from './AdvancedTab'
 import { ConnectionsTab } from './ConnectionsTab'
 import { ModelsTab } from './ModelsTab'
 import { probesDiffer, useProbeLifecycle } from './useProbeLifecycle'
@@ -51,8 +50,8 @@ function normalizeApplyResult(result: ProviderConfigApplyResult) {
   }
 }
 
-type Tab = 'models' | 'connections' | 'advanced'
-const TABS: readonly Tab[] = ['models', 'connections', 'advanced']
+type Tab = 'models' | 'connections'
+const TABS: readonly Tab[] = ['models', 'connections']
 
 function nextKeyStatesAfterApply(
   current: Readonly<Record<string, ProviderConfigKeyState>>,
@@ -153,10 +152,8 @@ function ModelConfigurationEditor({ api, initialProvider, onClose, initialFocusR
   const [probeRequest, setProbeRequest] = useState<{ ids: ReadonlySet<string> } | null>(null)
   const [loading, setLoading] = useState(true)
   const [applying, setApplying] = useState(false)
-  // Set by the footer's issue summary until the Advanced tab has focused the first invalid control.
-  const [focusIssue, setFocusIssue] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const tabIds = { models: useId(), connections: useId(), advanced: useId() }
+  const tabIds = { models: useId(), connections: useId() }
   const panelId = useId()
   const tabRefs = useRef<Partial<Record<Tab, HTMLButtonElement | null>>>({})
   const mountedRef = useRef(true)
@@ -182,7 +179,6 @@ function ModelConfigurationEditor({ api, initialProvider, onClose, initialFocusR
     keyStates,
     keyPersistence: capabilities?.keyPersistence ?? 'browser',
     keychainAvailable,
-    articleIssue: capabilities?.articleIssue,
     baseUrlIssue: capabilities?.baseUrlIssue,
     normalizeBaseUrl: capabilities?.normalizeBaseUrl,
     serverManagesAddressKeyRemoval: capabilities?.serverManagesAddressKeyRemoval,
@@ -430,12 +426,11 @@ function ModelConfigurationEditor({ api, initialProvider, onClose, initialFocusR
   const current = routable.find(({ id }) => id === selected) ?? routable[0] ?? null
   const blocked =
     Object.keys(keyIssues).length > 0 ||
-    Object.keys(baseUrlIssues).length > 0 ||
-    editor.settingsIssues.length > 0
+    Object.keys(baseUrlIssues).length > 0
 
   return (
     <fieldset disabled={applying} className="model-configuration mx-auto flex min-w-0 max-w-4xl flex-col rounded-2xl border border-line bg-surface shadow-page">
-      {/* Below `sm` the three tabs take their own row under the title and close button, so nothing scrolls sideways. */}
+      {/* Below `sm` the tabs take their own row under the title and close button, so nothing scrolls sideways. */}
       <header className="flex flex-wrap items-center gap-x-4 rounded-t-2xl border-b border-line bg-surface px-5 pt-3">
         <h2 className="mr-auto pb-3 text-[13px] font-bold text-ink sm:mr-0">Model Configuration</h2>
         <div role="tablist" aria-label="Model Configuration" className="order-last flex w-full gap-4 self-end sm:order-none sm:w-auto sm:flex-1">
@@ -457,7 +452,7 @@ function ModelConfigurationEditor({ api, initialProvider, onClose, initialFocusR
                 tab === key ? 'border-accent text-accent' : 'border-transparent text-ink-faint hover:text-ink'
               }`}
             >
-              {key === 'models' ? 'Models' : key === 'connections' ? `Connections · ${routable.length}` : 'Advanced'}
+              {key === 'models' ? 'Models' : `Connections · ${routable.length}`}
             </button>
           ))}
         </div>
@@ -501,18 +496,6 @@ function ModelConfigurationEditor({ api, initialProvider, onClose, initialFocusR
             extractionRoutes={editor.extractionRoutes}
             setExtractionRoute={editor.setExtractionRoute}
           />
-        ) : tab === 'advanced' ? (
-          <AdvancedTab
-            draft={draft}
-            saved={saved ?? draft}
-            editor={editor}
-            focusIssue={focusIssue}
-            onIssueFocused={() => setFocusIssue(false)}
-            articleIssue={capabilities?.articleIssue}
-            extractionModelCopy={capabilities?.extractionModelCopy}
-            extractionListing={extractionListing}
-            extractionRoutes={capabilities?.extractionRouteMode === 'connections' ? editor.extractionRoutes : undefined}
-          />
         ) : (
           <ConnectionsTab
             accountId={accountId}
@@ -555,18 +538,6 @@ function ModelConfigurationEditor({ api, initialProvider, onClose, initialFocusR
       <footer className="flex flex-wrap items-center justify-between gap-3 rounded-b-2xl border-t border-line bg-surface px-5 py-3">
         <div className="flex flex-wrap items-center gap-3">
           <span className="text-compact text-ink-faint">{dirty ? 'Unsaved changes' : 'Everything saved'}</span>
-          {editor.settingsIssues.length > 0 && (
-            <button
-              type="button"
-              className="text-compact font-semibold text-danger underline"
-              onClick={() => {
-                setTab('advanced')
-                setFocusIssue(true)
-              }}
-            >
-              {editor.settingsIssues.length === 1 ? '1 issue blocks Apply' : `${editor.settingsIssues.length} issues block Apply`}
-            </button>
-          )}
         </div>
         <div className="flex gap-2">
           <Button variant="secondary" size="md" disabled={!editor.hasDraftChanges} onClick={discard}>Discard</Button>

@@ -1,6 +1,5 @@
 import { BATCH_EXTRACTION_SELECTION_LIMIT } from 'extraction/batch'
 import type { BatchSchemaSuggestion } from '../../studio/shared/batchSchemaSuggestion.contract'
-import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import { createExportFilename } from 'extraction-result-export'
 import type { BatchCompareProjectionsResponse } from '../../studio/shared/batchCompare.contract'
 import type { BatchExtractionEstimateResponse } from '../../studio/shared/batchExtraction.contract'
@@ -129,10 +128,7 @@ export function buildDesktopSavedMethodConfig(workspace?: DesktopWorkspaceState)
       ? { fields: fields.id, reasoning: (reasoning ?? fields).id }
       : {},
     ingestionModels: {},
-    extractionSettings: workspace?.extractionSettings ?? {
-      article: REFERENCE_ARTICLE,
-      catalog: { unified: {} },
-    },
+    extractionSettings: workspace?.extractionSettings ?? {},
   }
 }
 

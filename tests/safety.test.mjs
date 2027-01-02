@@ -232,6 +232,26 @@ for (const nginx of ['host', 'container']) {
   }
 }
 
+// Both PDF reading and verification send a text block and up to four image_url blocks
+// directly to the private instruction server. Overlay commands replace the entire list.
+function assertPageImageExtraction(services) {
+  const { command, environment, ports } = services.extraction_model
+  const flag = name => {
+    assert.equal(command.filter(value => value === name).length, 1, name)
+    return command[command.indexOf(name) + 1]
+  }
+  assert.equal(ports, undefined)
+  assert.equal(command.includes('--language-model-only'), false)
+  assert.deepEqual(JSON.parse(flag('--limit-mm-per-prompt')), { image: 4, video: 0 })
+  assert.equal(flag('--chat-template-content-format'), 'openai')
+  assert.equal(environment.VLLM_USE_RUST_FRONTEND ?? '0', '0')
+  for (const name of ['parsing_service', 'parsing_worker']) {
+    assert.equal(services[name].environment.KEI_EXTRACT_MODEL, command[0], name)
+    assert.equal(services[name].environment.KEI_EXTRACT_URL, 'http://extraction_model:8000/v1/chat/completions', name)
+  }
+  assert.equal(services.parsing_worker.depends_on.extraction_model.condition, 'service_healthy')
+}
+
 test('production: the NVFP4 overlay replaces the instruction model and runs fewer calls at once', () => {
   const config = renderProductionCompose(completeProductionEnvironment('/tmp/free-test-client.pem'),
     ['-f', 'compose.gpu.yaml', '-f', 'compose.nvfp4.yaml'])
@@ -260,7 +280,7 @@ test('production: the Qwen4 overlay replaces the instruction model, its image an
   assert.equal(flag('--max-num-seqs'), '2')
   assert.deepEqual(JSON.parse(flag('--default-chat-template-kwargs')), { enable_thinking: false })
   assert.equal(JSON.parse(flag('--speculative-config')).method, 'mtp')
-  assert.equal(server.environment.VLLM_USE_RUST_FRONTEND, '1')
+  assert.equal(server.environment.VLLM_USE_RUST_FRONTEND, '0')
   // The overlay keeps the GPU overlay's cache volume and no host path.
   assert.deepEqual(server.volumes.map(({ type, source, target }) => [type, source, target]),
     [['volume', 'parsing-models', '/models']])
@@ -284,7 +304,7 @@ for (const [profile, memory] of [['ordinary', '0.62'], ['benchmark', '0.66']]) {
     const command = server.command
     const flag = (name) => command[command.indexOf(name) + 1]
     assert.equal(server.image, image)
-    assert.equal(server.environment.VLLM_USE_RUST_FRONTEND, '1')
+    assertPageImageExtraction(services)
     assert.equal(command[0], 'Qwen/Qwen4-35B-A3B-FP8')
     assert.equal(flag('--revision'), '4d35041fcd017a5608bd83bb65388757919d029c')
     assert.equal(flag('--max-model-len'), '32768')
@@ -423,7 +443,7 @@ test('the development launcher pairs Granite OCR with the operator’s revision 
   const profile = deriveDevProfile(parseDevOptions([]), {})
   const environment = {
     ...process.env, FREE_GPU: 'required', KEI_EXTRACT_PROVIDER: '', KEI_OCR_MODEL: 'granite_docling_v2_2b',
-    KEI_OCR_REVISION: 'granite-test-runtime',
+    KEI_OCR_REVISION: 'granite-test-runtime', FREE_SCAN_MARKS: '0',
   }
   const gpu = parsingGpuComposeArguments(environment, () => ({ status: 0, stdout: 'GPU 0: NVIDIA' }))
   const { services } = renderDevelopmentCompose(profile, null, environment, gpu)
@@ -431,6 +451,7 @@ test('the development launcher pairs Granite OCR with the operator’s revision 
   for (const name of ['parsing_service', 'parsing_worker']) {
     assert.equal(services[name].environment.KEI_OCR_MODEL, environment.KEI_OCR_MODEL)
     assert.equal(services[name].environment.KEI_OCR_REVISION, environment.KEI_OCR_REVISION)
+    assert.equal(services[name].environment.FREE_SCAN_MARKS, '0')
   }
 })
 
@@ -482,6 +503,7 @@ test('a stack can use another stack\'s model servers, which share nothing else w
   const provider = renderDevelopmentCompose(profile, null, process.env,
     ['-f', 'compose.gpu.yaml', '-f', 'compose.provide-models.yaml'])
   const user = renderDevelopmentCompose(profile, null, process.env, parsingGpuComposeArguments({ FREE_GPU: 'shared' }))
+  assertPageImageExtraction(provider.services)
   const onModels = (config) => Object.keys(config.services).filter((name) => 'models' in config.services[name].networks).sort()
   assert.deepEqual(onModels(provider), ['extraction_model', 'nuextract_model', 'ocr_model'])
   assert.deepEqual(onModels(user), ['parsing_service', 'parsing_worker', 'studio'])
@@ -566,6 +588,7 @@ function assertOwnedParsingTopology(config, gpu, { chunks, instructImage, remote
   const servers = ['ocr_model', 'nuextract_model', 'extraction_model']
   for (const name of servers) assert.equal(Boolean(services[name]), gpu, name)
   if (gpu) {
+    assertPageImageExtraction(services)
     for (const name of servers) {
       const server = services[name]
       assert.equal(server.deploy.resources.reservations.devices[0].driver, 'nvidia', name)
@@ -588,7 +611,6 @@ function assertOwnedParsingTopology(config, gpu, { chunks, instructImage, remote
       assert.equal(command[command.indexOf('--tool-call-parser') + 1], toolParser)
     }
     // The worker asks for the model each server serves: vLLM's model id is the repo it was started with.
-    assert.equal(services.extraction_model.command[0], services.parsing_worker.environment.KEI_EXTRACT_MODEL)
     assert.equal(services.nuextract_model.command[0], services.parsing_worker.environment.KEI_NUEXTRACT_MODEL)
     // Surya sends as many OCR requests at once as the OCR server runs; unset, it guesses 32 from a GPU table and a
     // book leaves 28 waiting in vLLM, ahead of any small document's requests.
@@ -599,10 +621,8 @@ function assertOwnedParsingTopology(config, gpu, { chunks, instructImage, remote
     assert.equal(services.nuextract_model.depends_on.ocr_model.condition, 'service_healthy')
     assert.equal(services.extraction_model.depends_on.nuextract_model.condition, 'service_healthy')
     assert.equal(services.parsing_worker.depends_on.ocr_model.condition, 'service_healthy')
-    // A restarted worker recovers its pending workflows, so it starts once the last extraction server is serving.
-    assert.equal(services.parsing_worker.depends_on.extraction_model.condition, 'service_healthy')
-    // A Catalog sends as many entry requests at once as NuExtract runs (--max-num-seqs), unless the instruction
-    // server needs fewer (compose.nvfp4.yaml).
+    // The base overlay shares a per-role concurrency limit with historical NuExtract calls.
+    // The NVFP4 overlay reduces it to match the instruction server's capacity.
     const nuSeqs = services.nuextract_model.command[services.nuextract_model.command.indexOf('--max-num-seqs') + 1]
     assert.equal(services.parsing_worker.environment.KEI_CATALOG_CHUNKS, chunks ?? nuSeqs)
     assert.equal(services.parsing_service.environment.KEI_CATALOG_CHUNKS, undefined)
@@ -637,9 +657,11 @@ test("development: the owned parsing stack runs on Studio's database and restart
   const config = renderDevelopmentCompose(deriveDevProfile(parseDevOptions([]), {}), null, {
     ...process.env,
     FREE_TRACE_CAPTURE: '',
+    FREE_SCAN_MARKS: '',
   })
   assertPhoenixTracing(config, '')
   assertOwnedParsingTopology(config, false)
+  assert.equal(config.services.parsing_worker.environment.FREE_SCAN_MARKS, '')
   assert.equal(new URL(config.services.parsing_worker.environment.KEI_SYSTEM_DATABASE_URL).password, 'kei-development')
   for (const name of ['parsing_service', 'parsing_worker']) {
     const watch = config.services[name].develop.watch
@@ -649,7 +671,7 @@ test("development: the owned parsing stack runs on Studio's database and restart
     assert.equal(source.initial_sync, true)
     assert.ok(!(source.ignore ?? []).includes('kei_exp/jobs/schema.py'))
     for (const filename of ['pyproject.toml', 'uv.lock', 'Dockerfile'])
-      assert.ok(watch.some(({ action, path }) => action === 'rebuild' && path.endsWith(`/${filename}`)))
+      assert.ok(watch.some(({ action, path }) => action === 'rebuild' && path.replaceAll('\\', '/').endsWith(`/${filename}`)))
   }
 })
 
@@ -848,7 +870,7 @@ for (const [provider, overlay, login] of [
     services.parsing_worker.environment.SURYA_INFERENCE_PARALLEL)
 })
 
-test('no deployment admits new Catalog work on the unified method unless its operator sets the gate', () => {
+test('Article and Catalog do not require a deployment rollout gate', () => {
   const services = renderDevelopmentCompose(deriveDevProfile(parseDevOptions([]), {})).services
   assert.equal(services.studio.environment.FREE_CATALOG_METHOD, undefined)
   const base = readFileSync(resolve(ROOT, 'compose.yaml'), 'utf8')

@@ -18,11 +18,11 @@ from kei_exp.kie.extract import tokens
 from kei_exp.kie.extract.durable import Boundary, CapturePlanner, NeedsCall
 from kei_exp.kie.extract.llm import CompatibleChat, NuExtractChat, OpenAIChat, composed_order
 from kei_exp.kie.extract.gliformer import GLiFormerFields
-from kei_exp.kie.extract.captured_provider import CapturedChat, FormatRefused
-from kei_exp.kie.extract.method import ArticleOptions
-from kei_exp.kie.extract.unified import UnifiedOptions
-from kei_exp.kie.extract.models import Router, resolve, routes
-from kei_exp.kie.extract.run import ExtractRequest, dispatch, Options
+from kei_exp.kie.extract.captured_provider import CapturedChat, FormatRefused, hydrate_vision_http_request
+from kei_exp.kie.extract.llm import RateLimitError
+from kei_exp.kie.extract.method import ArticleOptions, UnifiedOptions
+from kei_exp.kie.extract.models import Router, admitted_article, admitted_routes
+from kei_exp.kie.extract.run import PDF_READER, ExtractRequest, Options, dispatch, pinned_pdf
 from kei_exp.kie.extract.scheduler import SHARED_BACKPRESSURE, estimate_inflight_tokens
 from kei_exp.kie.passages import load
 from kei_exp.workflows import config
@@ -152,6 +152,8 @@ def effective(lease):
         # The pinned routes/defaults are authoritative on recovery. Pydantic's
         # deployment model availability validator is relevant only at admission.
         from kei_exp.kie.extract.schema import Schema
+        if pinned["options"].get("reader") not in (None, PDF_READER) or pinned["options"].get("vision"):
+            raise ValueError("unsupported pinned reader version")
         options = Options.model_construct(**pinned["options"])
         for name, kind in (("article", ArticleOptions), ("unified", UnifiedOptions)):
             if getattr(options,name) is not None:
@@ -159,16 +161,20 @@ def effective(lease):
         request = ExtractRequest.model_construct(schema_=Schema.model_validate(selected["schemaTree"]),options=options)
         return request, Router(**{role: chat_for(provider) for role,provider in pinned["models"].items()})
     options = selected["resolved"]["options"]
-    if options.get("strategy") == "article" and "article" not in options:
-        # Studio now pins every new reader. An older unresolved selection predates the batch default.
-        options = {**options, "article": {"grounding_overflow": "windows"}}
+    if "reader" not in options and not {"article", "unified"}.intersection(options):
+        # Only unresolved selections from before the cutover can omit the method entirely.
+        if options.get("strategy") == "article":
+            options = {**options, "article": {"grounding_overflow": "windows"}}
+        else:
+            from kei_exp.kie.extract.run import historical_options
+            options = {**historical_options("catalog"), **options}
     request = ExtractRequest.model_validate({"schema": selected["schemaTree"], "options": options})
     models = {}
-    for role, key in routes(request.options).items():
-        model = resolve(key)
+    for role, model in admitted_routes(request.options).items():
+        key = model.key
         client = model.chat()
-        from kei_exp.kie.extract.models import admitted_article
-        request.options.article = admitted_article(request.options.article, request.schema_.record_nodes, client)
+        if not request.options.reader:
+            request.options.article = admitted_article(request.options.article, request.schema_.record_nodes, client)
         # Deployment endpoints only; no researcher keys/headers reach storage.
         from urllib.parse import urlsplit
         url = urlsplit(model.url)
@@ -183,10 +189,14 @@ def effective(lease):
             models[role]["nativeInfo"]={name:info[name] for name in ("protocol","model","identity","max_input_tokens")}
     # Nested method serializers own optional fields; exclude_none would remove
     # their keys before Article's serializer can apply its canonical contract.
-    frozen_options = {name: value for name, value in request.options.model_dump().items() if value is not None}
+    frozen_options = {
+        name: value
+        for name, value in request.options.model_dump().items()
+        if value is not None
+    }
     from kei_exp.kie.extract.token_lineage import capability
     protocols = {"calls": 1, "source": request.record_scope}
-    token = capability(models["fields"])
+    token = None if request.options.reader else capability(models["fields"])
     if token:
         protocols["reviewToken"] = token
     pinned = lease.call("resolve_selection", {"models": models, "options": frozen_options, "planner": 1,
@@ -229,13 +239,27 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
         if finalized is None:
             raise ValueError("capture input was not finalized")
         request = finalized["request"]
-        if request["composer"] != 1:
+        composer = request["composer"]
+        if composer not in (1, 2):
             raise ValueError("unsupported captured composer")
         client = chat_for(request["provider"])
         body = composed_order(request["body"])
-        native=body.pop("kind",None)=="native"
-        http_request=body.pop("httpRequest",None)
-        if not native:
+        native = body.pop("kind", None) == "native"
+        http_request = body.pop("httpRequest", None)
+        image_refs = body.pop("imageRefs", None)
+        if composer == 2:
+            if http_request is None:
+                raise ValueError("vision capture lacks the text-only HTTP template")
+            source_dir = runs.directory_of(lease.state["source"]["runId"])
+            if source_dir is None:
+                raise ValueError("pinned source is unavailable for vision hydration")
+            http_request = hydrate_vision_http_request(
+                {"httpRequest": http_request, "imageRefs": image_refs or ()},
+                source_dir / "input.pdf", adapter=request["provider"]["adapter"],
+            )
+            shown = None
+            client = CapturedChat(request["provider"], http_request, stage=body["stage"])
+        elif not native:
             body.pop("max_whitespace",None)
             if http_request is None:
                 raise ValueError("capture lacks the exact HTTP request")
@@ -291,6 +315,17 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
                 if native:
                     parsed,call=calls.structure(client,**body)
                     attempts=[call]
+                elif composer == 2:
+                    budget = request["budget"]
+                    text, call, _ = calls.execute_pdf(
+                        client, stage=body["stage"], page_count=len(image_refs), schema=body["schema"],
+                        policy=body.get("replyPolicy"), counted=budget["counted"], context=budget["context"],
+                        reserve=body["max_tokens"], request={"user": body["user"]},
+                        images=http_request.get("images", ()),
+                        parts=http_request["messages"][-1]["content"] if "images" not in http_request else (),
+                    )
+                    output = {"rawText": text, "parsed": None, "calls": [asdict(call)]}
+                    attempts = [call]
                 else:
                     counter = PinnedCounter(request["budget"],
                         upper_bound=request.get("tokenizer", {}).get("input_counting") == "upper_bound")
@@ -300,14 +335,24 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
                     drop_stale_counts(extraction, attempt, attempts, upper_bound=counter.upper_bound)
                     if shown:
                         shown.done()
-            output = {"parsed": parsed, "calls": [asdict(call) for call in attempts]}
-            if not native and attempts[-1].ok and client.token_scores is not None:
-                output["tokenLogprobs"] = client.token_scores
+            if composer != 2:
+                output = {"parsed": parsed, "calls": [asdict(call) for call in attempts]}
+                if not native and attempts[-1].ok and client.token_scores is not None:
+                    output["tokenLogprobs"] = client.token_scores
         except FormatRefused:
-            output={"formatRefused":True,"parsed":None,"calls":[asdict(calls.Call(body["stage"],body["record"],None,None,
+            output={"formatRefused":True,"parsed":None,"calls":[asdict(calls.Call(body["stage"],body.get("record"),None,None,
               0.0,None,False,"structured output format refused",recovered=True))]}
         except Exception as error:
-            if (not native and body.get("stage") == "arbitration"
+            if composer == 2 and isinstance(error, RateLimitError):
+                budget = request["budget"]
+                output = {
+                    "rawText": "",
+                    "httpStatus": 429,
+                    "parsed": None,
+                    "calls": [asdict(calls.Call(body["stage"], None, None, None, monotonic() - started, None, False,
+                                                "HTTP 429", budget["counted"], budget["context"], body["max_tokens"]))],
+                }
+            elif (not native and body.get("stage") == "arbitration"
                     and lease.state["selection"]["resolved"]["options"].get("strategy") == "article"):
                 # Optional resolution keeps assembly after transport failures too. Commit only the
                 # exception type; the fenced routine owns recovery and persistence failures still halt.
@@ -348,6 +393,9 @@ def planned_source(lease, planner):
     directory = runs.directory_of(source["runId"])
     if directory is None:
         raise ValueError("pinned source is unavailable")
+    options = lease.state.get("effective", {}).get("options", {})
+    if options.get("reader") == PDF_READER:
+        return directory, pinned_pdf(directory, source["generation"], source.get("sourceSha256"))
     evidence = load(directory)
     if evidence.generation != source["generation"]:
         raise ValueError("pinned source generation is unavailable")
@@ -365,7 +413,7 @@ def plan_next(extraction: str, attempt: str) -> dict:
         if isinstance(router.fields,GLiFormerFields):
             router.fields.runtime=planner
         directory, evidence = planned_source(lease, planner)
-        if not evidence.passages:
+        if not evidence.passages and not request.options.reader:
             from kei_exp.kie.extract.retained import document_inputs, has_outstanding_filename_nodes
             outstanding_doc, _ = document_inputs(router, request.schema_)
             if not outstanding_doc.document_nodes and not has_outstanding_filename_nodes(router, request.schema_, evidence.source_name):
@@ -380,7 +428,7 @@ def plan_next(extraction: str, attempt: str) -> dict:
             return {"pending": list(planner.pending), "roles": planner.roles, "priorities": planner.priorities}
         except Boundary:
             return {"boundary": True}
-        return {"result": result, "scopes": planner.scopes}
+        return {"result": result, "scopes": result.get("record_scopes") or planner.scopes}
 
 
 @DBOS.step(name="acknowledgeExtractionV1")

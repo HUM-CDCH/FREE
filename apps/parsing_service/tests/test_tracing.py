@@ -99,3 +99,42 @@ def test_raised_errors_keep_the_failure_without_exporting_their_content(spans):
     assert "PRIVATE PROVIDER RESPONSE" not in recorded(span)
     assert [(event.name, dict(event.attributes)) for event in span.events] == [
         ("exception", {"exception.type": "RuntimeError"})]
+
+
+@pytest.mark.parametrize("outcome", ["ok", "invalid", "exception"])
+def test_pdf_span_never_exports_content_even_under_full_text_capture(spans, monkeypatch, outcome):
+    from kei_exp.kie.extract.schema import Schema
+    from kei_exp.kie.vision.prompt import envelope_response_schema
+
+    monkeypatch.setattr(calls, "CAPTURE", {"prompts", "responses", "parsed"})
+    tree = Schema(recordDescription="Synthetic", recordScope="document",
+                  schemaNodes=[{"id": "x", "name": "x", "type": "string"}])
+
+    class Provider:
+        model = "example"
+
+        def complete(self, **kw):
+            if outcome == "exception":
+                raise ValueError("SENTINEL provider error")
+            text = '{"data":{"x":"SENTINEL body"}}' if outcome == "ok" else "SENTINEL invalid"
+            return Reply(text, 64, 15, "stop", .1, ("SENTINEL refusal",))
+
+    def run():
+        return calls.execute_pdf(Provider(), stage="extract", page_count=1, schema=envelope_response_schema(tree),
+                                 policy=None, counted=8000, context=32768, reserve=4096,
+                                 request={"user": "SENTINEL prompt"}, images=[("image/jpeg", b"SENTINEL image")])
+
+    if outcome == "exception":
+        with pytest.raises(ValueError):
+            run()
+    else:
+        text, call, _ = run()
+        assert bool(text) == call.ok == (outcome == "ok")
+    [span] = spans.get_finished_spans()
+    assert span.name == "extract" and span.attributes["llm.model_name"] == "example"
+    assert (span.status.status_code == StatusCode.ERROR) == (outcome != "ok")
+    assert "SENTINEL" not in recorded(span) and "input.value" not in span.attributes
+    if outcome != "exception":
+        assert span.attributes["llm.token_count.prompt"] == 64
+        assert span.attributes["llm.token_count.completion"] == 15
+        assert span.attributes["free.finish"] == "stop"

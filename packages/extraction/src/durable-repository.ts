@@ -222,7 +222,8 @@ export async function initializeDurableExtraction(client: PoolClient, id: string
 }): Promise<void> {
   const source = keiRunOf(pins.preprocessId)
   if (!source) throw new DurableInvalid('The pinned source is unavailable.')
-  const representation = (await client.query(`SELECT "artifactReference", "artifactSha256" FROM public."sourceRepresentationRevision" WHERE id=$1`,
+  const representation = (await client.query(`SELECT r."artifactReference", r."artifactSha256", d."contentSha256" AS "sourceSha256"
+    FROM public."sourceRepresentationRevision" r JOIN public."sourceDocument" d ON d.id=r."sourceDocumentId" WHERE r.id=$1`,
     [pins.sourceRepresentationRevisionId])).rows[0]
   const tree = {...parseExtractionSchema(pins.schemaTree),recordScope:pins.strategy==='ARTICLE'?'document':'records'}, selection = randomUUID()
   await client.query('INSERT INTO extraction_runtime."feedbackHead" (id,version) VALUES ($1,0) ON CONFLICT DO NOTHING', [pins.projectContextId])
@@ -558,12 +559,20 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
           throw new DurableInvalid('Choose a Schema Revision with the same strategy in this Project.')
         }
         const tree = {...parseExtractionSchema(row.schemaTree),recordScope:row.recordScope}
-        const prior = (await client.query('SELECT method,resolved FROM extraction_runtime.selection WHERE id=$1', [head.selectionId])).rows[0]
+        const prior = (await client.query(`SELECT s.resolved, e.configuration->'options' AS effective
+          FROM extraction_runtime.selection s LEFT JOIN extraction_runtime.effective e ON e.id=s.id
+          WHERE s.id=$1`, [head.selectionId])).rows[0]
         const method = canonicalIntent(input.method,head.strategy)
         if (!method) throw new DurableInvalid('The Extraction settings are invalid.')
+        const nextReader = 'reader' in method.settings ? method.settings.reader : undefined
+        // Historical scopes and committed coverage must be interpreted by the reader that created them.
+        for (const options of [prior.resolved.options, prior.effective]) {
+          if (options && (options.reader !== nextReader || options.vision === true))
+            throw new DurableConflict('Changing the reader requires a fresh Extraction.')
+        }
         const definition = executionDefinition(tree)
         refuseIncompatibleGliformer(method,definition)
-        refuseUnusableTemplate(method,definition)
+        refuseUnusableTemplate(method,definition,head.strategy)
         const ordinal = (await client.query('SELECT coalesce(max(ordinal),0)+1 AS n FROM extraction_runtime.selection WHERE "extractionId"=$1', [id])).rows[0].n
         const selectionId = randomUUID()
         const resolved = {...prior.resolved,fieldPreviewVersion:1,options:{...keiMethodOptions(extractionMethod(head.strategy,method.models,method.settings)),

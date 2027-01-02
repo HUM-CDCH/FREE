@@ -70,7 +70,11 @@ test('the durable expansion preserves the complete public contract and advances 
   assert.equal(templateRecovery.from,articleReview.to)
   const ordering=JSON.parse(readFileSync(resolve(root,'20261231T1605_admission_order/migration.json'),'utf8'))
   assert.equal(ordering.from,templateRecovery.to)
-  assert.equal(ref.hash,ordering.to)
+  const vision=JSON.parse(readFileSync(resolve(root,'20270102T0757_vision_capture/migration.json'),'utf8'))
+  assert.equal(vision.from,ordering.to)
+  assert.equal(vision.to,vision.from)
+  assert.deepEqual(vision.providedInvariants,['extraction-runtime.vision-capture'])
+  assert.equal(ref.hash,vision.to)
   const columns=JSON.parse(readFileSync(resolve(root,'20261231T1605_admission_order/ops.json'),'utf8'))
   assert.deepEqual(columns.map(({id}: {id:string})=>id),[
     'column.extraction_runtime.finalization.finalizationOrder',

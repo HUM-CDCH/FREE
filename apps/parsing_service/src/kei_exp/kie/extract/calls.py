@@ -21,13 +21,15 @@ The chat adapter can retry the output format once. Unified Catalog can retry an 
 Each call is also a trace span (Phoenix, docs/operations/local-development.md) under the extraction's DBOS step, with
 its model, tokens, outcome and refused attempts; each request it sends is a child span when the worker instruments
 `requests`. The prompt, the raw reply and the parsed answer are recorded only when FREE_TRACE_CAPTURE lists
-`prompts`, `responses` or `parsed`. Without a tracer provider the span is a no-op.
+`prompts`, `responses` or `parsed` for text calls. PDF calls always omit content. Without a tracer provider
+the span is a no-op.
 """
 from __future__ import annotations
 
 import json
 import os
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -127,30 +129,58 @@ def complete(chat: Chat | Router, *, stage: str, record: int | None, system: str
                          max_tokens=max_tokens, counter=counter, require_object=require_object)
 
 
-def execute_local(chat: Chat, *, stage: str, record: int | None, system: str, user: str, schema: dict,
-                  max_tokens: int | None = None, counter: TokenCounter | None = None,
-                  require_object: bool = False) -> tuple[Any, list[Call]]:
-    """Execute one non-durable model call with its OTel span."""
-    # Errors can quote source text or a provider's credentials. Capture only their type, including exceptions the
-    # OTel context manager would otherwise record automatically; raw model replies have their own capture below.
-    with _TRACER.start_as_current_span(stage, attributes={"openinference.span.kind": "LLM",
-                                                           "llm.model_name": chat.model},
+@contextmanager
+def _model_span(stage, model):
+    # Disable automatic exception capture. The message and stack can carry content or credentials.
+    with _TRACER.start_as_current_span(stage, attributes={"openinference.span.kind": "LLM", "llm.model_name": model},
                                        record_exception=False, set_status_on_exception=False) as span:
         try:
-            if "prompts" in CAPTURE:
-                # The reply schema declares each field's shape; without it a trace cannot tell a text field from a group.
-                span.set_attributes({"input.value": json.dumps({"system": system, "user": user}, ensure_ascii=False),
-                                     "input.mime_type": "application/json",
-                                     "llm.invocation_parameters": json.dumps(
-                                         {"response_schema": schema, "max_tokens": max_tokens}, ensure_ascii=False)})
-            parsed, calls = _complete(chat, stage, record, system, user, schema, max_tokens, counter, span,
-                                      require_object=require_object)
-            _trace(span, parsed, calls)
-            return parsed, calls
+            yield span
         except Exception as error:
             span.add_event("exception", {"exception.type": type(error).__name__})
             span.set_status(StatusCode.ERROR)
             raise
+
+
+def execute_pdf(chat, *, stage, page_count, schema, policy, counted, context, reserve, request, images=(), parts=()):
+    """One direct or captured read. Trace metadata only, even when text capture is enabled."""
+    from kei_exp.kie.vision.reply import checkpoint_text, echoes_image, usage_error
+
+    with _model_span(stage, chat.model) as span:
+        reply = chat.complete(**request)
+        used = reply.input_tokens if type(reply.input_tokens) is int else None
+        sent = reply.output_tokens if type(reply.output_tokens) is int else None
+        error = usage_error(used, sent, counted, reserve) if counted is not None else None
+        text = None
+        if not error:
+            if not echoes_image(reply.text, images, parts):
+                text = checkpoint_text(reply.text, reply.finish, stage, schema, page_count, policy)
+            if text is None:
+                error = "invalid vision reply"
+        call = Call(stage, None, used, sent, reply.seconds,
+                    reply.finish if reply.finish in ("stop", "length") else None, error is None,
+                    error, counted, context, reserve)
+        for i, _ in enumerate(reply.attempts, start=1):
+            span.add_event("refused attempt", {"attempt": i})
+        _trace(span, None, [call])
+        return text or "", call, reply.attempts
+
+
+def execute_local(chat: Chat, *, stage: str, record: int | None, system: str, user: str, schema: dict,
+                  max_tokens: int | None = None, counter: TokenCounter | None = None,
+                  require_object: bool = False) -> tuple[Any, list[Call]]:
+    """Execute one non-durable model call with its OTel span."""
+    with _model_span(stage, chat.model) as span:
+        if "prompts" in CAPTURE:
+            # The reply schema declares each field's shape; without it a trace cannot tell a text field from a group.
+            span.set_attributes({"input.value": json.dumps({"system": system, "user": user}, ensure_ascii=False),
+                                 "input.mime_type": "application/json",
+                                 "llm.invocation_parameters": json.dumps(
+                                     {"response_schema": schema, "max_tokens": max_tokens}, ensure_ascii=False)})
+        parsed, calls = _complete(chat, stage, record, system, user, schema, max_tokens, counter, span,
+                                  require_object=require_object)
+        _trace(span, parsed, calls)
+        return parsed, calls
 
 
 def _trace(span: Span, parsed: Any, calls: list[Call]) -> None:
@@ -173,29 +203,22 @@ def structure(backend, *, record: int, text: str, schema: dict, identity: dict,
     if getattr(backend,"runtime",None) is not None:
         return backend.runtime.structure(backend,record=record,text=text,schema=schema,identity=identity,
                                          counted=counted,context=context,unit=unit)
-    with _TRACER.start_as_current_span("entry", attributes={"openinference.span.kind": "LLM",
-                                                           "llm.model_name": backend.model},
-                                       record_exception=False, set_status_on_exception=False) as span:
-        try:
-            if counted > context:
-                raise ValueError("native fields request exceeds the served input context")
-            if "prompts" in CAPTURE:
-                span.set_attributes({"input.value": json.dumps({"text": text, "schema": schema}, ensure_ascii=False),
-                                     "input.mime_type": "application/json"})
-            started = time.monotonic()
-            reply = backend.structure(text, schema, identity)
-            if reply.get("input_tokens") != counted:
-                raise ValueError("native fields tokenizer and inference counts disagree")
-            call = Call("entry", record, counted, 0, time.monotonic() - started, None, True,
-                        counted_input_tokens=counted, context_tokens=context, max_output_tokens=0)
-            if "responses" in CAPTURE:
-                span.set_attribute("llm.output_messages.0.message.content", json.dumps(reply, ensure_ascii=False))
-            _trace(span, reply, [call])
-            return reply, call
-        except Exception as error:
-            span.add_event("exception", {"exception.type": type(error).__name__})
-            span.set_status(StatusCode.ERROR)
-            raise
+    with _model_span("entry", backend.model) as span:
+        if counted > context:
+            raise ValueError("native fields request exceeds the served input context")
+        if "prompts" in CAPTURE:
+            span.set_attributes({"input.value": json.dumps({"text": text, "schema": schema}, ensure_ascii=False),
+                                 "input.mime_type": "application/json"})
+        started = time.monotonic()
+        reply = backend.structure(text, schema, identity)
+        if reply.get("input_tokens") != counted:
+            raise ValueError("native fields tokenizer and inference counts disagree")
+        call = Call("entry", record, counted, 0, time.monotonic() - started, None, True,
+                    counted_input_tokens=counted, context_tokens=context, max_output_tokens=0)
+        if "responses" in CAPTURE:
+            span.set_attribute("llm.output_messages.0.message.content", json.dumps(reply, ensure_ascii=False))
+        _trace(span, reply, [call])
+        return reply, call
 
 
 def refused_call(stage, record, counted, context, reserve):

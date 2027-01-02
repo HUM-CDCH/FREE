@@ -21,21 +21,23 @@ The Windows installer keeps Tauri 2's online WebView2 bootstrapper when WebView2
 is absent. Tauri locks its private archive and starts one TypeScript writer over
 inherited pipes. There is no HTTP listener for project data. The local writer uses SQLite with WAL and full synchronization, persisting projects, source revisions, multi-template revisions (`extraction_schema` and `schema_revision`), project chat (`project_chat`), extractions, and review decisions locally. A committed turn binds the attempt, input selection, result version, values, evidence and coverage. Following an unclean exit the researcher must request resumption. Resume explicitly retries unresolved requests and can incur another charge. There is no automatic retry after interruption. A stopped extraction cannot be resumed.
 
-The desktop uses the same Article and Unified Catalog readers, schema and
-durable value contracts as the web service. New Desktop Article extractions pin
-`document_overflow: "batches"` and `object_batches: "split"`. The default
-`source_spans` reader also pins `batches_version: 2` and `row_blocks: "auto"`.
-Desktop uses the literal-field reader without these two pins for bounded
-context, structured rendering or verification other than source labels.
-New Desktop Catalog extractions also pin `document_links: "lexical"`.
-Resume and edits that keep the reader preserve the original
-pins, including selections that omit `row_blocks` or both `row_blocks` and
-`batches_version`. Article selections with replay keys v3 and HTTP destinations
-for both roles can issue two independent calls at a time. Earlier keys and CLI
-destinations keep serial Article dispatch. Provisional Article Evidence can
-carry `partialRecord: true` only before final arbitration.
+Desktop uses the same [PDF reader](adr/0050-vision-first-extraction-and-box-evidence.md),
+schema and durable value contracts as the service. New Article and Catalog
+extractions pin `reader: "vision-v1"`. The local writer sends page images to
+the selected image-capable model. It verifies the pinned PDF and manifest,
+reserves text, image and reply context and retains descriptors and digests
+in replay keys v4. Rendered image bytes stay out of SQLite. The PDF reader
+works sequentially on Desktop. Live text previews and text-only vLLM
+token counts do not apply to page requests.
 
-For vLLM extraction, the local writer can preflight the actual messages with
+Earlier Article and Unified Catalog selections retain their original
+settings on Resume and input changes. With replay keys v3 and HTTP
+destinations for both roles, Article can issue two independent calls at a
+time. Earlier keys and CLI destinations keep serial Article dispatch.
+Provisional Article Evidence can carry `partialRecord: true` only before
+final arbitration.
+
+For historical vLLM extraction, the local writer can preflight the actual messages with
 the selected server's `/tokenize` route. The writer checks the connection before
 each request and keeps credentials out of the reader. A probe binds the
 tokenizer and served context to the attempt. Its fingerprint accompanies saved
@@ -66,15 +68,18 @@ pages with an explicit warning about the missing ones. A reprocessing
 attempt with unread pages cannot replace the previous revision. A known
 incomplete reading must be reported before dispatching extraction calls.
 
-For word highlights on scans, Desktop offers an optional Tesseract 5
-download in Easy setup and PDF models. The reader verifies the pinned
-native wheel and four language files before use, and loads only those
-verified bytes in a private directory for the isolated child process.
-Without a verified download it can use a trusted system Tesseract 5 with
-the same verified languages. Only local page crops are processed.
-Only unambiguous matches may narrow highlight geometry. On failure the
-original block remains. Placement cannot edit the transcription, values,
-source anchors or previously published snapshots.
+For word highlights on scans, Desktop offers a RapidOCR model download
+in Easy setup and PDF models. The installed runtime contains the reader.
+The reader takes its PP-OCRv6 small detector and recognizer and its mobile
+orientation classifier from a pinned wheel. Verify its length and SHA-256 before use. Copy only the
+three named models to a private directory. The isolated CPU process
+verifies each file against its own digest before inference. Never load
+code from the download or select a system installation. Without a verified
+download, the PDF reader still sends page images to the chosen model.
+If a location cannot be verified, a
+page reference alone remains ungrounded. For historical text readers only
+local crops are processed and failure leaves the original block in place.
+Placement cannot edit a transcription or previously published Snapshot.
 
 During supported HTTP field calls with replay keys v3, Desktop can show
 a read-only preview scoped to the current running attempt and selection.
@@ -115,14 +120,11 @@ Backups include these rows. Generating a template from a spreadsheet uses the
 headers locally and retains the version and column-to-field mapping. It sends
 no spreadsheet content to a model.
 
-Local PDF and review model weights, optional Tesseract and CUDA,
+Local PDF and review model weights, including RapidOCR, optional CUDA,
 and the optional Codex runtime (`codex-app-server`) require explicit user
 confirmation before download or installation, and SHA-256 verification against
-the pinned manifest before installation and use (downloaded Tesseract verifies
-SHA-256 once per reader process into a private copy whose entry identities are
-rechecked before each crop). A trusted system Tesseract 5 needs no download or
-confirmation: the reader uses it only with language files matching the pinned
-digests on each use. Local GPU and
+the pinned manifest before installation and use. Recheck RapidOCR availability
+before reusing cached scan words. Local GPU and
 memory detection runs strictly on-device inside an isolated native host helper
 (`free-hardware-1`, zero external CLIs, zero network or telemetry), stays in
 host memory only, never enters SQLite, `preference`, `source_revision.info`,
@@ -147,7 +149,7 @@ outside `archive/`, and publish atomically. Release builds verify installed
 Codex integrity against the compiled catalog (rejecting missing, altered, or
 extra files and symlinked paths), fail closed on any mismatch, and never fall
 back to a global `codex` binary on `PATH`. Explicit confirmation is
-required for binary and weight downloads (local PDF/OCR weights, optional Tesseract and CUDA,
+required for binary and weight downloads (local PDF/OCR weights, optional CUDA,
 optional Codex CLI) and Codex sign-in. Applying provider settings saves
 the assignments directly. User-initiated chat, template generation and edits,
 result corrections and extractions send directly to the assigned provider.
@@ -248,8 +250,8 @@ FREE's normative product and safety contract is:
    the extracted cell. A whole-table decision alone cannot establish
    individual cell approvals. A concurrent write reports a conflict. Review is finalized only by an explicit action on one named
    result snapshot and decision version, never by saving a correction, and
-   finalizing never freezes the Extraction. When an Article's source is read
-   in separate parts, a model call settles each place to the document's own
+   finalizing never freezes the Extraction. For historical Article selections
+   read in separate parts, a model call settles each place to the document's own
    reading and keeps the list items that belong to the document; the value it
    picks is a model value like any other, marked not checked, and every
    dropped reading and item is kept in the run's issues. Readings it cannot
@@ -257,6 +259,46 @@ FREE's normative product and safety contract is:
    not checked, with no winner; it is approved only by choosing one, a choice
    or rejection holds only while the value and its readings stay the same, and
    it is never exported as an unmarked blank or as a reading nobody chose.
+   New Extractions follow [ADR 0050](adr/0050-vision-first-extraction-and-box-evidence.md).
+   Read the pinned PDF in independent windows of up to four rendered pages
+   with untrusted numbered lines. Keep visible PDF words and check embedded
+   OCR against ink. The service can recover missing words with local RapidOCR
+   PP-OCRv6 small. The service enables this fallback when `FREE_SCAN_MARKS`
+   is unset or set to `1`, `on`, `true` or `yes`. An empty string, `0` or
+   any other value disables it. Without word positions the model can still
+   read the page image. If enabled OCR fails, leave the durable index
+   unpinned and retryable. Resume checks the saved index digest and reuses
+   the partitions of paid windows before considering a new budget.
+   Bind a paid window to the saved request and rendered image digests.
+   Changes to the index, window settings, prompt or rendering must never
+   cause a silent repeat charge.
+   Validate the reply and typed values before grounding. Reject unsafe
+   numbers and mark lossy conversions incomplete. Compute `kind: "box"`
+   Evidence from the indexed words, ignoring model-drawn coordinates.
+   Keep the physical page and up to 64 ordered boxes in displayed PDF
+   points. Page-only references are supporting and cannot ground a value
+   by themselves. Fields marked `unverified` receive no automatic link.
+   A typed edit can keep the selected occurrence of a box anchor. The
+   Catalog support check abstains on direct boxes.
+   Merge readings in page order. Preserve unresolved scalar conflicts as
+   Value Disagreements. A missing value on an incomplete read stays
+   unprocessed unless it has a Value Disagreement. A partial PDF prefix
+   remains provisional across input changes. A full reread can complete
+   lists, establish absence or expose conflicting alternatives without
+   silently promoting the prefix to a final reading. Catalog can return zero
+   records and still report document fields. Declared record identities
+   match after Unicode compatibility normalization, case folding and
+   whitespace normalization. Punctuation remains significant. Apply the
+   same comparison to free text and keep the first spelling. Compare
+   verbatim strings, dates and declared labels exactly.
+   Derived answers require agreement with an independent reading of the
+   offered sources. FREE evaluates declared calculations from the agreed
+   printed operands. An uncertain or incomplete set of premises cannot
+   justify an answer. For top-level derived Article scalars on long PDFs,
+   collect premises from all windows and check the selected pages together.
+   A check sees the images and offered sources independently. Only the
+   numbered lines offered in a request can act as premises. Free text must
+   agree after normalization. A paraphrase alone cannot settle a claim.
 5. **Durable, versioned state.** Project Contexts, source documents and their
    representation revisions, schema revisions, extractions, and review decisions
    survive ordinary restarts. One Extraction record carries a run from admission
@@ -277,22 +319,23 @@ FREE's normative product and safety contract is:
 7. **Model-provider surface.** Each Researcher Account owns its model
    configuration, stored in PostgreSQL: its Model Connections, the Assistant
    model (the Interaction Route) and the Schema Suggestion Route, the Extraction
-   Model Choice and the Ingestion Model Choice. It also holds the account's
-   Extraction Method Settings: per Extraction Strategy, how future Extractions
-   run (the Model Configuration page's Advanced tab). Unset settings keep the
-   service defaults. Article records the shared Studio and Parsing Service
-   default explicitly. It reads the whole source, uses source selections in batches on supported
-   instruction models and checks large inputs in windows. Advanced settings also support windowed
-   context, text quotations and disabling verification. Declared calculations require full-source
-   Article, plain text, semantic verification and the source reader. Historical `source_batch`
-   selections keep their reader. Catalog reserves `_item_text` as a direct child of a list.
-   The `source_spans` reader hydrates quoted, unrestricted verbatim record fields
+   Model Choice and the Ingestion Model Choice.
+   Studio and Desktop admit only the PDF reader for new Extractions.
+   Both extraction roles require image input. The deployment's instruction
+   model is the default for both roles. Saved Advanced text settings do
+   not influence new admissions. A resumed or revised selection keeps its
+   reader. A change between PDF and historical text readers requires a
+   new Extraction.
+
+   **Historical text selections.** The following Article and Unified Catalog
+   rules apply only to earlier pins. The `source_spans` reader hydrates
+   quoted, unrestricted verbatim record fields
    from the selected OCR slices (LF between blocks), including in its bounded fallback. A foreign or ambiguous
    address cannot supply a value. For a quoted date returned as a full ISO day, this reader locates every
    valid ISO or full-month spelling in the verified passage or cell (primary in `location.spans` and any repeated
    spellings in `location.alternatives`) and preserves its raw text and offsets.
    Unsupported dates remain ungrounded. Selections with `document_overflow: "batches"` split oversized
-   document-metadata and record schemas separately at top-level field boundaries. New admissions pin
+   document-metadata and record schemas separately at top-level field boundaries. Later text methods pin
    `document_overflow: "batches"` and `object_batches: "split"`. The latter recursively divides an
    oversized object between children and rejoins them at the original paths. An array stays intact.
    The `source_spans` reader also pins `batches_version: 2` and `row_blocks: "auto"`.
@@ -348,20 +391,20 @@ FREE's normative product and safety contract is:
    full served context reserve, and settled waves of multi-context array runs deterministically pre-split subsequent
    waves after two consecutive top-level length truncations.
    With `document_overflow: "batches"`, an oversized source or single field is read over whole passage windows
-   (indivisible oversized passages are refused before capture). With the new default, a record field explicitly marked
+   (indivisible oversized passages are refused before capture). A record field explicitly marked
    `evidencePolicy: derived` can request a calculation or synthesis. Its typed value is retained
    only after a separate check against its cited premises. Numeric record fields may declare a binary `calculation`.
-   On input overflow the new reader collects premises for top-level derived scalars while reading the ordinary windows.
+   On input overflow this reader collects premises for top-level derived scalars while reading the ordinary windows.
    Every window must answer and the cited blocks must belong to their offered windows. Conclusions requiring exhaustive coverage
    cannot be inferred from that selection. Two independent selections must agree on the printed operands of a declared calculation,
    then FREE computes the exact result. Unavailable premises leave the value
    absent. Previously admitted Article methods retain their original reader, prompts, and pointer semantics. Null Article
    settings and retired Article keys are refused. Unified Catalog accepts only
-   defaults 12, with no verification switch (Pro mode is retired). New Catalog admissions pin
+   defaults 12, with no verification switch (Pro mode is retired). The last text methods pin
    `document_links: "lexical"`. A settled, quoted top-level document scalar printed in the located
    quote can carry Evidence once at document scope after all document windows succeed. Other document
    fields remain unverified. Historical selections without the pin retain their original behavior.
-   New Catalog admissions pin entry version 13,
+   These methods pin entry version 13,
    keeping version 12's quoted reader and cross-page aligned table-row continuation while excluding repeated
    top/bottom-margin `SectionHeader` running banners after their first observed page (classified on the original
    unmasked canonical passages before historical filtering, when corroborated by parser-labelled page furniture or
@@ -407,7 +450,9 @@ FREE's normative product and safety contract is:
    of a top-level list item with an identifiable table row (and in version 13, a direct field of any owning top-level
    or nested list item with an identifiable table row — inferring nested direct-key row ownership independently of an
    enclosing table row while retaining enclosing fragment constraints, and keeping cross-page continuation strict to
-   exact single-cell anchors across every lookup path) stays a proposal if its quote lies in a sibling row. Saved settings never edit an
+   exact single-cell anchors across every lookup path) stays a proposal if its quote lies in a sibling row.
+
+   **Account and deployment settings.** Saved settings never edit an
    Extraction Schema and never hold a key. A Project Context uses its owner's configuration. The
    Model Configuration page supports Ollama, OpenAI, Anthropic, Google, vLLM
    and OpenAI-compatible connections. A researcher's API keys stay in their
@@ -418,9 +463,11 @@ FREE's normative product and safety contract is:
    Codex CLI and Claude Code providers when the operator enables them with
    `FREE_DEPLOYMENT_CLI_PROVIDERS`; those run on the server's own CLI login. An
    unset Assistant model runs on the deployment's instruction model, and an
-   unset Schema Suggestion Route follows the Assistant model. The Ingestion
-   Model Choice picks the Parsing Service's OCR and layout models for new
-   ingestions and reprocessing only; existing revisions never change.
+   unset Schema Suggestion Route follows the Assistant model. Ordinary
+   service imports build the canonical representation from the local PDF
+   page index. Explicit Ingestion Model Choices select OCR and layout
+   models for new ingestions and reprocessing only. Existing revisions
+   never change.
    Extraction execution is delegated to the included Parsing Service; FREE
    uses the configured provider directly for Schema Suggestion and Interaction.
    Their output format needs no setting: FREE uses the adapter's output
@@ -529,15 +576,30 @@ transaction, or none of them. The Parsing Service's worker runs each attempt
 calls only the deployment's extraction models; Model Connections, Capability
 Routes and researchers' keys never reach it. An Extraction has no overall
 deadline; each chat model call times out after waiting `KEI_EXTRACT_TIMEOUT`
-seconds for its reply, or for the next piece of a streamed discovery or structured field reply. During a streamed field call, Studio shows growing text and marks each completed field in a read-only preview. Review and export use published snapshots.
+seconds for its reply or streamed progress. Earlier text methods can show
+a read-only preview during a streamed field call. PDF results appear as
+stable page windows become available. Review and export use published Snapshots.
+
+The worker captures one to four distinct page references with `composer = 2`,
+including dimensions, render settings and SHA-256. It rehydrates and checks
+them in memory before inference. No rendered image bytes enter PostgreSQL.
+HTTP model and tokenizer requests must not follow redirects, including on
+a format retry. PDF extraction spans omit request and response content
+even when the operator enables capture for text calls.
+Preflight reserves space for the request, images and reply. Reported usage
+must fit the reserved budget. A malformed complete envelope fails the call
+so Retry can request a new reading. A truncated checkpoint may be split
+or continued within the reader's limits.
 
 A deployment may select the Codex CLI ([ADR 0021](adr/0021-deployment-owned-codex-extraction.md)) for both extraction roles using its own operator login, with no researcher
 key or Model Connection entering the worker. It uses the same admission, captures, checkpoints, evidence and
 review path. Codex calls are ephemeral and tool-free; compaction fails the call. Since Codex exposes usage only
 after inference, its versioned conservative byte-budget policy is explicitly recorded instead of claiming exact
 preflight tokenization. Returned input and output usage must fit the saved reservations before values are accepted;
-the output reserve is verified after inference, not a provider-enforced generation cap. vLLM keeps exact preflight
-counts and the existing mismatch refusal.
+the output reserve is verified after inference. The deployment lists Codex
+models with image input for PDF reading. vLLM counts the text request and
+the PDF reader adds an image allowance. Exact text-only requests retain
+their existing mismatch refusal.
 
 An operator can select `openai-compatible` for both roles with a deployment-owned Chat Completions
 endpoint and an explicit context size. Its versioned UTF-8 budget includes both messages, the response
@@ -549,14 +611,16 @@ same terms, with its operator token and its own versioned budget policy. Each ca
 with only its structured-output tool; a call that uses any other tool, compacts, or reaches any model other than the
 selected one fails.
 
-Admission pins the method a start submits: what a batch start view showed, or
-the saved method single Run reads after saving the schema
-([ADR 0015](adr/0015-extraction-method-pinned-at-admission.md)). It starts
+Admission pins the method a start submits. Studio shows the Fields and
+Reasoning destinations before starting. When Run or a project start reads the
+saved method again, a change to either model requires a fresh start by the
+researcher ([ADR 0015](adr/0015-extraction-method-pinned-at-admission.md)).
+Admission starts
 nothing and answers 409 for a method the account has changed since
 (`method_changed`), a Schema Revision with no Record Scope
 (`record_scope_required`), a strategy that contradicts it
-(`record_scope_mismatch`). Catalog uses the unified method for every new single
-and batch start. A single start is also refused while the newest
+(`record_scope_mismatch`). Both strategies pin the PDF reader for every
+new single and batch start. A single start is also refused while the newest
 Extraction on its Source Representation, a Batch Extraction member included,
 is neither Completed nor Stopped (`extraction_in_progress`, naming it;
 [ADR 0020](adr/0020-one-unfinished-extraction-per-source-representation.md)).
@@ -595,11 +659,20 @@ while an Extraction is pausing; a Resume an API client sends meanwhile runs
 once it has drained, unless a later Pause, Stop, input edit, Apply changes or
 Discard changes cancels it.
 
-A researcher's active edits can guide the Project's later admitted calls other
-than record-boundary discovery, source-only premise summaries and independent
-verification of derived Article answers, wherever their field keeps its
-meaning, with optional Evidence from the
-correction's own source. An incompatible correction
+Paid windows with stable ordinals can enter an incomplete Snapshot
+before the last response. A partial publication never proves completion.
+A later window that finishes first keeps its checkpoint until the earlier
+records settle. After Change inputs, preserve the adopted values and
+ordinals. For Catalog, a unique declared identity wins over a moved page
+citation. Where an unfinished record can still change ownership, defer
+publication until reconciliation is safe. Explicit reprocessing can reopen
+the relevant values. Masked text ranges cannot be adopted by a PDF reader.
+
+Compatible active Project edits can guide later reading and continuation
+calls, with optional Evidence from the correction's own source. The worker
+records the selected examples and omissions within the remaining context
+budget. Independent verification, historical record-boundary discovery
+and source-only premise summaries exclude guidance. An incompatible correction
 stays saved but never enters the consuming target's context, and FREE
 classifies no guidance conflicts automatically. Each Batch Extraction member
 is its own Extraction, with its own result snapshots and finalized reviews;

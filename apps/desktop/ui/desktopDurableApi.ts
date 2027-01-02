@@ -15,9 +15,9 @@ import { decodeParsedDocument } from 'extraction/parsed-document'
 import { createExportFilename, exportFilename } from 'extraction-result-export'
 import type { DocumentHistory, ValueHistory } from '../../studio/shared/documentHistory.contract'
 import type { ExtractionModelListing } from '../../studio/shared/extraction.contract'
+import { supportsPageInstructions, supportsReasoning } from '../../studio/shared/providerCatalog.ts'
 import type { DurableApi, DurableValuesQuery } from '../../studio/src/durableApi'
 import type { DurableState, PinnedExtractionSource } from '../../studio/src/durableExtractionApi'
-import { supportsReasoning } from '../../studio/shared/providerCatalog.ts'
 import type { Target } from '../src/connections.ts'
 import { sameCompatBaseUrl } from '../src/provider-url.ts'
 import { bytesToBase64, makeAbortError } from './desktopChat.ts'
@@ -226,6 +226,7 @@ export function buildDesktopExtractionModelListing(
     return {
       key: encodeDesktopTargetDescriptorKey(conn),
       repo: `${accountLabel ? `${accountLabel} · ` : ''}${conn.model} · ${providers[conn.provider]} (${conn.baseUrl})`,
+      ...(!supportsPageInstructions(conn.provider, conn.model) && { images: false }),
       roles: supportsReasoning(conn.provider, conn.model) ? ['fields', 'reasoning'] : ['fields'],
       reachable: serving,
       serving,

@@ -5,8 +5,12 @@ from kei_exp.kie.extract.run import Options
 from kei_exp.kie.extract.method import REFERENCE
 
 
-def test_catalog_defaults_to_unified_and_records_it():
-    assert Options().dumped()["unified"] == {"defaults": 12, "entry_version": 13, "document_links": "lexical"}
+def test_catalog_defaults_to_pdf_and_decodes_unified_pins():
+    assert Options().dumped() == {"strategy": "catalog", "models": None, "reader": "vision-v1"}
+    with pytest.raises(ValidationError):
+        Options(reader="vision-v1", unified={"defaults": 12})
+    with pytest.raises(ValidationError):
+        Options(reader="vision-v2")
     old = Options(unified={"defaults": 12})
     assert old.dumped()["unified"] == {"defaults": 12}
     assert "entry_version" not in old.model_dump()["unified"]  # existing durable configuration bytes
@@ -20,7 +24,7 @@ def test_dumped_article_options_are_exactly_the_recorded_ones():
     assert REFERENCE.object_batches == "split"
     assert Options(strategy="article").dumped() == {
         "strategy": "article", "models": None,
-        "article": REFERENCE.model_dump()}
+        "reader": "vision-v1"}
     # Historical Article selections without row_blocks parse and dump without injecting row_blocks.
     historical_v2 = {
         "grounding_overflow": "windows",

@@ -57,7 +57,7 @@ function failureText(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback
 }
 
-/** Refusals said with the saved-method summary: the saved advanced settings changed after it was shown, or the
+/** Refusals said with the saved-method summary: the saved extraction settings changed after it was shown, or the
  *  strategy is not the schema's saved Article/Catalog scope. Nothing started. */
 const METHOD_REFUSALS: ReadonlySet<string> = new Set([
   'method_changed',

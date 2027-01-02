@@ -175,7 +175,7 @@ function python(root, bundle, target) {
   const { prefix, modules, wheels, packages } = info
   const base = realpathSync(prefix)
   for (const file of ['pdf.py', 'count_pdf_pages.py', 'reader.py', 'free_cuda.py', 'accelerator_device.py']) copy(join('python',file), join(root,'service/python',file))
-  for (const name of [...modules, 'kei_exp/kie/extract/desktop_tesseract.json']) {
+  for (const name of [...modules, 'kei_exp/kie/vision/desktop_rapidocr.json']) {
     if (name.startsWith('kei_exp/workflows/') || name === 'kei_exp/api.py') throw Error('Unexpected web dependency.')
     copy(join('../parsing_service/src',name), join(root,'service/src',name))
   }

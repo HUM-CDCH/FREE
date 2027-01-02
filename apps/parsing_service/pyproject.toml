@@ -15,6 +15,7 @@ dependencies = [
     "filelock>=3",
     "ftfy>=6.2",
     "numpy>=2.5.3",
+    "onnxruntime==1.32.0",
     "pillow>=10.4.0",
     "pydantic>=2.13.5",
     # Page geometry alone, before Docling decodes a page (transcription/vlm.py whole_page_renders); `crypto` reads the
@@ -22,6 +23,8 @@ dependencies = [
     "pypdf[crypto]>=6.21.2",
     "pypdfium2>=5.13.0",
     "pyyaml>=6.0.3",
+    # The wheel carries the PP-OCRv6 small models verified by kie/vision/rapid.py.
+    "rapidocr==3.10.1",
     "surya-ocr>=0.22.1",
     "torch>=2.14.0",
     "torchvision>=0.29.0",
@@ -41,13 +44,9 @@ kei-worker = "kei_exp.workflows.cli:main"
 
 [tool.uv]
 link-mode = "copy"
-# docling's rapidocr wants opencv-python while surya-ocr wants the headless
-# build. Both wheels unpack into the same cv2/ package, so whichever installs
-# last leaves a mixed module that fails to import. Keep only the headless one.
-exclude-dependencies = ["opencv-python"]
 
-# Layout and native parsing run on the CPU (cut.py) and OCR goes to a model server, so on Linux x86_64 torch comes
-# from PyTorch's CPU index instead of PyPI's CUDA build and its NVIDIA libraries. Other platforms keep PyPI's wheels.
+# Page indexing and OCR run on CPU. Advanced transcription can use a separate model server.
+# Linux x86_64 uses PyTorch's CPU index to avoid the CUDA build and its NVIDIA libraries.
 [tool.uv.sources]
 torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }]
 torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }]

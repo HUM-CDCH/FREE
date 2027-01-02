@@ -1,6 +1,6 @@
 import { type ReactNode, useId, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import { supportsReasoning } from '../../shared/providerCatalog'
+import { supportsPageInstructions } from '../../shared/providerCatalog'
 import type { ExtractionModelListing, ExtractionModelRole } from '../../shared/extraction.contract'
 import {
   selectedRoute,
@@ -19,6 +19,7 @@ import type {
   ProviderConfigExtractionRoutes,
 } from '../providerConfigApi'
 import { ListingPicker, RoutePicker } from './ChoicePickers'
+import { pdfModelChoices, pdfModelDefault, textOnlyModel } from './pdfModels'
 import type { ProbeView } from './useProbeLifecycle'
 
 const FROM_CONNECTIONS = 'Choose any model from your connections.'
@@ -39,11 +40,6 @@ const INGESTION_ROLES: readonly { role: IngestionModelRole; label: string; hint:
     unserved: 'Not available',
   },
 ]
-const EXTRACTION_ROLES: readonly { role: ExtractionModelRole; label: string; hint: string }[] = [
-  { role: 'fields', label: 'Field values', hint: "Reads each field's value off the source" },
-  { role: 'reasoning', label: 'Reasoning', hint: 'Finds record starts, grounds values, picks between candidates' },
-]
-
 type Props = {
   draft: ModelConfig
   deployment: DeploymentModels
@@ -98,13 +94,17 @@ export function ModelsTab({
     ? `Missing PDF models — ${missing.join(', ')}. Manage them in PDF models.`
     : localIngestion && !ingestionListing ? 'Could not list local PDF models.' : undefined
   const extractionRepo = (key: string) => extractionListing?.models.find((model) => model.key === key)?.repo ?? key
+  const fieldKey = draft.extractionModels.fields ?? pdfModelDefault(extractionListing, 'fields')
+  const reasoningKey = draft.extractionModels.reasoning ?? pdfModelDefault(extractionListing, 'reasoning')
   const routeMode = extractionRouteMode === 'connections' && Boolean(setExtractionRoute)
+  const automaticReading = !ingestionSourceCopy && !routeMode && !draft.ingestionModels.ocr && !draft.ingestionModels.layout
+  const incompatibleModel = textOnlyModel(fieldKey, extractionListing) || textOnlyModel(reasoningKey, extractionListing)
   const fieldsRoute = extractionRoutes?.fields ?? null
   const reasoningRoute = extractionRoutes?.reasoning ?? null
-  const effectiveReasoningRoute = reasoningRoute ?? fieldsRoute
-  const reasoningConnection = routable.find(conn => conn.id === effectiveReasoningRoute?.connectionId)
-  const incompatibleReasoning = reasoningConnection && effectiveReasoningRoute
-    && !supportsReasoning(reasoningConnection.provider, effectiveReasoningRoute.modelId)
+  const incompatibleRoute = [fieldsRoute, reasoningRoute].some(route => {
+    const connection = routable.find(conn => conn.id === route?.connectionId)
+    return route && connection && !supportsPageInstructions(connection.provider, route.modelId)
+  })
   const routeLabel = (route: Route | null) => {
     if (!route) return 'No model configured'
     const conn = routable.find(({ id }) => id === route.connectionId)
@@ -129,7 +129,9 @@ export function ModelsTab({
           onReset={() => INGESTION_ROLES.forEach(({ role }) => setIngestionModel(role, ''))}
           note={readingNotice}
           summary={
-            readingNotice ?? (ingestionListing ? (
+            readingNotice ?? (automaticReading ? (
+              'FREE uses words from the PDF and reads scanned pages with OCR when available.'
+            ) : ingestionListing ? (
               <>
                 Scanned pages are read by <Model>{ingestionLabel('ocr', draft.ingestionModels.ocr ?? ingestionListing.defaults.ocr)}</Model>, page regions found
                 by <Model>{ingestionLabel('layout', draft.ingestionModels.layout ?? ingestionListing.defaults.layout)}</Model>.
@@ -153,7 +155,7 @@ export function ModelsTab({
                   value={draft.ingestionModels[role] ?? ''}
                   resetLabel={localIngestion
                     ? ingestionListing ? `Device default · ${ingestionLabel(role, ingestionListing.defaults[role])}` : 'Device default'
-                    : undefined}
+                    : automaticReading ? 'Automatic' : undefined}
                   defaultKey={ingestionListing?.defaults[role]}
                   choices={ingestionListing?.models[role].map(({ key, label: name, serving }) => ({ key, name, serving })) ?? null}
                   unserved={localIngestion ? 'Not installed' : unserved}
@@ -200,7 +202,7 @@ export function ModelsTab({
         <Step
           n={3}
           title="Extracting data"
-          source={extractionModelCopy?.source ?? (routeMode ? FROM_CONNECTIONS : FROM_DEPLOYMENT)}
+          source={extractionModelCopy?.source ?? (routeMode ? FROM_CONNECTIONS : 'Choose a model that can read PDF page images.')}
           open={editing === 3}
           onOpen={() => setEditing(3)}
           onClose={() => setEditing(null)}
@@ -209,91 +211,81 @@ export function ModelsTab({
               setExtractionRoute?.('fields', null)
               setExtractionRoute?.('reasoning', null)
             } else {
-              EXTRACTION_ROLES.forEach(({ role }) => setExtractionModel(role, ''))
+              setExtractionModel('fields', '')
+              setExtractionModel('reasoning', '')
             }
           }}
           note={extractionModelCopy?.hint}
           summary={
             routeMode ? (
-              fieldsRoute ? (
+              incompatibleRoute ? 'Choose instruction models that can read PDF pages.' : fieldsRoute ? (
                 <>
-                  <Model>{routeLabel(fieldsRoute)}</Model> reads field values,{' '}
-                  {incompatibleReasoning ? 'choose a separate instruction model for Reasoning.'
-                    : <><Model>{routeLabel(effectiveReasoningRoute)}</Model> reasons over the source.</>}
+                  <Model>{routeLabel(fieldsRoute)}</Model> reads field values from PDF pages.
+                  {reasoningRoute && <> <Model>{routeLabel(reasoningRoute)}</Model> checks derived values.</>}
                 </>
               ) : (
                 routable.length
                   ? 'Choose a model for field values from your connections.'
                   : extractionModelCopy?.empty ?? 'No extraction model is configured yet.'
               )
-            ) : extractionListing ? (
-              <>
-                <Model>{extractionRepo(draft.extractionModels.fields ?? extractionListing.defaults.fields)}</Model> reads field values,{' '}
-                <Model>{extractionRepo(draft.extractionModels.reasoning ?? extractionListing.defaults.reasoning)}</Model> reasons over the source.
-              </>
-            ) : draft.extractionModels.fields || draft.extractionModels.reasoning ? (
+            ) : incompatibleModel ? (
+              'Choose a model that accepts images before starting an extraction.'
+            ) : !extractionListing && (draft.extractionModels.fields || draft.extractionModels.reasoning) ? (
               <>
                 <Model>{draft.extractionModels.fields ?? 'Deployment default'}</Model> selected for field values,{' '}
                 <Model>{draft.extractionModels.reasoning ?? 'deployment default'}</Model> for reasoning. Availability unknown.
               </>
+            ) : fieldKey ? (
+              <>
+                <Model>{extractionRepo(fieldKey)}</Model> reads field values from PDF pages.
+                {reasoningKey && reasoningKey !== fieldKey &&
+                  <> <Model>{extractionRepo(reasoningKey)}</Model> checks derived values.</>}
+              </>
             ) : (
-              extractionModelCopy?.empty ?? "The deployment's default models read field values and reason over the source."
+              extractionModelCopy?.empty ?? "The deployment's default model reads field values from PDF pages."
             )
           }
         >
-          {routeMode ? (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <Labeled label="Field values" hint="Reads each field's value off the source">
-                <RoutePicker
-                  ariaLabel="Field values"
-                  route={fieldsRoute}
-                  unset="No model configured"
-                  routable={routable}
-                  probes={probes}
-                  onChange={(route) => setExtractionRoute?.('fields', route)}
-                />
-              </Labeled>
-              <Labeled label="Reasoning" hint="Finds record starts, grounds values, picks between candidates">
-                <RoutePicker
-                  ariaLabel="Reasoning"
-                  route={reasoningRoute}
-                  allowed={(connection, modelId) => supportsReasoning(connection.provider, modelId)}
-                  unset={fieldsRoute ? `Follow field values · ${fieldsRoute.modelId}` : 'Follow field values model'}
-                  routable={routable}
-                  probes={probes}
-                  onChange={(route) => setExtractionRoute?.('reasoning', route)}
-                />
-                {incompatibleReasoning && <p role="alert" className="text-secondary text-danger">
-                  NuExtract can read fields. Choose a separate instruction model for Reasoning.
-                </p>}
-              </Labeled>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {EXTRACTION_ROLES.map(({ role, label, hint }) => (
-                <Labeled key={role} label={label} hint={hint}>
-                  <ListingPicker
-                    ariaLabel={label}
-                    group={extractionModelCopy?.group ?? 'Extraction models this deployment runs'}
-                    value={draft.extractionModels[role] ?? ''}
-                    defaultKey={extractionListing?.defaults[role]}
-                    choices={
-                      extractionListing?.models
-                        .filter((model) => model.roles.includes(role))
-                        .map(({ key, repo, serving }) => ({ key, name: repo, serving })) ?? null
-                    }
-                    unserved="Not serving"
-                    onChange={(key) => setExtractionModel(role, key)}
-                  />
+          <p className="mb-2 text-[11.5px] text-ink-muted">
+            Both models can receive PDF page images. Reasoning checks derived values independently.
+          </p>
+          <div className="grid gap-2 sm:grid-cols-2">
+            {(['fields', 'reasoning'] as const).map(role => {
+              const fields = role === 'fields'
+              const label = fields ? 'Field values' : 'Reasoning'
+              return (
+                <Labeled key={role} label={label}>
+                  {routeMode ? (
+                    <RoutePicker
+                      ariaLabel={label}
+                      requiresImages
+                      route={fields ? fieldsRoute : reasoningRoute}
+                      unset={fields ? 'No model configured' : fieldsRoute ? `Follow field values · ${fieldsRoute.modelId}` : 'Follow field values model'}
+                      routable={routable}
+                      probes={probes}
+                      onChange={(route) => setExtractionRoute?.(role, route)}
+                    />
+                  ) : (
+                    <ListingPicker
+                      ariaLabel={label}
+                      group={extractionModelCopy?.group ?? 'Extraction models this deployment runs'}
+                      value={draft.extractionModels[role] ?? ''}
+                      defaultKey={pdfModelDefault(extractionListing, role)}
+                      choices={pdfModelChoices(extractionListing, role)}
+                      unserved="Not serving"
+                      onChange={(key) => setExtractionModel(role, key)}
+                    />
+                  )}
                 </Labeled>
-              ))}
-            </div>
-          )}
-          {draft.extractionModels.fields === 'gliformer' && (
-            <p className="mt-2 text-sm text-ink-muted">
-              GLiFormer reads the entries found in a document of many records as raw strings and nested record lists.
-              Documents of one record, enum mapping, booleans and numeric conversion are unsupported.
-              Predictions remain unverified; native scores are available with the result.
+              )
+            })}
+          </div>
+          {routeMode && incompatibleRoute && <p role="alert" className="text-secondary text-danger">
+            Choose instruction models that can read PDF pages for both Field values and Reasoning.
+          </p>}
+          {!routeMode && incompatibleModel && (
+            <p role="alert" className="text-compact text-danger">
+              The selected model only accepts text. Choose a model that accepts images or use compatible defaults.
             </p>
           )}
         </Step>

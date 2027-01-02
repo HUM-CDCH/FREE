@@ -67,9 +67,7 @@ const {
   }
 })
 
-// The account keeps every service default: each run submits `{ models: null, settings: <its slot>: null }`, an Article
-// run the explicit `REFERENCE_ARTICLE`. A run
-// re-reads it (`refresh`), which answers the ready state, or null when it is not ready.
+// Every start refreshes the account's model choice and submits the PDF reader.
 const saved = vi.hoisted(() => ({
   state: {
     status: 'ready',
@@ -465,11 +463,26 @@ describe('reopened Source Document workspace', () => {
       await waitFor(() => expect(stopped).toEqual([expected.members[1]!.extractionId]))
     })
 
+    it('waits for the saved PDF destinations before offering a pilot, including from the template builder', async () => {
+      const ready = saved.state
+      saved.state = { status: 'loading' }
+      try {
+        const { opened } = await renderInProject(summary(), [], { fromSchemaBuilder: true })
+        const step = await screen.findByRole('region', { name: 'Try template on a few documents' })
+        expect(within(step).getByRole('button', { name: 'Try on 3 documents' })).toBeDisabled()
+        expect(opened).toHaveLength(0)
+        expect(saved.refresh).not.toHaveBeenCalled()
+      } finally {
+        saved.state = ready
+      }
+    })
+
     it('pilots the template on the ticked documents from the chat, then opens the first to review', async () => {
       const { opened, onNavigate, refresh } = await renderInProject(summary(), [], { fromSchemaBuilder: true })
       // Built toward a pilot: no run of this document alone.
       expect(screen.queryByRole('button', { name: RUN_EXTRACTION })).not.toBeInTheDocument()
       const step = await screen.findByRole('region', { name: 'Try template on a few documents' })
+      expect(screen.getByText(/Field values: .+ · Reasoning: /)).toBeVisible()
       expect(within(step).getAllByRole('checkbox', { checked: true }).map((box) => box.closest('label')!.textContent)).toEqual(['Beretning.pdf', 'Letter 1.pdf', 'Letter 2.pdf'])
       fireEvent.click(within(step).getByRole('checkbox', { name: 'Letter 2.pdf' }))
       fireEvent.click(within(step).getByRole('button', { name: 'Try on 2 documents' }))
@@ -1185,6 +1198,27 @@ describe('reopened Source Document workspace', () => {
     expect(screen.getByTitle('Collapse panel')).toHaveFocus()
   })
 
+  it.each(['fields', 'reasoning'])('does not send PDF pages to a changed %s model on retry', async role => {
+    const initial = await savedRefresh()
+    if (!initial) throw Error('missing saved configuration')
+    const changed = { config: { ...initial.config, extractionModels: { [role]: 'replacement' } } }
+    saved.refresh.mockResolvedValueOnce(initial).mockResolvedValueOnce(changed)
+    const posts: string[] = []
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/extractions') && init?.method === 'POST') {
+        posts.push(url)
+        return Promise.resolve(Response.json({ error: { code: 'method_changed', message: 'Stale.' } }, { status: 409 }))
+      }
+      return Promise.resolve(durableRead(url) ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('pdf')))
+    }))
+    render(<DocumentWorkspace {...reopened} persistedExtraction={null} />)
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
+    expect(await screen.findByText('Check the updated extraction models and start again. Nothing was started.')).toBeVisible()
+    expect(posts).toHaveLength(1)
+  })
+
   it('a method_changed refusal is retried once with a fresh read, a second one ends with a toast', async () => {
     const posts: unknown[] = []
     vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
@@ -1228,7 +1262,7 @@ describe('reopened Source Document workspace', () => {
     render(<DocumentWorkspace {...reopened} persistedExtraction={null} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
     fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
-    expect(await screen.findByText('Saved advanced settings could not be read. Nothing was started.')).toBeInTheDocument()
+    expect(await screen.findByText('Saved extraction settings could not be read. Nothing was started.')).toBeInTheDocument()
     expect(saved.refresh).toHaveBeenCalledTimes(2)
     expect(posts).toHaveLength(0)
     expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeEnabled()
@@ -1257,7 +1291,7 @@ describe('reopened Source Document workspace', () => {
     await waitFor(() => expect(posts).toHaveLength(1))
     expect(saved.refresh).toHaveBeenCalledTimes(2)
     expect(await screen.findByRole('button', { name: 'Pause extraction' })).toBeEnabled()
-    expect(screen.queryByText('Saved advanced settings could not be read. Nothing was started.')).not.toBeInTheDocument()
+    expect(screen.queryByText('Saved extraction settings could not be read. Nothing was started.')).not.toBeInTheDocument()
   })
 
   it.each(['fields', 'reasoning'] as const)('shows both extraction models and refuses a changed %s destination at the click', async role => {
@@ -2769,7 +2803,7 @@ describe('reopened Source Document workspace', () => {
       // The stub refuses every run as method_changed: the click re-reads the saved method and retries once.
       await waitFor(() => expect(extractionRequests).toHaveLength(2))
       for (const request of extractionRequests) {
-        expect(request).toMatchObject({ strategy: 'CATALOG', method: { models: null, settings: { unified: { defaults: 12 } } } })
+        expect(request).toMatchObject({ strategy: 'CATALOG', method: { models: null, settings: { reader: 'vision-v1' } } })
         expect(request).not.toHaveProperty('catalogRecipe')
       }
       expect(await screen.findByText('Your saved settings changed. Run again.')).toBeInTheDocument()
@@ -2808,12 +2842,7 @@ describe('reopened Source Document workspace', () => {
       startPage: 1,
       schemaRevisionId: strategy === 'CATALOG' ? appendedRevisionId(2) : reopened.extractionSchema!.schemaRevisionId,
       strategy,
-      // The saved method of the run's own settings slot: the account keeps every service default, which an Article
-      // run records explicitly.
-      method: {
-        models: null,
-        settings: strategy === 'ARTICLE' ? { article: REFERENCE_ARTICLE } : { unified: { defaults: 12, entry_version: 13, document_links: 'lexical' } },
-      },
+      method: { models: null, settings: { reader: 'vision-v1' } },
     })
 
     /** Answers every run with a terminal attempt of the posted strategy and keeps each request body. */
@@ -3439,7 +3468,7 @@ describe('reopened Source Document workspace', () => {
     it.each([
       [{ status: 'loading' } as const],
       [{ status: 'error', message: 'Unavailable.' } as const],
-    ])('starts nothing when the saved settings read at the click is not ready (%o)', async (state) => {
+    ])('requires visible destinations before Run and lets the user retry a failed settings read (%o)', async (state) => {
       const ready = saved.state
       saved.state = state
       try {
@@ -3456,18 +3485,23 @@ describe('reopened Source Document workspace', () => {
         }))
         render(<DocumentWorkspace {...reopened} />)
         await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-        // The click reads the saved method itself, so Run does not wait on the mount-time read.
-        fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
-        expect(await screen.findByText('Saved advanced settings could not be read. Nothing was started.')).toBeInTheDocument()
+        const run = screen.getByRole('button', { name: RUN_EXTRACTION })
+        expect(run).toBeDisabled()
+        fireEvent.click(run)
         expect(posts).toHaveLength(0)
-        expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeEnabled()
+        expect(saved.refresh).not.toHaveBeenCalled()
+        if (state.status === 'error') {
+          fireEvent.click(screen.getByRole('button', { name: 'Retry loading models' }))
+          expect(saved.refresh).toHaveBeenCalledOnce()
+          expect(posts).toHaveLength(0)
+        }
       } finally {
         saved.state = ready
       }
     })
 
     it('a method_changed refusal re-reads the saved settings and retries once, then says so without a failure', async () => {
-      const message = 'Your saved advanced settings changed after this summary was shown. Nothing was started; review the updated summary and start again.'
+      const message = 'Your saved extraction settings changed after this summary was shown. Nothing was started; review the updated summary and start again.'
       const posts: unknown[] = []
       vi.stubGlobal(
         'fetch',

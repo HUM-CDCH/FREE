@@ -11,6 +11,7 @@ from docling.models.inference_engines.vlm.api_openai_compatible_engine import (
 from docling.models.inference_engines.vlm.base import VlmEngineInput, VlmEngineOutput
 
 from kei_exp.progress import STOP_REASONS, Emit
+from kei_exp.provider_http import post, require_success
 
 
 def read_stream(response: requests.Response, on_token: Callable[[str], None] | None = None) -> VlmEngineOutput:
@@ -93,11 +94,11 @@ class StreamingVlmEngine(ApiVlmEngine):
             if self.emit is not None:
                 self.emit({"type": "page_start", "page": page})
             started = time.monotonic()
-            with requests.post(
+            with post(
                 str(self.options.url), json=payload, headers=self.options.headers,
                 timeout=self.options.timeout, stream=True,
             ) as response:
-                response.raise_for_status()
+                require_success(response)
                 output = read_stream(response, on_token)
             output.metadata["generation_time"] = time.monotonic() - started
             if self.emit is not None:

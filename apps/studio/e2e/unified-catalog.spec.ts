@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
 import { expect, test, type Locator, type Page } from '@playwright/test'
-import { UNIFIED_CATALOG_DEFAULTS_VERSION } from 'extraction/extraction-method'
 import type { ModelConfig } from '../shared/modelConfig.contract.js'
 import { E2E_ORIGIN, loginResearcher } from './auth.js'
 import { activateWithKeyboard, expectOperableInViewport, REQUIRED_VIEWPORTS } from './accessibility.js'
@@ -13,12 +12,15 @@ async function signIn(page: Page): Promise<void> {
   await expect(page.getByRole('navigation', { name: 'Projects' })).toBeVisible()
 }
 
-async function openCatalogSettings(page: Page): Promise<Locator> {
+async function openPdfSettings(page: Page): Promise<Locator> {
   await page.getByRole('button', { name: 'Configure models' }).click()
   const dialog = page.getByRole('dialog', { name: 'Model configuration' })
   await expect(dialog.getByRole('tab', { name: 'Models' })).toBeVisible({ timeout: 15_000 })
-  await dialog.getByRole('tab', { name: 'Advanced' }).click()
-  await dialog.getByRole('radio', { name: 'Many records per document' }).check()
+  await expect(dialog.getByRole('tab', { name: 'Advanced' })).toHaveCount(0)
+  const extraction = dialog.getByRole('region', { name: 'Extracting data' })
+  await activateWithKeyboard(page, extraction.getByRole('button', { name: 'Change' }))
+  await expect(extraction.getByRole('button', { name: 'Reasoning' })).toBeVisible()
+  await expect(extraction.getByText('Both models can receive PDF page images. Reasoning checks derived values independently.')).toBeVisible()
   return dialog
 }
 
@@ -28,41 +30,24 @@ async function stored(page: Page): Promise<ModelConfig> {
   return ((await response.json()) as { config: ModelConfig }).config
 }
 
-/** The unified group's settings are paged, one control per view, chosen by the "Catalog setting" selector. */
-const pageSelector = (dialog: Locator) => dialog.getByRole('combobox', { name: 'Many-records setting', exact: true })
-async function showPage(dialog: Locator, title: string): Promise<void> {
-  await pageSelector(dialog).selectOption({ label: title })
-  await expect(dialog.getByRole('region', { name: title.startsWith('Many records: ') ? 'Many records per document' : title, exact: true })).toBeVisible()
-}
-
-test('one Catalog group replaces Generic and Recipe; an invalid ceiling is found by keyboard; Apply saves it', async ({ page }) => {
+test('the PDF model picker opens by keyboard with historical Catalog preferences', async ({ page }) => {
   await signIn(page)
-  const dialog = await openCatalogSettings(page)
-  await expect(dialog.getByText(`Service defaults, version ${UNIFIED_CATALOG_DEFAULTS_VERSION}`)).toBeVisible()
-  await expect(dialog.getByText('Generic Catalog')).toHaveCount(0)
-  await expect(dialog.getByText('Recipe Catalog')).toHaveCount(0)
-  await activateWithKeyboard(page, dialog.getByRole('button', { name: 'Customize' }))
-  await showPage(dialog, 'Many records: Input token ceiling')
-  const ceiling = dialog.getByRole('textbox', { name: 'Input token ceiling' })
-  await expect(ceiling).toHaveAttribute('placeholder', 'Auto')
-  await ceiling.fill('100')
-  await expect(ceiling).toHaveAttribute('aria-invalid', 'true')
-  await expect(dialog.getByRole('button', { name: 'Apply', exact: true })).toBeDisabled()
-  // From another page, the issue summary brings its control back into view and focuses it.
-  await showPage(dialog, 'Effective settings')
-  await expect(ceiling).toBeHidden()
-  await activateWithKeyboard(page, dialog.getByRole('button', { name: '1 issue blocks Apply' }))
-  await expect(ceiling).toBeFocused()
-  await ceiling.fill('')
-  await showPage(dialog, 'Many records: Window overlap')
-  await dialog.getByRole('textbox', { name: 'Window overlap' }).fill('0')
-  await showPage(dialog, 'Effective settings')
-  await expect(dialog.getByText(/Shared headings are checked separately/)).toBeVisible()
-  const saved = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/model_config' &&
-    response.request().method() === 'PUT')
-  await dialog.getByRole('button', { name: 'Apply', exact: true }).click()
-  expect((await saved).ok()).toBe(true)
-  expect((await stored(page)).extractionSettings).toEqual({ catalog: { unified: { overlap: 0 } } })
+  const current = await stored(page)
+  const extractionSettings = { catalog: { unified: { overlap: 0 } } }
+  const seeded = await page.request.put('/api/model_config', {
+    data: { config: { ...current, extractionSettings } }, headers: { origin: E2E_ORIGIN },
+  })
+  expect(seeded.ok(), await seeded.text()).toBe(true)
+  await page.reload()
+  const dialog = await openPdfSettings(page)
+  for (const name of ['Field values', 'Reasoning']) {
+    const button = dialog.getByRole('button', { name })
+    await activateWithKeyboard(page, button)
+    await expect(dialog.getByRole('combobox', { name: 'Search ' + name })).toBeFocused()
+    await page.keyboard.press('Escape')
+    await expect(button).toBeFocused()
+  }
+  expect((await stored(page)).extractionSettings).toEqual(extractionSettings)
 })
 
 test('retired Catalog preferences are refused without changing saved settings', async ({ page }) => {
@@ -77,28 +62,20 @@ test('retired Catalog preferences are refused without changing saved settings', 
   }
 })
 
-test('the Catalog group reflows without horizontal scrolling at 360 px and the required viewports', async ({ page }) => {
+test('the PDF model picker reflows without horizontal scrolling at 360 px, required viewports and 200% zoom', async ({ page }) => {
   await signIn(page)
-  for (const viewport of [{ width: 360, height: 800 }, ...REQUIRED_VIEWPORTS]) {
+  for (const viewport of [{ width: 360, height: 800 }, ...REQUIRED_VIEWPORTS, { width: 640, height: 400 }]) {
     await page.setViewportSize(viewport)
     if (viewport.width < 860) {
       await expect(page.getByRole('button', { name: 'Configure models' })).toHaveCount(0)
       await activateWithKeyboard(page, page.getByRole('button', { name: 'Expand projects' }))
     }
-    const dialog = await openCatalogSettings(page)
-    await dialog.getByRole('button', { name: 'Customize' }).click()
-    await showPage(dialog, 'Many records: Input token ceiling')
-    await expectOperableInViewport(page, dialog.getByRole('textbox', { name: 'Input token ceiling' }))
-    await showPage(dialog, 'Many records: Heading context')
-    await expectOperableInViewport(page, dialog.getByRole('switch', { name: 'Heading context' }))
-    // Every view fits without an inner scroll area, as the other Advanced settings do.
-    for (const title of await pageSelector(dialog).locator('option').allTextContents()) {
-      await showPage(dialog, title)
-      expect(await dialog.evaluate((element) => element.scrollHeight <= element.clientHeight + 1), `${title} at ${viewport.width}px`).toBe(true)
+    const dialog = await openPdfSettings(page)
+    for (const name of ['Field values', 'Reasoning']) {
+      await expectOperableInViewport(page, dialog.getByRole('button', { name }))
     }
     expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth), `dialog at ${viewport.width}px`).toBe(true)
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true)
-    await dialog.getByRole('button', { name: 'Discard', exact: true }).click()
     await page.keyboard.press('Escape')
     await expect(dialog).toBeHidden()
   }

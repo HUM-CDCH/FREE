@@ -36,13 +36,15 @@ x-parsing-runtime: &parsing-runtime
     KEI_SLOT: slot-1
     # Studio's staged source PDFs (the source-inbox volume); only the worker mounts it, read-only.
     KEI_SOURCE_INBOX: /app/source-inbox
-    # The OCR model of a parse whose owner chose none; the API's listing and `convert` read the same value.
+    # Advanced transcription and legacy scan marks. Ordinary PDF imports use the local page index.
     KEI_OCR_MODEL: "${KEI_OCR_MODEL:-surya}"
     KEI_VLLM_URL: http://ocr_model:8000/v1/chat/completions
     # Named, when set, in the recipe of every parse that runs an OCR model, so a new value stops reuse of what
     # the earlier OCR server wrote: change it when ocr_model's image or weights change
     # (docs/operations/deployment.md#ocr-result-reuse).
     KEI_OCR_REVISION: "${KEI_OCR_REVISION:-}"
+    # An explicitly empty value disables local OCR. Default only if unset.
+    FREE_SCAN_MARKS: "${FREE_SCAN_MARKS-1}"
     # Extraction's vLLM servers exist on the GPU overlay only (compose.gpu.yaml),
     # which also registers NuExtract. Without it an operator may point the
     # instruction model at another OpenAI-compatible vLLM endpoint.
@@ -126,6 +128,7 @@ services:
       FREE_EVAL_FIELDS_MODEL: "${FREE_EVAL_FIELDS_MODEL:-}"
       FREE_EVAL_REASONING_URL: "${FREE_EVAL_REASONING_URL:-}"
       FREE_EVAL_REASONING_MODEL: "${FREE_EVAL_REASONING_MODEL:-}"
+      FREE_SCAN_MARKS: "${FREE_SCAN_MARKS-1}"
       FREE_EVAL_ROOT: /app/eval-out
       FREE_EVAL_STRATEGY: "${FREE_EVAL_STRATEGY:-article}"
       FREE_EVAL_INTERVAL: "${FREE_EVAL_INTERVAL:-60}"

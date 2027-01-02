@@ -66,6 +66,7 @@ type RightRailProps = {
   /** Why the tab strip's Run cannot start now (its disabled title); Results' empty state says it. */
   runUnavailableReason?: string | null
   sourceDocumentName: string
+  onRetryModels?: () => void
   recipients?: (NonNullable<RailChatProps['recipients']> & { binding: string }) | null
   /** The open project, whose chat this is. */
   projectName?: string | null
@@ -150,6 +151,7 @@ function RightRail({
   onReviewProgress,
   onReviewFinalized,
   onHistoryResultOpened,
+  onRetryModels,
   run = null,
   control = null,
   project = null,
@@ -269,6 +271,9 @@ function RightRail({
       template={{ schema, onClearDraft, sourceDocumentName, sourceRepresentationId, schemaName, onRenameSchema, recordScope }}
       guidance={{
         chat, corrections, readOnly: shownReadOnly || !!pendingTemplate, recipients,
+        executableBlocker: recipients === null
+          ? onRetryModels ? 'Check the saved models before starting.' : 'Loading extraction models…'
+          : null,
         readOnlyReason: openingHistory ? 'Opening saved results…'
           : pendingTemplate ? 'Finish the previous template edit to continue in chat.' : undefined,
         onGenerate: shownReadOnly || (recipients !== undefined && !recipients?.template) ? undefined : onGenerateInstructions,
@@ -296,6 +301,10 @@ function RightRail({
         project: localHistoricalCutReadOnly ? null : project,
       }}
       alerts={<>
+        {open && onRetryModels && <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-2">
+          <span role="alert" className="text-compact text-danger">Could not load the saved models.</span>
+          <Button onClick={onRetryModels}>Retry loading models</Button>
+        </div>}
         {pendingTemplate && <p role="status" className="border-b border-line px-3 py-2 text-compact">
           Finish or cancel the open edit or proposal on {schemaName ?? 'the previous template'} to switch to {pendingTemplate}.
           {chat.proposalReview.pending && <button type="button" className="ml-1 text-accent underline" onClick={chat.proposalReview.discard}>Discard proposal</button>}

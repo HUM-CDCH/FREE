@@ -6,7 +6,7 @@ export const KEI_SCHEMA = 'kei_dbos'
 /** Explicit allowlist: internal authorization and hash helpers are never exposed. */
 export const EXTRACTION_RUNTIME_ROUTINES = [
   'capabilities()', 'claim(uuid,uuid,uuid)', 'heartbeat(uuid,uuid,integer)',
-  'publish_plan(uuid,uuid,integer,uuid,text,jsonb)',
+  'publish_plan(uuid,uuid,integer,uuid,text,jsonb)', 'read_vision_windows(uuid,uuid,integer)',
   'capture_unit(uuid,uuid,integer,uuid,text,jsonb)',
   'finalize_input(uuid,uuid,integer,uuid,jsonb)', 'begin_call(uuid,uuid,integer,uuid)',
   'commit_output(uuid,uuid,integer,uuid,text,jsonb)', 'fail_call(uuid,uuid,integer,uuid)',

@@ -72,9 +72,8 @@ services:
       - --speculative-config
       - '{"method":"mtp","num_speculative_tokens":2}'
 
-  # Extraction's template extractor, for the fields role. Text only. Its
-  # architecture, tokenizer and processor are vLLM's and Transformers' own (the
-  # OCR model's), so no code from the model repository runs.
+  # Text-only templates for Schema Suggestion and historical field selections.
+  # New Article and Catalog selections use the instruction model for both roles.
   nuextract_model:
     <<: *vllm
     command:
@@ -108,8 +107,8 @@ services:
       ocr_model:
         condition: service_healthy
 
-  # Extraction's instruction model, for the reasoning role (and the fields
-  # role when a run chooses it). Text only: the vision tower is not loaded.
+  # Reading and independent verification each send up to four PDF page images
+  # as OpenAI content blocks. No video encoder budget is needed.
   # Thinking is switched off per request (chat_template_kwargs), not here, so
   # the request that is counted and recorded is the one that is served.
   extraction_model:
@@ -122,7 +121,10 @@ services:
       - 0.0.0.0
       - --port
       - "8000"
-      - --language-model-only
+      - --limit-mm-per-prompt
+      - '{"image":4,"video":0}'
+      - --chat-template-content-format
+      - openai
       - --generation-config
       - vllm
       - --gpu-memory-utilization
@@ -147,12 +149,11 @@ services:
   parsing_worker:
     environment:
       <<: *parsing-gpu-env
-      # A recipe or unified Catalog extraction makes as many model calls at once as NuExtract serves
-      # requests; its reasoning calls (unified discovery among them) go to extraction_model, which runs 4.
+      # Keep the existing per-role limit for historical NuExtract work and the four instruction sequences.
       # kei accepts 1 to 64 (MAX_CATALOG_CHUNKS): NUEXTRACT_MAX_NUM_SEQS above 64 stops the worker at
       # boot, and `restart: unless-stopped` then restarts it in a loop.
       KEI_CATALOG_CHUNKS: "${NUEXTRACT_MAX_NUM_SEQS:-4}"
-      # The servers above schedule by priority: each durable call asks with its page's distance from the page the
+      # Historical text calls may request a priority based on their page's distance from the page the
       # researcher read at start. Until they are recreated with --scheduling-policy priority (an app-only release
       # does not) they ignore it and serve in arrival order; an empty value in .env sends none.
       KEI_PRIORITY_URLS: "${KEI_PRIORITY_URLS-http://nuextract_model:8000/v1/chat/completions,http://extraction_model:8000/v1/chat/completions}"

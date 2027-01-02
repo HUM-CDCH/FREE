@@ -207,7 +207,7 @@ def inputs(draft, base):
 
 def extraction_request(schema):
     # Clients are injected explicitly, independently of the process's model registry defaults.
-    return run.ExtractRequest.model_validate({"schema": schema, "options": {"strategy": "article"}})
+    return run.ExtractRequest.model_validate({"schema": schema, "options": run.historical_options("article")})
 
 
 def extract_cell(doc, arm, chat, counters):

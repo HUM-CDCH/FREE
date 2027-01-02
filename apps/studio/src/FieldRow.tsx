@@ -36,7 +36,7 @@ export type FieldRowProps = {
 
 // Colours stay off the shared base: two utilities of one property resolve by stylesheet order, not class order. Worded,
 // not icons explained by tooltips (decision 11): 28px tall, at least 28px wide.
-const ACTION = 'inline-flex h-7 min-w-7 shrink-0 cursor-pointer items-center justify-center whitespace-nowrap rounded-[3px] px-2 text-compact font-semibold outline-none transition-colors disabled:cursor-default disabled:opacity-40'
+const ACTION = 'inline-flex h-7 min-w-7 shrink-0 cursor-pointer items-center justify-center whitespace-nowrap rounded-[3px] px-2 @max-[240px]:px-1 text-compact font-semibold outline-none transition-colors disabled:cursor-default disabled:opacity-40'
 const ACTION_PLAIN = `${ACTION} text-ink-muted hover:bg-surface-muted hover:text-ink`
 const ACTION_DANGER = `${ACTION} text-danger hover:bg-danger-soft`
 /** The type and values pills' buttons: at least 24px tall around the pill. A type longer than its line ellipsizes. */

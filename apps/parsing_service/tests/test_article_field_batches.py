@@ -31,7 +31,7 @@ def tree(count=8, length=1250):
 
 
 def read(schema, answer, *, source=None, settings=None, client=Instruction, verify=None, context_tokens=8192):
-    options = {"strategy": "article"}
+    options = run.historical_options("article")
     if settings is not None:
         options["article"] = settings
     request = run.ExtractRequest(schema=schema, options=options)
@@ -357,7 +357,7 @@ def test_pause_after_a_group_reuses_its_answer_on_retry(oversized):
     schema = tree(2, 2500)
     if oversized:
         schema["schemaNodes"][1]["description"] = "oversized " * 9300
-    request = run.ExtractRequest(schema=schema, options={"strategy": "article"})
+    request = run.ExtractRequest(schema=schema, options=run.historical_options("article"))
     lease = MemoryLease(schema)
     chat = CountingChat(lambda s, u, o: support(s, u, o) if "### Claims" in u else ordinary(s, u, o))
 
@@ -396,7 +396,7 @@ def test_pause_after_a_group_reuses_its_answer_on_retry(oversized):
 @pytest.mark.parametrize("metadata", [True, False])
 def test_nested_projections_resume_without_finishing_or_repeating_the_first_fragment(metadata):
     schema = nested_schema(2, 3400, metadata=metadata)
-    request = run.ExtractRequest(schema=schema, options={"strategy": "article"})
+    request = run.ExtractRequest(schema=schema, options=run.historical_options("article"))
     lease = MemoryLease(schema)
     chat = CountingChat(lambda s, u, o: support(s, u, o) if "### Claims" in u else nested_answer(s, u, o))
 

@@ -33,7 +33,7 @@ def test_invalid_method_settings_are_rejected(settings):
 def test_options_validate_schema_identity_fields_and_change_fingerprint():
     with pytest.raises(ValueError, match="Extra inputs"):
         run.ExtractRequest(schema=SCHEMA, options={"strategy": "article", "article": {"identity_fields": ["nope"]}})
-    base = run.ExtractRequest(schema=SCHEMA, options={"strategy": "article"})
+    base = run.ExtractRequest(schema=SCHEMA, options=run.historical_options("article"))
     selected = run.ExtractRequest(schema=SCHEMA, options={"strategy": "article", "article": {"grounding": "off"}})
     assert base.options.dumped()["article"]["grounding_overflow"] == "windows"
     assert assembly.fingerprint({"generation": "g", "digest": "d"}, base, {}) != assembly.fingerprint(
@@ -171,6 +171,6 @@ def test_admitted_article_clears_row_blocks_alongside_reading_and_preserves_hist
     assert "row_blocks" not in historical.model_dump(mode="json")
 
     hist_req = run.ExtractRequest(schema=SCHEMA, options={"strategy": "article", "article": historical_raw})
-    ref_req = run.ExtractRequest(schema=SCHEMA, options={"strategy": "article"})
+    ref_req = run.ExtractRequest(schema=SCHEMA, options=run.historical_options("article"))
     assert assembly.fingerprint({"generation": "g", "digest": "d"}, hist_req, {}) != assembly.fingerprint(
         {"generation": "g", "digest": "d"}, ref_req, {})

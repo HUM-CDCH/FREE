@@ -1,4 +1,4 @@
-"""Environment controls for automatic dotenv discovery and Tesseract crop readings."""
+"""Environment controls for automatic dotenv discovery and local RapidOCR crop readings."""
 
 import os
 import subprocess
@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 
 from kei_exp import files as kei_files
-from kei_exp.kie.extract import desktop_tesseract, scan_mark, value_mark
+from kei_exp.kie import local_ocr
+from kei_exp.kie.extract import scan_mark, value_mark
 
 
 @pytest.mark.parametrize("flag_val", ["1", "true", "TRUE", "yes", "Yes"])
@@ -54,47 +55,52 @@ def test_load_dotenv_preserves_free_desktop_skip_and_default_load(
         os.environ.pop("TEST_DOTENV_KEY", None)
 
 
-def test_scan_mark_service_toggle_rejects_unknown_values(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+def test_scan_mark_service_toggle_rejects_unknown_values(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     monkeypatch.delenv("FREE_DESKTOP", raising=False)
     monkeypatch.delenv("FREE_SCAN_MARKS", raising=False)
     monkeypatch.setenv("KEI_NO_DOTENV", "1")
-    monkeypatch.setattr(scan_mark, "_service_available", lambda: True)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("disabled OCR started"))
+    crop = np.full((40, 80), 255, dtype=np.uint8)
+    crop[10:30, 25:35] = 0
 
-    assert scan_mark.available() is True
-
-    # Explicit disable values AND unrecognized values must fail closed without calling tesseract
-    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: pytest.fail("disabled scan_mark must not invoke tesseract"))
+    assert scan_mark.available() and not local_ocr.service_disabled()
     for off_val in ("0", "off", "OFF", "false", "no", "disabled", "bogus", "2", "", "  "):
         monkeypatch.setenv("FREE_SCAN_MARKS", off_val)
-        assert scan_mark.available() is False, f"expected fail-closed for FREE_SCAN_MARKS={off_val!r}"
-        assert scan_mark.read(np.full((40, 80), 255, dtype=np.uint8)) is None
+        assert not scan_mark.available() and local_ocr.service_disabled()
+        assert scan_mark.read(crop) == []
 
     assert "Unrecognized FREE_SCAN_MARKS" in caplog.text
     assert "bogus" not in caplog.text
     for on_val in ("1", "on", "ON", "true", "yes", " yes "):
         monkeypatch.setenv("FREE_SCAN_MARKS", on_val)
-        assert scan_mark.available() is True
+        assert scan_mark.available() and not local_ocr.service_disabled()
 
 
-def test_scan_mark_desktop_opt_in_preserved_and_isolated_from_service(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("FREE_DESKTOP", "1")
-    monkeypatch.delenv("FREE_SCAN_MARKS", raising=False)
-    monkeypatch.setattr(scan_mark, "_service_available", lambda: pytest.fail("Desktop must never use service PATH tesseract"))
-    monkeypatch.delenv("FREE_TESSERACT_DIR", raising=False)
-    monkeypatch.setattr(desktop_tesseract, "_installations", list)
-
-    assert scan_mark.available() is False
-    assert scan_mark.available(desktop=True) is False
-
+def test_desktop_cannot_use_the_service_reader_without_a_verified_download(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("FREE_DESKTOP", raising=False)
+    monkeypatch.delenv("FREE_RAPIDOCR_DIR", raising=False)
     monkeypatch.setenv("FREE_SCAN_MARKS", "1")
-    assert scan_mark.available() is False
-    assert scan_mark.read(np.full((40, 80), 255, dtype=np.uint8)) is None
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("unverified OCR started"))
+    crop = np.full((40, 80), 255, dtype=np.uint8)
+    crop[10:30, 25:35] = 0
+    assert scan_mark.available()
+    assert not scan_mark.available(desktop=True)
+    assert scan_mark.read(crop, desktop=True) == []
+
+    monkeypatch.setenv("FREE_DESKTOP", "1")
+    monkeypatch.setenv("FREE_RAPIDOCR_DIR", str(tmp_path))
+    assert not scan_mark.available()
+    assert not scan_mark.available(desktop=True)
+    assert scan_mark.read(crop) == []
 
 
 def test_service_scan_budget_starts_before_collecting_links(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("FREE_DESKTOP", raising=False)
     monkeypatch.delenv("FREE_SCAN_MARKS", raising=False)
-    monkeypatch.setattr(scan_mark, "_service_available", lambda: True)
     events = []
 
     def start():

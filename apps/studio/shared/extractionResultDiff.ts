@@ -13,6 +13,7 @@ import {
 import type { SchemaRevision } from './schemaRevision.contract.js'
 import {
   areTypedValuesEqual,
+  boxAnchorPage,
   evidenceLinkForBasis,
   fieldWords,
   reviewedValueSummary,
@@ -2588,6 +2589,8 @@ type RecordBucket = {
 function anchorIdPage(anchorId: string): number | null {
   const direct = segmentPage(anchorId)
   if (direct !== null) return direct
+  const boxPage = boxAnchorPage(anchorId)
+  if (boxPage !== null) return boxPage
   const match = /^a_p(\d+)_s\d+/.exec(anchorId)
   return match ? Number(match[1]) : null
 }
@@ -2602,13 +2605,14 @@ function collectValueEvidenceLocation(value: SavedValue, anchorIds: Set<string>,
       addPage(anchorIdPage(ev.anchorId))
     }
     addPage(ev.producer?.page)
-    addPage(segmentPage(ev.producer?.segment))
+    if (ev.producer && 'segment' in ev.producer) addPage(segmentPage(ev.producer.segment))
   }
   for (const link of value.links ?? []) {
     if (link.evidenceAnchorId) {
       anchorIds.add(link.evidenceAnchorId)
       addPage(anchorIdPage(link.evidenceAnchorId))
     }
+    if ('page' in link && typeof link.page === 'number') addPage(link.page)
     if ('grounding' in link && link.grounding) {
       for (const span of link.grounding.textSpans) addPage(segmentPage(span.segment))
       for (const span of link.grounding.itemSpans ?? []) addPage(segmentPage(span.segment))
@@ -2616,7 +2620,7 @@ function collectValueEvidenceLocation(value: SavedValue, anchorIds: Set<string>,
     if ('location' in link && link.location) {
       for (const span of link.location.textSpans) addPage(segmentPage(span.segment))
     }
-    for (const span of link.contextSpans ?? []) addPage(segmentPage(span.segment))
+    if ('contextSpans' in link) for (const span of link.contextSpans ?? []) addPage(segmentPage(span.segment))
   }
 }
 

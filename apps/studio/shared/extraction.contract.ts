@@ -1,11 +1,5 @@
 import { z } from 'zod'
-import {
-  activeSettingsSchema,
-  articleSettingsIssues,
-  extractionMethodIntentSchema,
-  settingsFit,
-  type ArticleSettings,
-} from 'extraction/extraction-method'
+import { activeSettingsSchema, extractionMethodIntentSchema } from 'extraction/extraction-method'
 import {
   extractionModelChoiceSchema,
   extractionModelKeySchema,
@@ -19,16 +13,18 @@ export type ExtractionStrategy = z.infer<typeof extractionStrategySchema>
 const requestUuid = z.uuid().transform((value) => value.toLowerCase())
 
 
-/** The two roles an Extraction's model calls split into: `fields` reads values off the source, `reasoning` decides over
- *  labelled text (record starts, grounding, arbitration). kei-exp routes each role to one of its deployment's models. */
+/** Fields reads the page images. Reasoning independently checks derived values on the same pages.
+ *  Saved text methods keep their original division of work. */
 export const extractionModelRoleSchema = z.enum(['fields', 'reasoning'])
 export type ExtractionModelRole = z.infer<typeof extractionModelRoleSchema>
 
-/** kei-exp's `GET /api/extraction-models`: the deployment's extraction models, the roles each may take and whether its
- *  server serves it now, and the default key per role. */
+const extractionDefaultsSchema = z.object({ fields: extractionModelKeySchema, reasoning: extractionModelKeySchema }).strict()
+
+/** The deployment defaults apply to PDF reading. Historical text selections can have different defaults. */
 export const extractionModelListingSchema = z
   .object({
-    defaults: z.object({ fields: extractionModelKeySchema, reasoning: extractionModelKeySchema }).strict(),
+    defaults: extractionDefaultsSchema,
+    textDefaults: extractionDefaultsSchema.optional(),
     models: z.array(
       z
         .object({
@@ -36,6 +32,7 @@ export const extractionModelListingSchema = z
           repo: z.string().min(1),
           roles: z.array(extractionModelRoleSchema),
           reachable: z.boolean(),
+          images: z.boolean().optional(),
           serving: z.boolean(),
         })
         .strict(),
@@ -43,6 +40,12 @@ export const extractionModelListingSchema = z
   })
   .strict()
 export type ExtractionModelListing = z.infer<typeof extractionModelListingSchema>
+
+/** Only new starts use this boundary. Stored attempts and pending edits can name historical readers. */
+export const startMethodSchema = extractionMethodIntentSchema.refine(({ settings }) => 'reader' in settings, {
+  path: ['settings'],
+  message: 'New extractions read PDF pages. Refresh the extraction method and try again.',
+})
 
 export const extractionRequestSchema = z
   .object({
@@ -52,27 +55,13 @@ export const extractionRequestSchema = z
     strategy: extractionStrategySchema,
     /** The saved method the start view showed: the Extraction Model Choice and this strategy's settings. Admission
      *  refuses it when the account's saved method changed since, and pins it otherwise. */
-    method: extractionMethodIntentSchema,
+    method: startMethodSchema,
     /** The page the researcher was reading when Run was clicked (one-based): the order kei reads records in, never
      *  which records. Absent when the view names none. */
     startPage: z.number().int().positive().optional(),
     restart: z.object({ extractionId: requestUuid, expectedVersion: z.number().int().nonnegative() }).strict().optional(),
   })
   .strict()
-  .refine((request) => settingsFit(request.strategy, request.method.settings), {
-    path: ['method', 'settings'],
-    message: 'The saved settings do not match this Extraction Strategy.',
-  })
-  .superRefine(methodRuleIssues)
-
-/** A direct request gets the same field-addressed refusals as the Advanced tab (design §3): the contract's own rules. */
-export function methodRuleIssues(request: { method: z.output<typeof extractionMethodIntentSchema> }, context: z.RefinementCtx): void {
-  const settings = request.method.settings
-  const article: ArticleSettings | null = 'article' in settings ? settings.article : null
-  if (!article) return
-  for (const issue of articleSettingsIssues(article))
-    context.addIssue({ code: 'custom', path: ['method', 'settings', 'article', issue.path], message: issue.message })
-}
 
 export type ExtractionRequestInput = z.input<typeof extractionRequestSchema>
 

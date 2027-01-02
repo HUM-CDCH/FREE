@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import csv
-import io
-import os
-import subprocess
 import time
 from ctypes import c_uint
 from dataclasses import dataclass
 
 from pypdfium2 import raw
+
+from kei_exp.kie import local_ocr
 
 
 @dataclass(frozen=True)
@@ -109,9 +107,9 @@ def native(page):
     return output
 
 
-def ocr(page, deadline, *, edge=2550):
+def ocr(page, deadline, *, edge=local_ocr.MAX_EDGE):
     """OCR only a cited page, using pixel coordinates from this exact rendering."""
-    scale = edge / max(page.get_size())
+    scale = min(edge, local_ocr.MAX_EDGE) / max(page.get_size())
     bitmap = page.render(scale=scale, grayscale=True)
     try:
         return image_words(bitmap.to_pil(), deadline)
@@ -120,29 +118,23 @@ def ocr(page, deadline, *, edge=2550):
 
 
 def image_words(image, deadline):
-    """Retain coordinates in the supplied image. The caller handles inverse transforms."""
+    """Normalize pixel boxes against the exact image read, before any inverse transform."""
+    # PDFium rounds dimensions up. Even a nominal 2550 px render can be one pixel larger.
+    if image.mode != "L" or max(image.size) > local_ocr.MAX_EDGE:
+        image = image.convert("L")
+        image.thumbnail((local_ocr.MAX_EDGE, local_ocr.MAX_EDGE))
     width, height = image.size
-    data = io.BytesIO()
-    image.save(data, format="PPM")
-    data = data.getvalue()
-    timeout = min(45, deadline - time.monotonic())
-    if timeout <= 0:
+    started = time.monotonic()
+    stop = min(deadline, started + local_ocr.SECONDS)
+    if stop <= started:
         raise TimeoutError("OCR deadline")
-    try:
-        run = subprocess.run(
-            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11", "tsv"],
-            input=data, capture_output=True, check=True, timeout=timeout,
-            env={**os.environ, "OMP_THREAD_LIMIT": "1"},
-        )
-    except subprocess.TimeoutExpired as error:
-        raise TimeoutError("OCR deadline") from error
-    result = []
-    stream = io.StringIO(run.stdout.decode(errors="replace"))
-    for row in csv.DictReader(stream, delimiter="\t", quoting=csv.QUOTE_NONE):
-        if row.get("level") != "5" or not row.get("text"):
-            continue
-        x, y = int(row["left"]), int(row["top"])
-        w, h = int(row["width"]), int(row["height"])
-        if w > 0 and h > 0 and 0 <= x < x + w <= width and 0 <= y < y + h <= height:
-            result.append(Word(row["text"], x / width, y / height, (x + w) / width, (y + h) / height))
-    return result
+    words = local_ocr.read_words(image, seconds=stop - started)
+    if time.monotonic() >= stop:
+        raise TimeoutError("OCR deadline")
+    if words is None:
+        raise RuntimeError("RapidOCR failed")
+    return [
+        Word(text, x0 / width, y0 / height, x1 / width, y1 / height)
+        for text, (x0, y0, x1, y1), _ in words
+        if text and 0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height
+    ]

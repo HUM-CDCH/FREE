@@ -26,7 +26,7 @@ from kei_exp.kie.extract import models as extraction_models
 from kei_exp.kie.extract.models import ROLES
 from kei_exp.models import DEFAULT_OCR_MODEL, MODELS
 from kei_exp.regions import DEFAULT_LAYOUT_MODEL, LAYOUT_MODELS
-from kei_exp.runtime import loaded_model
+from kei_exp.runtime import loaded_model, served_model
 from kei_exp.transcription.types import DEFAULT_URL, TRANSCRIBER_KNOBS
 
 load_dotenv()
@@ -53,15 +53,14 @@ def list_models() -> list[dict]:
 
 @app.get("/api/extraction-models")
 def list_extraction_models() -> dict:
-    """The extraction models this deployment serves, each with the roles it may take and whether its server answers
-    with it now, and the default per role: what a run may choose in `options.models`."""
+    """List extraction destinations, availability and each reader's defaults for omitted roles."""
     models = []
     records = list(extraction_models.EXTRACT_MODELS.values())
     default = extraction_models.EXTRACT_MODELS.get("instruct")
     if default is not None and default.adapter == "codex-cli":
         from kei_exp.kie.extract.codex import available_models, ModelOutputError
         try:
-            catalog = available_models()
+            catalog = available_models(images=True)
             codex_reachable = True
         except (OSError, TimeoutError, ValueError, ModelOutputError):
             catalog, codex_reachable = [], False
@@ -75,6 +74,7 @@ def list_extraction_models() -> dict:
             claude_reachable = False
     for record in records:
         key = record.key
+        images = None
         if record.adapter == "gliformer":
             try:
                 info = record.chat().info()
@@ -87,21 +87,21 @@ def list_extraction_models() -> dict:
         elif record.adapter == "claude-code":
             reachable = claude_reachable
             repo = record.repo if reachable else None
-        elif record.adapter == "openai-compatible":
-            reachable, repo = loaded_model(record.url, expected=record.repo)
         else:
-            reachable, repo = loaded_model(record.url)
+            reachable, repo, images = served_model(record.url, expected=record.repo)
         models.append({"key": key, "repo": record.repo, "roles": [role for role in ROLES if role in record.roles],
-                       "reachable": reachable, "serving": repo == record.repo})
-    return {"defaults": extraction_models.DEFAULTS, "models": models}
+                       "reachable": reachable, "serving": repo == record.repo,
+                       **({"images": images} if images is not None else {})})
+    return {"defaults": extraction_models.PDF_DEFAULTS, "textDefaults": extraction_models.DEFAULTS, "models": models}
 
 
 @app.get("/api/ingestion-models")
 def list_ingestion_models() -> dict:
-    """The OCR and layout models a new parse may run on, and the default per role; shaped like
-    /api/extraction-models. An OCR model is `serving` only while the OCR server has it loaded, which is what this
-    listing observed, not a promise. Layout detectors run inside this service and are always selectable. Native
-    text bypasses OCR except for artwork, undecodable glyphs and unreadable tables on hybrid pages."""
+    """Explicit transcription choices and their defaults, shaped like /api/extraction-models.
+
+    Ordinary PDF imports use the local page index. An explicit OCR model is marked serving when this
+    listing sees it loaded on its server. The layout detectors run locally and are always selectable.
+    """
     _, served = loaded_model(VLLM_URL)
     return {
         "defaults": {"ocr": DEFAULT_OCR_MODEL, "layout": DEFAULT_LAYOUT_MODEL},

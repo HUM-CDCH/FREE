@@ -100,6 +100,9 @@ export const keiExpManifestSchema = z
       })
       .loose(),
     page_count: z.int().positive(),
+    effective: z.object({
+      word_sources: z.array(z.enum(['pdf', 'ocr', 'none'])).optional(),
+    }).loose().optional(),
     started: z.string().nullable(),
     seconds: z.number().nullable(),
     status: z.enum(['success', 'incomplete']),
@@ -693,7 +696,9 @@ export function parsedDocumentFromKeiExp(
         file_kind: 'pdf',
         detected_mime: 'application/pdf',
         pdf_version: null,
-        has_text_layer: manifest.recipe.transcriber === 'native' || manifest.recipe.transcriber === 'hybrid',
+        has_text_layer: manifest.recipe.transcriber === 'page_index'
+          ? (manifest.effective?.word_sources?.includes('pdf') ?? false)
+          : manifest.recipe.transcriber === 'native' || manifest.recipe.transcriber === 'hybrid',
         has_images: null,
       },
     },

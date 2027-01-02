@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
 import { GIB, recommend, type HardwareReport } from '../src/hardware.ts'
 import { models } from '../src/models.ts'
+import { rapidocrVersion } from '../src/rapidocr.ts'
 import type { ComponentInventory, Status } from '../src/preparation.ts'
 import type { CodexCatalogResult } from '../src/transport.ts'
 import type { WorkspaceState } from '../src/workspace.ts'
@@ -594,29 +595,43 @@ test('Connections: guided Codex auth states, copy/browser fallback, controllers,
   assert.equal(effectiveRoleTarget(chatAssignedState, 'schema')?.id, '22222222-2222-4222-8222-222222222222')
 })
 
-test('Tesseract is an optional download for positioning, independent of the OCR selector', () => {
-  const item: ComponentInventory = {
-    kind: 'tesseract', repo: 'tesseract-ocr/tessdata_fast', revision: 'c'.repeat(40),
-    size: 33_000_000, partialBytes: 0, installed: false,
-  }
-  const inventory = [...makeInventory(), item]
+test('RapidOCR starts unchecked and requires a separate download from the import OCR engines', () => {
+  const inventory = makeInventory()
+  const item = inventory.find(entry => entry.kind === 'rapidocr')!
+  assert.equal(item.repo, 'pypi/rapidocr')
   const defaults = initialWizardSelection(inventory)
-  assert.equal(defaults.tesseract, false)
-  const selected = { ...defaults, layout: false, surya: false, tesseract: true }
+  assert.equal(defaults.rapidocr, false)
+  assert.ok(wizardDownloadItems(defaults, inventory).every(entry => entry.kind !== item.kind))
+  const selected = { ...defaults, layout: false, surya: false, rapidocr: true }
   const plan = [{ kind: item.kind, revision: item.revision }]
   assert.deepEqual(wizardDownloadItems(selected, inventory), plan)
   assert.equal(wizardMissingTotalBytes(selected, inventory), item.size)
-  assert.deepEqual(ocrEngineOptions(inventory), ocrEngineOptions(makeInventory()))
+  assert.deepEqual(ocrEngineOptions(inventory).map(opt => opt.id), ['surya', 'granite_docling_v2_2b'])
+  assert.equal(showWizardOcrSelector(selected, inventory), false)
+  // Word highlights must leave the import choice unchanged, including when the picker is hidden.
+  for (const chosen of ['surya', 'granite_docling_v2_2b'] as const) {
+    assert.equal(resolveWizardOcrModel(selected, inventory, chosen),
+      resolveWizardOcrModel({ ...selected, rapidocr: false }, inventory, chosen))
+  }
   const failed = { kind: item.kind, state: 'failed' as const, bytes: 0, total: item.size }
   assert.deepEqual(remainingQueueItems(failed, inventory, []), plan)
   assert.deepEqual(remainingQueueItems(failed, [], []), [])
+  assert.deepEqual(wizardDownloadItems(selected, [{ ...item, installed: true }]), [])
+
   const data = makeWorkspace({ modelInventory: inventory })
   const wizard = renderWithSession(React.createElement(SetupWizard, { onClose: () => {}, initialStep: 'select' }), data)
-  assert.match(wizard, /Word highlights on scans — Tesseract 5/)
-  assert.match(wizard, /PyPI tesserocr 2.13.0/)
+  assert.match(wizard, /Word highlights on scans — RapidOCR/)
+  assert.match(wizard, /The PDF reader works without this download/)
+  assert.ok(wizard.includes(`PyPI · RapidOCR ${rapidocrVersion}`))
+  assert.doesNotMatch(wizard, /<input[^>]*-rapidocr"[^>]*checked/)
   const panel = renderWithSession(React.createElement(Models), data)
-  assert.match(panel, /Download Word highlights on scans · Tesseract 5/)
-  assert.deepEqual(wizardDownloadItems(selected, [{ ...item, installed: true }]), [])
+  assert.match(panel, /Download Word highlights on scans · RapidOCR/)
+  assert.doesNotMatch(panel, /Confirm download/)
+  const confirm = renderWithSession(React.createElement(Models, { initialConfirm: plan[0] }), data)
+  assert.ok(confirm.includes(`PyPI · RapidOCR ${rapidocrVersion}`))
+  assert.ok(confirm.includes(item.revision))
+  assert.ok(confirm.includes(item.size.toLocaleString('en-US') + ' bytes'))
+  assert.match(confirm, /Confirm download/)
 })
 
 test('PDF reading uses installed models, keeps manual choices and names missing components', () => {
@@ -693,7 +708,7 @@ test('TableFormer and local review models require an explicit choice separate fr
 test('SetupWizard: defaults, download queue planning, retry filtering, and Step 1 / Step 2 rendering', () => {
   const fresh = makeInventory({ cuda: { installed: false } })
   const freshSel = initialWizardSelection(fresh, 'surya')
-  assert.deepEqual(freshSel, { layout: true, surya: true, ocr: false, table: false, embedding: false, support: false, tesseract: false, cuda: false })
+  assert.deepEqual(freshSel, { layout: true, surya: true, ocr: false, table: false, embedding: false, support: false, rapidocr: false, cuda: false })
   assert.equal(showWizardOcrSelector(freshSel, fresh), false)
   // Without a visible choice the wizard must not pin the provisional
   // default or overwrite the user's saved choice when installing other models.
@@ -717,7 +732,7 @@ test('SetupWizard: defaults, download queue planning, retry filtering, and Step 
   // Granite already installed checks ocr and unchecks surya by default.
   const graniteInstalled = makeInventory({ layout: { installed: true }, ocr: { installed: true } })
   const granSel = initialWizardSelection(graniteInstalled, 'granite_docling_v2_2b')
-  assert.deepEqual(granSel, { layout: false, surya: false, ocr: true, table: false, embedding: false, support: false, tesseract: false, cuda: false })
+  assert.deepEqual(granSel, { layout: false, surya: false, ocr: true, table: false, embedding: false, support: false, rapidocr: false, cuda: false })
   assert.deepEqual(wizardDownloadItems(granSel, graniteInstalled), [])
   assert.equal(resolveWizardOcrModel(granSel, graniteInstalled, 'surya'), undefined)
 
@@ -1301,7 +1316,7 @@ test('Hardware UI integration: wizard CUDA pre-selection, touched guard, disclos
   // Installed CUDA or saved Granite preference are never overridden.
   const installedCuda = makeInventory({ layout: { installed: true }, ocr: { installed: true }, cuda: { installed: true } })
   const keepInstalled = initialWizardSelection(installedCuda, 'granite_docling_v2_2b', nvAdvice)
-  assert.deepEqual(keepInstalled, { layout: false, surya: false, ocr: true, table: false, embedding: false, support: false, tesseract: false, cuda: false })
+  assert.deepEqual(keepInstalled, { layout: false, surya: false, ocr: true, table: false, embedding: false, support: false, rapidocr: false, cuda: false })
 
   // Touched guard: late-arriving hardware pre-selects CUDA ONLY if user did not touch CUDA checkbox.
   const untouched = applyLateHardwareAdvice({ layout: true, surya: true, ocr: false, cuda: false }, {}, invWithCuda, nvAdvice)

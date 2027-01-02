@@ -8,7 +8,7 @@ import pytest
 
 from kei_exp.kie.extract.llm import Reply
 from kei_exp.kie.extract.assembly import PROMPT_VERSION, fingerprint
-from kei_exp.kie.extract.run import ExtractRequest, extract
+from kei_exp.kie.extract.run import ExtractRequest, extract, historical_options
 from kei_exp.kie.extract.schema import Schema
 from kei_exp.kie.extract.grounding import verify
 from kei_exp.kie.extract.stages import Issue, contains, extract_document, extract_record, merge
@@ -110,7 +110,7 @@ def test_object_requests_fail_on_non_object_json_and_leave_the_article_unanswere
     ):
         assert fields and all(value is None for value in fields.values())
         assert not last.ok and issues == [Issue("call_failed", call.error, last.record)]
-    request = ExtractRequest(schema=SCHEMA, options={"strategy": "article"})
+    request = ExtractRequest(schema=SCHEMA, options=historical_options("article"))
     with pytest.raises(RootUnanswered, match="article_root_unanswered"):
         extract_over(evidence(), request, chat)
 
@@ -150,7 +150,7 @@ def test_article_reports_invalid_containers_and_nested_items_at_original_reply_p
         {"id": "work", "name": "work", "type": "object", "children": []},
     ]
     request = ExtractRequest(schema={"recordDescription": "An article", "schemaNodes": nodes},
-                             options={"strategy": "article"})
+                             options=historical_options("article"))
     raw = {"items": [123, None, " ", {"a": 1}, "spear"], "dates": 5, "work": [],
            "rows": ["", 17, {"author": 123, "page": "bad"}, {}]}
     result = extract_over(evidence(), request, FakeChat(lambda *_: raw))
@@ -225,7 +225,7 @@ def test_merge_orders_fields_as_the_schema_does_and_adds_document_and_filename_v
 def test_extract_composes_the_stages_into_a_complete_grounded_artifact(digital_pdf, tmp_path):
     run = hand_built_complete(digital_pdf, tmp_path)
     request = ExtractRequest.model_validate({"schema": SCHEMA.model_dump(by_alias=True, exclude_none=True),
-                                             "options": {"strategy": "article"}})
+                                             "options": historical_options("article")})
 
     def script(system, user, schema):
         if "records" in schema["properties"]:
@@ -254,7 +254,7 @@ def test_extract_composes_the_stages_into_a_complete_grounded_artifact(digital_p
 def test_an_article_whose_document_states_nothing_is_one_empty_root():
     """Document scope: the document is the object even when it gives none of the fields; nothing is 'not found'."""
     request = ExtractRequest.model_validate({"schema": SCHEMA.model_dump(by_alias=True, exclude_none=True),
-                                             "options": {"strategy": "article"}})
+                                             "options": historical_options("article")})
     chat = FakeChat(lambda s, u, schema: pytest.fail("no inventory") if "records" in schema["properties"] else {})
     result = extract_over(evidence(), request, chat)
     assert result["records"] == [{"entry_no": None, "site": None, "year": None, "finds": None, "title": None,
@@ -265,7 +265,7 @@ def test_an_article_whose_document_states_nothing_is_one_empty_root():
 def test_document_fields_are_declared_unverified():
     """Document-level fields are extracted but not grounded in this slice; the artifact says which ones."""
     request = ExtractRequest.model_validate({"schema": SCHEMA.model_dump(by_alias=True, exclude_none=True),
-                                             "options": {"strategy": "article"}})
+                                             "options": historical_options("article")})
     def script(s, u, schema):
         if "records" in schema["properties"]:
             return one_identity(schema)
@@ -277,7 +277,7 @@ def test_document_fields_are_declared_unverified():
     assert result["unverified"] == ["title"] and result["complete"] is False
     record_only = {"recordDescription": "x",
                    "schemaNodes": [{"id": "no", "name": "entry_no", "type": "verbatim-string"}]}
-    request = ExtractRequest.model_validate({"schema": record_only, "options": {"strategy": "article"}})
+    request = ExtractRequest.model_validate({"schema": record_only, "options": historical_options("article")})
     result = extract_over(evidence(), request, FakeChat(script))
     assert result["unverified"] == [] and result["complete"] is False
 
@@ -301,7 +301,7 @@ def test_the_fingerprint_follows_generation_schema_options_model_and_prompt_vers
     base = {"generation": "g1", "digest": "d1"}
     request = ExtractRequest.model_validate({"schema": SCHEMA.model_dump(by_alias=True, exclude_none=True)})
     other = ExtractRequest.model_validate({"schema": SCHEMA.model_dump(by_alias=True, exclude_none=True),
-                                           "options": {"strategy": "article"}})
+                                           "options": historical_options("article")})
     assert fingerprint(base, request, "m") == fingerprint(base, request, "m")
     assert fingerprint(base, request, "m") != fingerprint({**base, "generation": "g2"}, request, "m")
     assert fingerprint(base, request, "m") != fingerprint(base, other, "m")

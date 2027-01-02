@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { constants, lstatSync, mkdirSync, renameSync } from 'node:fs'
 import { open, type FileHandle } from 'node:fs/promises'
 import { dirname, isAbsolute, join, normalize, parse, sep } from 'node:path'
-import { tesseractUrl } from './tesseract.ts'
+import { rapidocrUrl } from './rapidocr.ts'
 
 export type Asset = { repo: string; revision: string; name: string; size: number; sha256: string }
 
@@ -30,7 +30,7 @@ function regular(path: string) {
 }
 
 // Read back the entire file from disk, including bytes left by a previous process.
-async function verified(file: FileHandle, asset: Asset, signal: AbortSignal) {
+export async function verifiedAsset(file: FileHandle, asset: Asset, signal: AbortSignal) {
   const stat = await file.stat()
   if (!stat.isFile() || stat.nlink !== 1) throw Error()
   if (stat.size !== asset.size) return false
@@ -47,11 +47,11 @@ async function verified(file: FileHandle, asset: Asset, signal: AbortSignal) {
 }
 
 async function request(asset: Asset, offset: number, signal: AbortSignal, send: typeof fetch) {
-  let url = new URL('https://huggingface.co/' + asset.repo + '/resolve/' + asset.revision + '/' + asset.name)
   const headers = new Headers({ 'Accept-Encoding': 'identity' })
   if (offset) headers.set('Range', 'bytes=' + offset + '-')
-  const pinned = tesseractUrl(asset)
+  const pinned = rapidocrUrl(asset)
   if (pinned) return send(pinned, { signal, redirect: 'error', credentials: 'omit', headers })
+  let url = new URL('https://huggingface.co/' + asset.repo + '/resolve/' + asset.revision + '/' + asset.name)
   for (let hops = 0; hops <= 5; hops++) {
     signal.throwIfAborted()
     if (url.protocol !== 'https:' || url.username || url.password || url.port ||
@@ -119,7 +119,7 @@ export async function download(root: string, files: readonly Asset[], signal: Ab
       let ready = false
       if (final?.size === asset.size) {
         await using existing = await open(path, constants.O_RDONLY | noFollow)
-        ready = await verified(existing, asset, signal)
+        ready = await verifiedAsset(existing, asset, signal)
       }
       if (!ready) {
         const previous = regular(partial)
@@ -128,11 +128,11 @@ export async function download(root: string, files: readonly Asset[], signal: Ab
         let identity
         try {
           identity = await file.stat()
-          if (!await verified(file, asset, signal)) {
+          if (!await verifiedAsset(file, asset, signal)) {
             const offset = identity.size < asset.size ? identity.size : 0
             const response = await request(asset, offset, signal, send)
             await receive(file, asset, offset, response, signal, n => progress(complete + n))
-            if (!await verified(file, asset, signal)) {
+            if (!await verifiedAsset(file, asset, signal)) {
               await file.truncate(0)
               throw Error()
             }

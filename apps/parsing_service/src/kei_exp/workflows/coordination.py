@@ -16,7 +16,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 ROUTINES = frozenset({"capabilities", "claim", "heartbeat", "publish_plan", "capture_unit", "finalize_input",
-                     "begin_call", "commit_output", "fail_call", "publish_snapshot", "acknowledge",
+                     "begin_call", "commit_output", "fail_call", "publish_snapshot", "acknowledge", "read_vision_windows",
                      "resolve_selection", "read_call", "historical_coverage", "read_latest_snapshot", "read_attempt_outcome", "read_deleted_graph",
                      "claim_review_assessment", "read_review_assessment", "renew_review_assessment",
                      "finish_review_assessment", "fail_review_assessment", "stage_review_tokens"})
@@ -95,6 +95,7 @@ class Lease:
                     raise
                 sleep(0.25)
         self.epoch = self.state["epoch"]
+        self.control_requested = False
         self._stop = threading.Event()
         self._error = None
         self._thread = threading.Thread(target=self._renew, name="extraction-lease", daemon=True)
@@ -102,7 +103,11 @@ class Lease:
     def _renew(self):
         while not self._stop.wait(5):
             try:
-                self.pool.call("heartbeat", self.extraction, self.attempt, self.epoch)
+                intent = self.pool.call("heartbeat", self.extraction, self.attempt, self.epoch)
+                # Interrupt an active index between pages. A separate drain step
+                # already claimed under Pause can still compile paid responses.
+                if self.state.get("intent") == "RUN" and intent in ("PAUSE", "STOP"):
+                    self.control_requested = True
             except Exception as error:
                 self._error = error
                 return

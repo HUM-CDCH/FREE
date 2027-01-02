@@ -75,6 +75,9 @@ export function supportsReasoning(provider: ProviderKind, modelId: string): bool
   return !usesNuextractProtocol(providerDescriptors[provider], modelId)
 }
 
+// Both PDF roles need the same instruction protocol as Reasoning.
+export const supportsPageInstructions = supportsReasoning
+
 export const PROVIDERS: readonly ProviderDescriptor[] = Object.values(providerDescriptors)
 export const PROVIDER_LABELS: Record<ProviderKind, string> = Object.fromEntries(
   PROVIDERS.map(p => [p.kind, p.label]),

@@ -32,7 +32,7 @@ def test_replay_propagates_first_run_routing_failure(monkeypatch):
     def broken_routes(_options):
         raise RuntimeError("first-run routing failed")
 
-    monkeypatch.setattr(worker, "routes", broken_routes)
+    monkeypatch.setattr(worker, "admitted_routes", broken_routes)
     with pytest.raises(RuntimeError, match="first-run routing failed"):
         replay.replay(replay.FIXTURES / "native-report")
 

@@ -8,10 +8,11 @@ const json = (body: unknown, status = 200, headers?: Record<string, string>) => 
 describe('kei-exp model listings', () => {
   it('lists the deployment\'s extraction models, their roles and the default per role', async () => {
     const listing = {
-      defaults: { fields: 'nuextract', reasoning: 'instruct' },
+      defaults: { fields: 'instruct', reasoning: 'instruct' },
+      textDefaults: { fields: 'nuextract', reasoning: 'instruct' },
       models: [
         { key: 'instruct', repo: 'Qwen/Qwen3.8-27B-FP8', roles: ['fields', 'reasoning'], reachable: true, serving: true },
-        { key: 'nuextract', repo: 'numind/NuExtract3-FP8', roles: ['fields'], reachable: true, serving: false },
+        { key: 'nuextract', repo: 'numind/NuExtract3-FP8', roles: ['fields'], reachable: true, serving: false, images: false },
       ],
     }
     const requests: string[] = []

@@ -1241,8 +1241,7 @@ process.stdout.write(JSON.stringify({
     /selection_invalid/,
   )
 
-  // 6) Dual-role Engine admission -> replayKeyVersion === 3 + reasoningTarget persisted,
-  //    while single-target admission -> replayKeyVersion === 2 + no reasoningTarget!
+  // Both shared and dual-role admissions use the PDF reader with role-bound v4 keys.
   const proj = (await ws.call('createProject', { name: 'Dual Target Study' })) as any
   const src = (await ws.call('importPDF', { projectId: proj.id, path: file, ocr: false })) as any
   const rev = (await ws.call('initializeSchemaRevision', {
@@ -1293,11 +1292,11 @@ process.stdout.write(JSON.stringify({
     reasoningTarget,
   })) as string[]
   const dualJob = q.get(dualJobIds[0]!)
-  assert.equal(dualJob.inputs.replayKeyVersion, 3)
+  assert.equal(dualJob.inputs.replayKeyVersion, 4)
   assert.equal(dualJob.inputs.target.id, fieldsTarget.id)
   assert.equal(dualJob.inputs.reasoningTarget.id, reasoningTarget.id)
 
-  // Now clear the distinct reasoning route via providerConfigApply -> single-target admission ALSO gets replayKeyVersion === 3 (P4-16)!
+  // Now clear the distinct reasoning route via providerConfigApply -> the new selection has one target.
   await ws.call('providerConfigApply', {
     expectedConfigRevision: conns.getConfigRevision(),
     config: {
@@ -1319,7 +1318,7 @@ process.stdout.write(JSON.stringify({
   })) as string[]
   await engine.idle()
   const singleJob = q.get(singleJobIds[0]!)
-  assert.equal(singleJob.inputs.replayKeyVersion, 3)
+  assert.equal(singleJob.inputs.replayKeyVersion, 4)
   assert.equal(singleJob.inputs.reasoningTarget, undefined)
 
   // 7) worker.ts dispatches pending call role: 'fields' vs role: 'reasoning' to separate authorize(role) configs!
@@ -2223,13 +2222,17 @@ test('P4-1, P4-2, P4-9, P4-10, P4-13, P4-14, P4-17: resume consent/bounds/histor
     schemaId: catalogSchemaRev.id,
     mode: 'single',
     target: largeTarget,
-    methodSettings: { unified: { defaults: 12, input_tokens: 40_000, output_tokens: 8_192, entry_version: 13 } },
   })) as string[]
   const catJobId = catIds[0]!
   await ws.call('control', { id: catJobId, intent: 'PAUSE' })
   gateResolve?.()
   blockRuns = false
   await engine.idle()
+  // Restore a historical Catalog selection. Only legacy jobs have explicit Catalog budgets.
+  const legacy = { ...q.get(catJobId).inputs, replayKeyVersion: 3, options: {
+    strategy: 'catalog', unified: { defaults: 12, input_tokens: 40_000, output_tokens: 8_192, entry_version: 13 },
+  } }
+  q.db.prepare('UPDATE selection SET inputs=? WHERE job=? AND id=?').run(JSON.stringify(legacy), catJobId, legacy.selectionId)
   // Record an unanswered unknown call on the paused Catalog job
   q.write(() => {
     q.db
@@ -5367,7 +5370,7 @@ test('P4R4-3, P4R4-4, P4R4-5, P4R4-6, P4R4-7, P4R4-10, P4R4-11, P4R4-12, P4R4-14
   const storedCanonicalRow = q.db.prepare('SELECT baseUrl FROM connection WHERE id=?').get(idEscaped) as { baseUrl: string }
   assert.equal(storedCanonicalRow.baseUrl, 'https://example.test/gate-way/v1', 'P4R4-6: lazy re-key updates stored baseUrl to canonical')
 
-  // --- P4R4-11: Setup `assign` validates saved Catalog budgets against final planned routes ---
+  // Old Catalog budgets do not restrict a new PDF reader assignment.
   const loadCat = (await ws2.call('providerConfigLoad', {})) as { config: any; configRevision: number }
   await ws2.call('providerConfigApply', {
     expectedConfigRevision: loadCat.configRevision,
@@ -5387,16 +5390,13 @@ test('P4R4-3, P4R4-4, P4R4-5, P4R4-6, P4R4-7, P4R4-10, P4R4-11, P4R4-12, P4R4-14
     baseUrl: 'http://127.0.0.1:11434/v1',
     model: 'demo-32k', // resolves maxTokens=8192 < 12000!
   })
-  await assert.rejects(
-    () => ws2.call('assign', { extract: demoSmall.id }),
-    (err: Error) => err.message === 'selection_invalid',
-    'P4R4-11: Setup assign MUST reject assigning a model whose maxTokens violates saved Catalog output_tokens budget',
-  )
-  assert.equal(conns2.listRoutes().fields?.connectionId, idA, 'P4R4-11: failed assign must leave live fields route untouched')
+  await ws2.call('assign', { extract: demoSmall.id })
+  assert.equal(conns2.listRoutes().fields?.connectionId, demoSmall.id)
+  assert.equal(conns2.listRoutes().reasoning?.connectionId, idB)
 
   // --- P4R4-12: Concurrent Apply + Setup assign preserves separate Reasoning inside serialized writer transaction ---
   const loadSep = (await ws2.call('providerConfigLoad', {})) as { config: any; configRevision: number }
-  // Reset Catalog output_tokens so demoSmall is valid, and delay Apply setting Fields=idA, Reasoning=idB!
+  // Delay Apply setting Fields=idA, Reasoning=idB.
   let releaseSep!: () => void
   const sepStarted = new Promise<void>((r) => {
     delayNextSetPassword = () => {
@@ -5519,7 +5519,7 @@ test('P4R4-3, P4R4-4, P4R4-5, P4R4-6, P4R4-7, P4R4-10, P4R4-11, P4R4-12, P4R4-14
     'P4R5-11: Reasoning-only edit of sparse historical Article selection MUST preserve the COMPLETE original options object verbatim (no materialized context/context_tokens/overlap_passages/grounding/batches_version defaults)',
   )
   q.command(histJob.id, 'STOP')
-  // Brand-new Article admission STILL applies current default `batches_version: 2`!
+  // A new admission cannot select the historical reader.
   const newAdmitIds = (await ws2.call('admit', {
     request: randomUUID(),
     projectId: projArt.id,
@@ -5527,10 +5527,8 @@ test('P4R4-3, P4R4-4, P4R4-5, P4R4-6, P4R4-7, P4R4-10, P4R4-11, P4R4-12, P4R4-14
     schemaId: artRev.id,
     mode: 'single',
     target: fieldsTgt,
-    methodSettings: { article: histArtFields },
   })) as string[]
-  const newJobOpts = (q.get(newAdmitIds[0]!).inputs.options as { article: Record<string, unknown> }).article
-  assert.equal(newJobOpts.batches_version, 2, 'P4R4-14: new Article admission must still default to batches_version: 2')
+  assert.deepEqual(q.get(newAdmitIds[0]!).inputs.options, { strategy: 'article', reader: 'vision-v1' })
 })
 
 test('P4R5-1, P4R5-15, P4R5-16: initial-dispatch beforeRetry on all HTTP transports, sequential dual-role preflight, Claude probe verifySync, strict multi-sentence refusal classifiers, credential-isolated capability cache, and Google/Anthropic refusal envelopes', async (t) => {
@@ -7170,22 +7168,23 @@ test('P4R6-3, P4R6-6, P4R6-11, P4R6-12: restored job Change-inputs clean-restart
     sourceDocumentIds: [srcA.documentId],
     target: liveCanonBatchTarget,
   })) as { disposition: string; batchExtraction: { batchExtractionId: string } }
-  assert.equal(replayV6.disposition, 'replayed', 'P4R6-6: legacy v6 %3b batch MUST replay cleanly when opened with canonical %3B')
-  assert.equal(replayV6.batchExtraction.batchExtractionId, v6BatchId)
+  assert.equal(replayV6.disposition, 'created', 'A text batch must not satisfy a new PDF extraction')
+  assert.notEqual(replayV6.batchExtraction.batchExtractionId, v6BatchId)
+  assert.deepEqual(q.get(v6Job.id).inputs.options, batchOpts)
+  const [pdfJob] = q.db.prepare('SELECT extractionId FROM batch_extraction_member WHERE batchId=?')
+    .all(replayV6.batchExtraction.batchExtractionId)
+  const pdfOptions = { strategy: 'catalog', reader: 'vision-v1' }
+  assert.deepEqual(q.get(String(pdfJob!.extractionId)).inputs.options, pdfOptions)
+  await engineA.idle()
 
-  // Case (b): The newer v7 admission with an unnormalized URL wins over
-  // the older v6 admission, even though the v6 digest matches directly.
-  const v7UnnormBatchId = randomUUID()
-  const v7Job = q.admit('p4r6-6-v7-job', {
-    ...q.get(v6Job.id).inputs, batchId: v7UnnormBatchId, selectionId: randomUUID(),
-  })
-  q.command(v7Job.id, 'STOP')
+  // A v4 selection with the same digest serialization difference does replay.
+  const v7UnnormBatchId = replayV6.batchExtraction.batchExtractionId
   const v7UnnormDigest = fingerprint({
     projectId: projA.id,
     schemaRevisionId: revA.id,
     strategy: 'CATALOG',
     sourceRevisionIds: [srcA.id],
-    options: batchOpts,
+    options: pdfOptions,
     targetId: legacyLowerTarget.id,
     target: {
       id: legacyLowerTarget.id,
@@ -7200,12 +7199,11 @@ test('P4R6-3, P4R6-6, P4R6-11, P4R6-12: restored job Change-inputs clean-restart
     catalogConcurrency: 1,
   })
   q.write(() => {
-    q.db
-      .prepare('INSERT INTO batch_extraction(id,projectId,schemaRevisionId,strategy,trial,selectionDigest,createdAt) VALUES(?,?,?,?,0,?,?)')
-      .run(v7UnnormBatchId, projA.id, revA.id, 'CATALOG', v7UnnormDigest, '2026-12-17T01:00:00Z')
-    q.db
-      .prepare('INSERT INTO batch_extraction_member(batchId,ordinal,extractionId,sourceDocumentId,sourceRevisionId) VALUES(?,0,?,?,?)')
-      .run(v7UnnormBatchId, v7Job.id, srcA.documentId, srcA.id)
+    q.db.prepare('UPDATE batch_extraction SET selectionDigest=? WHERE id=?').run(v7UnnormDigest, v7UnnormBatchId)
+    const current = q.get(String(pdfJob!.extractionId))
+    q.db.prepare('UPDATE selection SET inputs=? WHERE job=? AND id=?').run(
+      JSON.stringify({ ...current.inputs, target: legacyLowerTarget }), current.id, current.inputs.selectionId,
+    )
   })
   const replayV7 = (await wsA.call('openBatchExtraction', {
     projectId: projA.id,
@@ -7226,7 +7224,7 @@ test('P4R6-3, P4R6-6, P4R6-11, P4R6-12: restored job Change-inputs clean-restart
   assert.notEqual(reread.id, srcA.id)
   const canonicalDigest = computeBatchSelectionDigest({
     projectId: projA.id, schemaRevisionId: revA.id, strategy: 'CATALOG', sourceRevisionIds: [srcA.id],
-    options: batchOpts, targetId: idEscBatch, target: liveCanonBatchTarget, startPage: null, catalogConcurrency: 1,
+    options: pdfOptions, targetId: idEscBatch, target: liveCanonBatchTarget, startPage: null, catalogConcurrency: 1,
   })
   q.write(() => {
     q.db.prepare('UPDATE batch_extraction SET selectionDigest=? WHERE id=?').run(canonicalDigest, v7UnnormBatchId)

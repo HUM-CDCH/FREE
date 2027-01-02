@@ -50,6 +50,7 @@ export type RailChatProps = {
   /** The project's workflow, where the workspace knows its project: the guide's view of it, and what its steps do. */
   project?: {
     guide: ProjectGuideInput
+    modelBinding?: string
     start: (kind: 'pilot' | 'batch', sourceDocumentIds: readonly string[], extractToken?: string) => void
     approve: () => void
     /** Stops the project's running Batch Extraction: every member still at work. */
@@ -261,7 +262,8 @@ export default function RailChat({ actionsSlot, recipients, chat, schema, source
     settleDismissedCorrection(dismissedCorrectionSend)
   }, [dismissedCorrectionSend, chat.loading, chat.asking, chat.heard, corrections?.busy])
 
-  const extraction = { modelBinding: run?.modelBinding, revisionId: snap.extractableSchemaRevisionId, draftVersion: snap.draftVersion }
+  const modelBinding = run?.modelBinding ?? project?.modelBinding
+  const extraction = { modelBinding, revisionId: snap.extractableSchemaRevisionId, draftVersion: snap.draftVersion }
 
   // The step a message is sent beside, with its ticks, which a "yes" goes ahead with (ADR 0034).
   const offer = (card: StepCard | null): ChatOffer | null => card && { card, picked: picked ? [...picked] : [], extraction }
@@ -522,7 +524,7 @@ export default function RailChat({ actionsSlot, recipients, chat, schema, source
         const offered = request.offer
         const original = offered?.card.options.find(({ tone, disabled }) => tone === 'positive' && !disabled)
         if (original?.action !== option.action || !offered?.extraction
-          || !stillOffered(offered.extraction, schema.snapshot(), run?.modelBinding)) {
+          || !stillOffered(offered.extraction, schema.snapshot(), modelBinding)) {
           // Sending the message set this step aside. Leave it available for a fresh choice.
           setDismissed(current => new Set([...current].filter(key => key !== card.key)))
           appendMessage('The extraction changed. Check the template and models before choosing again.')
@@ -642,7 +644,7 @@ export default function RailChat({ actionsSlot, recipients, chat, schema, source
           {recipients ? <>
             <p>Chat, PDF questions and corrections · {recipients.assistant ?? 'Choose an Assistant model to send messages'}</p>
             <p>Template generation and edits · {recipients.template ?? 'Choose a Template model'}</p>
-            {recipients.extraction && <p>{recipients.extraction}</p>}
+            {recipients.extraction && <p>PDF pages · {recipients.extraction}</p>}
           </> : <p>Model destinations unavailable. Check your saved models before sending.</p>}
         </div>
       )}

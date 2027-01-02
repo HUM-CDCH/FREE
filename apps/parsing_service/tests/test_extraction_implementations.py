@@ -23,7 +23,7 @@ def test_article_reads_the_evidence_it_is_given():
         if "entry_no" in schema["properties"]:
             return {"entry_no": "31", "site": "Hjortlund", "year": None, "finds": None}
         return {claim: "NONE" for claim in schema["properties"]}  # grounding: no passage supports a claim
-    request = run.ExtractRequest(schema=SCHEMA, options={"strategy": "article"})
+    request = run.ExtractRequest(schema=SCHEMA, options=run.historical_options("article"))
     counter = {role: FixedCounter() for role in ("fields", "reasoning")}
     result = article.extract(None, evidence(), request, as_router(FakeChat(script)), counter=counter)
     assert result["strategy"] == "article" and result["extraction_version"] == assembly.EXTRACTION_VERSION
@@ -37,8 +37,8 @@ def test_article_reads_the_evidence_it_is_given():
 
 
 @pytest.mark.parametrize("options, chosen", [
-    ({"strategy": "catalog"}, unified),
-    ({"strategy": "article"}, article)])
+    (run.historical_options("catalog"), unified),
+    (run.historical_options("article"), article)])
 def test_extract_hands_the_loaded_evidence_to_the_implementation_the_options_choose(monkeypatch, tmp_path, options,
                                                                                     chosen):
     run_dir = catalogue.write("two-in-one-segment", tmp_path / "run")

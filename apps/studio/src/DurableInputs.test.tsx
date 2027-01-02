@@ -4,7 +4,7 @@ import {cleanup,fireEvent,render,screen,waitFor,within} from '@testing-library/r
 import {afterEach,expect,it,vi} from 'vitest'
 import type {DurableRead} from 'extraction/durable-types'
 import {REFERENCE_ARTICLE} from 'extraction/extraction-method'
-import type {ExtractionAttempt} from '../shared/extraction.contract'
+import type {ExtractionAttempt, ExtractionModelListing} from '../shared/extraction.contract'
 import {DurableInputs} from './DurableInputs'
 import {readExtractionModels} from './api'
 import {durableRequest} from './durableExtractionApi'
@@ -14,6 +14,66 @@ vi.mock('./durableExtractionApi',()=>({durableRequest:vi.fn(),durableRoot:(id:st
 afterEach(()=>{cleanup();vi.resetAllMocks()})
 
 const boundedArticle = { context: 'bounded', context_tokens: 8192, overlap_passages: 0, grounding: 'semantic', grounding_overflow: 'windows' }
+
+const deployment: ExtractionModelListing = {
+  defaults: { fields: 'instruct', reasoning: 'instruct' },
+  textDefaults: { fields: 'nuextract', reasoning: 'instruct' },
+  models: [
+    { key: 'instruct', repo: 'Page reader', roles: ['fields', 'reasoning'], reachable: true, serving: true },
+    { key: 'nuextract', repo: 'Text reader', roles: ['fields'], reachable: true, serving: true, images: false },
+    { key: 'verifier', repo: 'Other checker', roles: ['reasoning'], reachable: true, serving: true },
+  ],
+}
+
+it.each([
+  { strategy: 'ARTICLE', settings: { article: REFERENCE_ARTICLE }, models: null, fields: 'Deployment default · Text reader', reasoning: 'Deployment default · Page reader' },
+  { strategy: 'CATALOG', settings: { unified: { defaults: 12, entry_version: 11 } }, models: { reasoning: 'verifier' }, fields: 'Deployment default · Text reader', reasoning: 'Other checker' },
+  { strategy: 'ARTICLE', settings: { reader: 'vision-v1' }, models: null, fields: 'Deployment default · Page reader', reasoning: 'Deployment default · Page reader' },
+])('shows the defaults for $settings without pinning them on save', async ({ strategy, settings, models, fields, reasoning }) => {
+  vi.mocked(readExtractionModels).mockResolvedValue(deployment)
+  const method = { models, settings }
+  const state = { controlVersion: 3, selection: { id: 'selection', schemaRevisionId: 'old', method } } as unknown as DurableRead
+  vi.mocked(durableRequest).mockResolvedValue(state)
+  render(<DurableInputs attempt={{extractionId:'extraction',strategy} as ExtractionAttempt}
+    state={state} acknowledged={3} currentSchema="next" onSaved={vi.fn()} onEdited={async()=>{}} onCancel={vi.fn()}/>)
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Field values model' })).toHaveTextContent(fields))
+  expect(screen.getByRole('button', { name: 'Reasoning model' })).toHaveTextContent(reasoning)
+  fireEvent.change(screen.getByRole('combobox', { name: /Template to use next/ }), { target: { value: 'next' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save pending inputs' }))
+  await waitFor(() => expect(durableRequest).toHaveBeenCalledWith('/api/extractions/extraction/durable/selection', {
+    expectedVersion: 3, schemaRevisionId: 'next', method,
+  }))
+  expect(readExtractionModels).toHaveBeenCalledOnce()
+})
+
+it.each(['ARTICLE', 'CATALOG'] as const)('keeps the PDF reader on %s template and field model changes', async strategy => {
+  vi.mocked(readExtractionModels).mockResolvedValue({
+    defaults: { fields: 'nuextract', reasoning: 'instruct' },
+    models: ['instruct', 'nuextract', 'gliformer', 'verifier'].map(key => ({
+      key, repo: key, roles: key === 'verifier' ? ['reasoning'] : ['fields'], reachable: true, serving: true,
+    })),
+  })
+  const method = { models: null, settings: { reader: 'vision-v1' } }
+  const state = { controlVersion: 3, selection: { id: 'selection', schemaRevisionId: 'old', method } } as unknown as DurableRead
+  vi.mocked(durableRequest).mockResolvedValue(state)
+  render(<DurableInputs attempt={{extractionId:'extraction',strategy} as ExtractionAttempt}
+    state={state} acknowledged={3} currentSchema="next" onSaved={vi.fn()} onEdited={async()=>{}} onCancel={vi.fn()}/>)
+  expect(await screen.findByText(/original PDF pages/)).toBeVisible()
+  expect(screen.queryByRole('heading', { name: 'Advanced extraction' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Reasoning model' }))
+  expect(screen.queryByRole('option', { name: /nuextract|gliformer/i })).toBeNull()
+  fireEvent.click(await screen.findByRole('option', { name: 'verifier' }))
+  fireEvent.change(screen.getByRole('combobox', { name: /Template to use next/ }), { target: { value: 'next' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Field values model' }))
+  const option = await screen.findByRole('option', { name: 'instruct' })
+  expect(screen.getByRole('option', { name: 'Deployment default · instruct' })).toBeVisible()
+  expect(screen.queryByRole('option', { name: /nuextract|gliformer/i })).toBeNull()
+  fireEvent.click(option)
+  fireEvent.click(screen.getByRole('button', { name: 'Save pending inputs' }))
+  await waitFor(() => expect(durableRequest).toHaveBeenCalledWith('/api/extractions/extraction/durable/selection', {
+    expectedVersion: 3, schemaRevisionId: 'next', method: { models: { fields: 'instruct', reasoning: 'verifier' }, settings: method.settings },
+  }))
+})
 
 it.each([
   {strategy:'ARTICLE',settings:{article: REFERENCE_ARTICLE}},
@@ -27,6 +87,7 @@ it.each([
   {strategy:'CATALOG',settings:{unified:{defaults: 12,entry_version:11}}},
   {strategy:'CATALOG',settings:{unified:{defaults: 12,entry_version:12}}},
   {strategy:'CATALOG',settings:{unified:{defaults: 12,entry_version:13}}},
+  {strategy:'CATALOG',settings:{unified:{defaults: 12,entry_version:13,document_links:'lexical'}}},
   {strategy:'ARTICLE',settings:{article:boundedArticle}},
   {strategy:'ARTICLE',settings:{article:{...boundedArticle,grounding:'spans'}}},
   {strategy:'CATALOG',settings:{unified:{defaults: 12,input_tokens:8192,output_tokens:1024,overlap:0,headings:false}}},
@@ -40,7 +101,7 @@ it.each([
   const save=await screen.findByRole('button',{name:'Save pending inputs'})
   expect(screen.queryByRole('alert')).toBeNull()
   expect(save).toBeEnabled()
-  expect(screen.getByRole('radio',{name:strategy==='ARTICLE'?'One record per document':'Many records per document'})).toBeChecked()
+  expect(screen.getByText(strategy==='ARTICLE'?'One record per document':'Many records per document',{selector:'span'})).toBeVisible()
   // A unified Extraction's editor shows the defaults version it runs under.
   if('unified' in settings&&settings.unified&&Object.keys(settings.unified).length===1)expect(screen.getByText(`Service defaults, version ${settings.unified.defaults}`)).toBeInTheDocument()
   fireEvent.click(save)

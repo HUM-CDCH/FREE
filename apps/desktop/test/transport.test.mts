@@ -2713,3 +2713,133 @@ test('classifyHttp4xxError rejects Round 16 strict sub-parameter refusals (#9) w
   }
   resetTransportCapabilityCaches()
 })
+
+test('vision multimodal wire payload and truncated text preservation without affecting legacy stages', async t => {
+  resetTransportCapabilityCaches()
+  const bodies: Record<string, any>[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    bodies.push(JSON.parse(options.body))
+    return Response.json({
+      model: config.id,
+      choices: [{ message: { role: 'assistant', content: text }, finish_reason: 'length' }],
+      usage: { prompt_tokens: 107, completion_tokens: 24 },
+    })
+  })
+  const b64 = Buffer.from('fake-png-bytes').toString('base64')
+  const legacyCut = await complete(config, request)
+  assert.equal(legacyCut.finish, 'length')
+  assert.equal(legacyCut.text, '')
+  assert.equal(bodies[0]!.messages[1].content, 'Atlante')
+
+  const visionCut = await complete(config, {
+    ...request,
+    stage: 'vision:extract',
+    images: [{ mimeType: 'image/png', base64: b64 }],
+  })
+  assert.equal(visionCut.finish, 'length')
+  assert.equal(visionCut.text, text)
+  assert.deepEqual(bodies[1]!.messages[1].content, [
+    { type: 'text', text: 'Atlante' },
+    { type: 'image_url', image_url: { url: `data:image/png;base64,${b64}` } },
+  ])
+  await assert.rejects(complete(config, { ...request, images: [{ mimeType: 'image/png', base64: b64 }] }), /vision_unsupported/)
+  await assert.rejects(complete(config, { ...request, stage: 'vision:extract' }), /vision_unsupported/)
+  assert.equal(bodies.length, 2)
+  resetTransportCapabilityCaches()
+})
+
+for (const providerId of ['anthropic', 'google', 'ollama'] as const) {
+  test(providerId + ' sends ordered native images and preserves raw decimals and partial JSON', async t => {
+    const images = ['png', 'jpeg'].map(format => ({
+      mimeType: 'image/' + format,
+      base64: Buffer.from('synthetic image ' + format).toString('base64'),
+    }))
+    const page = { ...request, stage: 'vision:extract', images }
+    const cfg = { ...config, providerId, baseUrl: providerId === 'anthropic' ? 'https://api.anthropic.com/v1'
+      : providerId === 'google' ? 'https://generativelanguage.googleapis.com/v1beta' : config.baseUrl }
+    const bodies: Record<string, any>[] = []
+    const exact = '{"title":1234567890123456789.0123400}'
+    const partial = exact.slice(0, -1)
+    t.mock.method(globalThis, 'fetch', async (_url: unknown, init: any) => {
+      bodies.push(JSON.parse(init.body))
+      const cut = bodies.length === 2
+      const value = cut ? partial : exact
+      if (providerId === 'anthropic') return Response.json({
+        content: [{ type: 'text', text: value }], stop_reason: cut ? 'max_tokens' : 'end_turn',
+        usage: { input_tokens: 107, output_tokens: 24 },
+      })
+      if (providerId === 'google') return Response.json({
+        candidates: [{ content: { parts: [{ text: value }] }, finishReason: cut ? 'MAX_TOKENS' : 'STOP' }],
+        usageMetadata: { promptTokenCount: 107, candidatesTokenCount: 24 },
+      })
+      return Response.json({
+        done: true, done_reason: cut ? 'length' : 'stop', message: { content: value },
+        prompt_eval_count: 107, eval_count: 24,
+      })
+    })
+    assert.deepEqual(await complete(cfg, page), { ...reply, text: exact })
+    assert.deepEqual(await complete(cfg, page), { ...reply, text: partial, finish: 'length' })
+    assert.equal(bodies.length, 2)
+    for (const body of bodies) {
+      if (providerId === 'anthropic') {
+        assert.equal(body.tools, undefined)
+        assert.match(body.system, /title/)
+        assert.deepEqual(body.messages[0].content, [
+          { type: 'text', text: request.user },
+          ...images.map(({ mimeType, base64 }) => ({
+            type: 'image', source: { type: 'base64', media_type: mimeType, data: base64 },
+          })),
+        ])
+      } else if (providerId === 'google') {
+        assert.deepEqual(body.contents[0].parts, [
+          { text: request.user },
+          ...images.map(({ mimeType, base64 }) => ({ inlineData: { mimeType, data: base64 } })),
+        ])
+      } else {
+        assert.deepEqual(body.messages[1].images, images.map(image => image.base64))
+      }
+    }
+  })
+}
+
+test('escaped page data cannot enter a completed or truncated saved reply', async t => {
+  const base64 = Buffer.from('synthetic image bytes').toString('base64')
+  const escaped = '\\u' + base64.charCodeAt(0).toString(16).padStart(4, '0') + base64.slice(1)
+  let cut = false
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    choices: [{ message: { content: '{"title":"' + escaped + (cut ? '' : '"}') }, finish_reason: cut ? 'length' : 'stop' }],
+    usage: { prompt_tokens: 107, completion_tokens: 24 },
+  }))
+  const page = { ...request, stage: 'vision:extract', images: [{ mimeType: 'image/png', base64 }] }
+  await assert.rejects(complete(config, page), /incompatible_schema/)
+  cut = true
+  await assert.rejects(complete(config, page), /incompatible_schema/)
+})
+
+test('HTTP discovery blocks explicit text-only routes for PDF pages, isolated by credential and refresh', async t => {
+  resetTransportCapabilityCaches()
+  t.after(resetTransportCapabilityCaches)
+  const metadata = [{ architecture: { input_modalities: ['text'] } }, { capabilities: { vision: false } }, {}]
+  let posts = 0
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [{ id: config.id, ...metadata.shift() }] })
+    posts++
+    return Response.json({
+      model: config.id, choices: [{ message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 107, completion_tokens: 24 },
+    })
+  })
+  const pdf = { ...request, stage: 'vision:verification', images: [{ mimeType: 'image/png', base64: 'YWJj' }] }
+  await assert.rejects(complete({ ...config, providerId: 'vllm', id: 'NuExtract3' }, pdf), /vision_unsupported/)
+  for (let count = 0; count < 2; count++) {
+    const found = await probeProviderConnection({ provider: config.providerId, baseUrl: config.baseUrl, apiKey: key })
+    assert.deepEqual(found.catalog, [{ id: config.id, label: config.id, images: false }])
+    await assert.rejects(complete(config, pdf), /vision_unsupported/)
+  }
+  assert.equal(posts, 0)
+  assert.equal((await complete(config, request)).text, text)
+  assert.equal((await complete({ ...config, apiKey: randomUUID() }, pdf)).text, text)
+  await listHttpModels({ ...config })
+  assert.equal((await complete(config, pdf)).text, text)
+  assert.equal(posts, 3)
+})

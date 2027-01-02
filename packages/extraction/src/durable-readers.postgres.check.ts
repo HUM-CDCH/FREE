@@ -149,7 +149,9 @@ test('durable readers ignore head-less rows, conceal another researcher\'s Extra
     SELECT $1,"extractionSchemaId",2,'RESEARCHER_EDIT',"schemaTree",'document' FROM public."schemaRevision" WHERE id=$2`,[nextSchema,history.revisions.article])
   const original=await durable.read(id)
   assert.equal(original.schemaRevisions.find(revision=>revision.schemaRevisionId===history.revisions.article)?.revisionNumber,1)
-  const saved=await durable.saveSelection(id,{expectedVersion:original.controlVersion,schemaRevisionId:nextSchema,method})
+  // This fixture was admitted with the historical reader. A new revision must keep that pin.
+  const saved=await durable.saveSelection(id,{expectedVersion:original.controlVersion,schemaRevisionId:nextSchema,
+    method:{models:null,settings:{article:REFERENCE_ARTICLE}}})
   const pending=await durable.read(id)
   assert.equal(pending.selection.id,original.selection.id)
   assert.equal(pending.pendingSelection.id,saved.selectionId)

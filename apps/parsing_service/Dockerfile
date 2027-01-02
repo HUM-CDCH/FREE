@@ -29,11 +29,8 @@ FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim
 
 WORKDIR /app
 
-# Tesseract and its four language models read where words print on a scan, for value marks alone (ADR 0031,
-# `kie/extract/scan_mark.py`); `tesseract-ocr` brings English.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libgl1 libglib2.0-0 libgomp1 \
-        tesseract-ocr tesseract-ocr-dan tesseract-ocr-deu tesseract-ocr-fra \
     && rm -rf /var/lib/apt/lists/*
 
 ENV UV_COMPILE_BYTECODE=1 \
@@ -56,6 +53,10 @@ COPY --from=claude /claude /usr/local/bin/claude
 ENV PATH="/app/.venv/bin:$PATH" \
     KEI_RUNS="/app/runs" \
     HOME="/models"
+
+# Check the libraries and all three OCR weights without contacting any model host.
+RUN --network=none python -c 'import pypdfium2' \
+    && python -I src/kei_exp/kie/vision/rapid.py --check
 
 EXPOSE 8001
 CMD ["uvicorn", "kei_exp.api:app", "--host", "0.0.0.0", "--port", "8001"]

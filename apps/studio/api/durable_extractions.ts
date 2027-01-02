@@ -123,7 +123,9 @@ export function createResearcherApiHandlers(store: ResearcherProjectStore) {
       if(request.method==='GET') {
         if(!action) {
           const state=await repository.read(id)
-          if(state.status!=='RUNNING') return json(state,{headers:noStore})
+          // Only the historical readers publish field and discovery previews. PDF page calls publish
+          // their saved values through the normal snapshots, with direct Evidence.
+          if(state.status!=='RUNNING' || state.selection?.resolved?.options?.reader) return json(state,{headers:noStore})
           const keepRoot=state.strategy==='ARTICLE' && state.snapshotVersion===0 &&
             Boolean(state.selection?.resolved?.options?.article?.reading)
           const [fields,discovery]=await Promise.all([
@@ -159,7 +161,13 @@ export function createResearcherApiHandlers(store: ResearcherProjectStore) {
           const document=await pinnedSource(sourceRevisionId)
           for(const selected of evidence) {
             const anchor=document.evidence_index.anchors.find(a=>a.anchor_id===selected.anchorId)
-            if(!anchor || selected.occurrenceIds.some(o=>!anchor.producer_observations.some(observation=>observation.occurrence_id===o)))
+            if(anchor) {
+              if(selected.occurrenceIds.some(o=>!anchor.producer_observations.some(observation=>observation.occurrence_id===o)))
+                throw new DurableInvalid('Link Evidence from this Extraction’s pinned source.')
+              continue
+            }
+            const boxEntry=value.evidence.find(entry=>entry.anchorId===selected.anchorId && 'kind' in entry.producer && entry.producer.kind==='box')
+            if(!boxEntry || selected.occurrenceIds.some(o=>!boxEntry.occurrenceIds.includes(o)))
               throw new DurableInvalid('Link Evidence from this Extraction’s pinned source.')
           }
           const revision=await sourceRevision(sourceRevisionId)

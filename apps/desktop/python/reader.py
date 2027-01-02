@@ -1,9 +1,12 @@
 """Rebuild one native reading from the source and its committed model replies."""
+from base64 import b64encode
 from copy import deepcopy
+from hashlib import file_digest
+from itertools import chain
 import json
 import sys
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
@@ -12,9 +15,11 @@ from kei_exp.kie.extract import llm, retained, tokens
 from kei_exp.kie.extract.calls import MAX_WHITESPACE, TRUNCATED_REPLY, WHITESPACE_LOOP, Call
 from kei_exp.kie.extract.claude_code import ClaudeCodeCounter
 from kei_exp.kie.extract.codex import CodexCounter
-from kei_exp.kie.extract.durable import CapturePlanner, NeedsCall, canonical, digest, field_meaning
+from kei_exp.kie.extract.durable import (
+    CapturePlanner, NeedsCall, canonical, digest, field_meaning, validate_call_budget, vision_image_reserve,
+)
 from kei_exp.kie.extract.models import ROLE, Router, admitted_article, supports_source_batch
-from kei_exp.kie.extract.run import ExtractRequest, dispatch
+from kei_exp.kie.extract.run import PDF_READER, ExtractRequest, dispatch
 from kei_exp.kie.extract.tokens import TokenCounter
 from kei_exp.kie.passages import project
 from kei_exp.pagefile import load_result
@@ -178,7 +183,7 @@ def _link_place_key(link: dict):
     return (link.get("segment"), link.get("cell"), canonical(spans))
 
 
-def _normalize_guidance(raw) -> list[dict]:
+def _normalize_guidance(raw, *, include_id=False) -> list[dict]:
     """Normalize active project correction candidates into CapturePlanner._feedback's shape."""
     if not raw:
         return []
@@ -188,14 +193,12 @@ def _normalize_guidance(raw) -> list[dict]:
             continue
         if "included" in item and not item["included"]:
             continue
-        if isinstance(item.get("candidate"), dict):
-            candidate = item["candidate"]
-            cid = item.get("id", f"g:{index}")
-        else:
-            candidate = item
-            cid = item.get("id", f"g:{index}")
+        candidate = item["candidate"] if isinstance(item.get("candidate"), dict) else item
+        cid = item.get("id", f"g:{index}")
         if not isinstance(candidate.get("fieldId"), str) or not isinstance(candidate.get("node"), dict):
             continue
+        if include_id and "id" not in candidate:
+            candidate = {**candidate, "id": cid}
         if "meaning" not in candidate:
             candidate = {**candidate, "meaning": field_meaning(candidate["node"])}
         out.append({"id": cid, "candidate": candidate})
@@ -209,8 +212,12 @@ def _build_historical(adopted_snapshot, reprocess_value_ids) -> dict:
     snap_id = str(adopted_snapshot.get("id") or f"snapshot:{adopted_snapshot.get('version', 0)}")
     values = deepcopy(adopted_snapshot.get("values") or [])
     coverage = deepcopy(adopted_snapshot.get("coverage") or {})
+    snapshot = {"id": snap_id, "values": values, "coverage": coverage}
+    # A paid Catalog prefix has positions before it has completed coverage.
+    if isinstance(adopted_snapshot.get("recordScopes"), dict):
+        snapshot["recordScopes"] = deepcopy(adopted_snapshot["recordScopes"])
     return {
-        "snapshot": {"id": snap_id, "values": values, "coverage": coverage},
+        "snapshot": snapshot,
         "manifest": {
             "coverage": {
                 "snapshotId": snap_id,
@@ -306,6 +313,18 @@ def _resolve_role_targets(inputs: dict) -> tuple[dict, dict, bool]:
     return fields_spec, reasoning_spec, True
 
 
+def _offline_target(spec: dict, vision: bool, *, native=False):
+    kind = OfflineNuExtract if native else Offline
+    chat = kind(url="", model=spec["model"], max_tokens=spec["maxTokens"])
+    if vision and spec["provider"] not in ("codex-cli", "claude-code"):
+        # HTTP counts the schema in the system message and the structured-output
+        # constraint. CLI calls retain their own framing and schema counters.
+        # All three counters add the page reserve separately in _vision_budget.
+        chat.context_tokens = spec["contextTokens"]
+        return chat, tokens.CompatibleCounter(chat)
+    return chat, _make_budget(spec)
+
+
 def _make_budget(spec: dict):
     provider, model, context = spec["provider"], spec["model"], spec["contextTokens"]
     if provider == "codex-cli":
@@ -316,11 +335,13 @@ def _make_budget(spec: dict):
 
 
 def _replay_binding(inputs: dict, source_digest: str, role: str | None = None) -> str:
-    """Compute the selection replay binding, preserving legacy v1 and v2 digests verbatim."""
+    """Compute the selection replay binding, preserving legacy v1 through v3 digests verbatim."""
     version = inputs.get("replayKeyVersion")
+    if (version == 4) != ((inputs.get("options") or {}).get("reader") == PDF_READER):
+        raise ValueError("unsupported_reader")
     if version is None:
         return digest([inputs, source_digest])
-    if type(version) is not int or version not in (2, 3):
+    if type(version) is not int or version not in (2, 3, 4):
         raise ValueError("unsupported_reader")
     if version == 2:
         reduced = {k: v for k, v in inputs.items() if k not in _V2_EXCLUDED_BINDING_KEYS}
@@ -587,15 +608,12 @@ class Publication:
             "sourceGeneration": inputs["generation"], "recordScope": inputs["schema"]["recordScope"],
             "completedScopes": deepcopy(hist_cov.get("completedScopes") or {}),
             "completedDocumentFields": deepcopy(hist_cov.get("completedDocumentFields") or {}),
-            "incompletePages": inputs["incompletePages"],
+            # A failed layout/OCR conversion does not imply a failed PDF window.
+            "incompletePages": [] if inputs.get("replayKeyVersion") == 4 else inputs["incompletePages"],
         }
         if hist_cov.get("historicalProposals"):
             self.coverage["historicalProposals"] = deepcopy(hist_cov["historicalProposals"])
-        adopted_scopes = (
-            adopted_snapshot.get("recordScopes")
-            if isinstance(adopted_snapshot, dict) and isinstance(adopted_snapshot.get("recordScopes"), dict)
-            else {}
-        )
+        adopted_scopes = (hist_snapshot or {}).get("recordScopes", {})
         self._adopted_gap_scopes: dict[str, object] = {
             str(k): deepcopy(v) for k, v in adopted_scopes.items() if v is not None
         }
@@ -690,7 +708,7 @@ class Publication:
                 representatives.append((key, producer))
             else:
                 by_key[key].append(producer)
-        from kei_exp.kie.extract.desktop_tesseract import ROUND_SECONDS
+        from kei_exp.kie.extract.scan_mark import ROUND_SECONDS
         from kei_exp.kie.extract.value_mark import place_links
         # All intermediate and final placements in this round share a bounded
         # allowance. Only the original source PDF can supply printed positions.
@@ -757,6 +775,8 @@ class Publication:
         self._place_unplaced(values)
         if "finalizedAttempt" in coverage:
             self.values = deepcopy(self._adopted_values)
+        elif "incomplete_pages" in coverage.get("diagnostics", {}):
+            self.coverage["incompletePages"] = coverage["diagnostics"]["incomplete_pages"]
         for value in values:
             self.values[value["id"]] = value
         for key in ("completedScopes", "completedDocumentFields"):
@@ -765,6 +785,8 @@ class Publication:
             self.coverage.setdefault("historicalProposals", {}).update(coverage["historicalProposals"])
 
     def snapshot(self, result, *, planner_scopes=None):
+        if result is not None and "incomplete_pages" in result:
+            self.coverage["incompletePages"] = result["incomplete_pages"]
         complete = result is not None and retained.processing_complete(result) and not self.coverage["incompletePages"]
         if result is not None:
             if planner_scopes is not None and self.coverage["recordScope"] == "records":
@@ -861,39 +883,39 @@ class Replay(CapturePlanner):
             self._legacy_v2_alias_bindings = {"fields": (), "reasoning": ()}
             self.legacy_v2_bindings = {}
         self.answered = answered
-        # Never reuse truncated (`finish: "length"`) replies from prior selections:
-        # unrecovered truncation eviction only clears the current selection's `answered` map.
-        self.prior_answers = (
-            {
-                k: v
-                for k, v in prior_answers.items()
-                if not (isinstance(v, dict) and v.get("finish") == "length")
-            }
-            if isinstance(prior_answers, dict)
-            else {}
-        )
-        self.post_adoption_answers = (
-            {
-                k: v
-                for k, v in post_adoption_answers.items()
-                if not (isinstance(v, dict) and v.get("finish") == "length")
-            }
-            if isinstance(post_adoption_answers, dict)
-            else {}
-        )
-        self.guidance = _normalize_guidance(guidance)
-        self.guidance_digest = digest(self.guidance)
+        self.vision = inputs.get("replayKeyVersion") == 4
+
+        def reusable(answers):
+            if not isinstance(answers, dict):
+                return {}
+            # PDF checkpoints validate splits and continuations on every replay.
+            # Text readers evict unrecovered cuts only from the current selection.
+            if self.vision:
+                return answers
+            return {k: v for k, v in answers.items() if not (isinstance(v, dict) and v.get("finish") == "length")}
+
+        self.prior_answers = reusable(prior_answers)
+        self.post_adoption_answers = reusable(post_adoption_answers)
+        self.guidance = _normalize_guidance(guidance, include_id=self.vision)
+        self.guidance_digest = None if self.vision else digest(self.guidance)
         self.unit_cache = unit_cache if unit_cache is not None else {}
         self.rejected = set()
         self.truncated = []
         self.reading_records: set[int] = set()
         self.pending_records: dict[str, int] = {}
         self._init_reprocess_tracking(inputs, adopted_snapshot, reprocess_value_ids)
-        fields_budget = _make_budget(fields_spec)
-        reasoning_budget = _make_budget(reasoning_spec) if is_dual_target else fields_budget
+        self.fields_chat, fields_budget = _offline_target(
+            fields_spec, self.vision, native=inputs.get("nuExtractVersion") == 1,
+        )
+        self.reasoning_chat, reasoning_budget = (
+            _offline_target(reasoning_spec, self.vision) if is_dual_target else (self.fields_chat, fields_budget)
+        )
         self.tokenizer_pins = {}
         self.budget = fields_budget
         self.budgets = {"fields": fields_budget, "reasoning": reasoning_budget}
+        self.vision_index = None
+        self._paid_images: dict[int, dict] = {}
+        self.counters = self.budgets
 
     def _init_reprocess_tracking(self, inputs: dict, adopted_snapshot, reprocess_value_ids) -> None:
         self._record_scope = inputs["schema"]["recordScope"]
@@ -1083,8 +1105,196 @@ class Replay(CapturePlanner):
             self.prior_answers, stage_role, unit_key, unit_id, source_only, base_request,
         )
 
+    @staticmethod
+    def check_index() -> None:
+        # A long scan can exceed the writer's idle timeout. JSON permits leading
+        # whitespace, so each page can signal progress without creating a frame.
+        if __name__ == "__main__":
+            print(" ", end="", flush=True)
+
+    def pin_vision_index(self, index_digest: str) -> None:
+        # A role switch on Resume can put this generation's paid calls in either
+        # history map. Explicit adoption starts a new generation at its snapshot.
+        prior = () if self.historical or self._reprocess_ids else self.prior_answers.items()
+        for key, reply in chain(self.answered.items(), self.post_adoption_answers.items(), prior):
+            audit = reply.get("request") if isinstance(reply, dict) else None
+            budget = audit.get("budget") if isinstance(audit, dict) else None
+            if not isinstance(budget, dict) or budget.get("indexDigest") != index_digest:
+                raise ValueError("stale_source")
+            logical = budget.get("windowDigest")
+            if not isinstance(logical, str) or self._vision_windows.setdefault(logical, key) != key:
+                raise ValueError("invalid_answer")
+            refs = audit.get("imageRefs")
+            if not isinstance(refs, list) or not refs:
+                raise ValueError("invalid_answer")
+            for ref in refs:
+                if not isinstance(ref, dict) or type(ref.get("page")) is not int:
+                    raise ValueError("invalid_answer")
+                if self._paid_images.setdefault(ref["page"], ref) != ref:
+                    raise ValueError("stale_source")
+        self.vision_index = index_digest
+
+    def _check_vision_images(self, image_refs):
+        # The word index excludes rendered bytes. Check each paid page before
+        # a changed render can cause a budget split or mint a new replay key.
+        for ref in image_refs:
+            saved = self._paid_images.get(ref.page)
+            if saved is not None and canonical(saved) != canonical(asdict(ref)):
+                raise ValueError("stale_source")
+
+    def _vision_budget(self, chat, stage, system, user, schema, max_tokens, image_refs):
+        role = ROLE.get(stage, "fields")
+        spec = self.reasoning_target if role == "reasoning" else self.fields_target
+        counted, context, reserve = validate_call_budget(
+            self.budgets[role], system, user, schema, min(max_tokens, spec["maxTokens"]), None, chat,
+        )
+        counted += vision_image_reserve(image_refs)
+        if counted + reserve > context:
+            raise ValueError("context_exceeded")
+        return {"source": "desktop-vision-v1", "indexDigest": self.vision_index,
+                "counted": counted, "context": context, "reserve": reserve}
+
+    def _vision_window_key(self, stage, window_id, schema, policy):
+        # A change in the other role must not invalidate this role's answer.
+        window = super()._vision_window_key(stage, window_id, schema, policy)
+        return digest([self.bindings[ROLE.get(stage, "fields")], window])
+
+    def vision_fits_budget(self, chat, *, stage, system, user, schema, max_tokens, image_refs,
+                           window_id=None, reply_policy=None):
+        self._check_vision_images(image_refs)
+        if self._vision_window_key(stage, window_id, schema, reply_policy) in self._vision_windows:
+            return True  # Never split a paid window on a new budget. Check the exact request on replay.
+        if stage == "extract" and not reply_policy and self._has_saved_subwindow(image_refs):
+            return False
+        try:
+            self._vision_budget(chat, stage, system, user, schema, max_tokens, image_refs)
+        except ValueError:
+            return False
+        return True
+
+    def _vision_feedback(self, stage, request, budget):
+        if not self.guidance:
+            return [], []
+        if stage == "verification":
+            return [], [{"id": item["id"], "reason": "stage"} for item in self.guidance]
+        counter = self.budgets["fields"]
+        images = vision_image_reserve(request["imageRefs"])
+        system, user, schema = request["system"], request["user"], request["schema"]
+        examples, omissions = self._feedback(
+            self.guidance, system, user, schema, budget["reserve"] + images, counter,
+        )
+        if examples:
+            request["system"] = system + self._guidance(examples)
+            budget["counted"] = counter.request_tokens(request["system"], user, schema) + images
+        # Match the writer's compact correction audit. The original source context
+        # travels only in the prompt, never in the checkpoint or the unit cache.
+        compact = [{k: ex[k] for k in ("id", "fieldId", "meaning", "value", "grounded") if k in ex}
+                   for ex in examples]
+        return compact, omissions
+
+    def _vision_input_count(self, reply, key, request, base_digest, budget):
+        """Check the original reservation without consulting today's corrections."""
+        if not isinstance(reply, dict) or reply.get("stage") != request["stage"]:
+            raise ValueError("invalid_answer")
+        audit = reply.get("request")
+        if not isinstance(audit, dict) or not isinstance(audit.get("budget"), dict):
+            raise ValueError("invalid_answer")
+        examples, omissions = audit.get("examples"), audit.get("omissions")
+        if not isinstance(examples, list) or not isinstance(omissions, list):
+            raise ValueError("invalid_answer")
+        prompt = reply.get("promptDigest")
+        counted = audit["budget"].get("counted")
+        if type(counted) is not int or not isinstance(prompt, str) or len(prompt) != 64:
+            raise ValueError("invalid_answer")
+        if examples:
+            if (request["stage"] == "vision:verification"
+                    or not budget["counted"] <= counted <= budget["context"] - budget["reserve"]):
+                raise ValueError("invalid_answer")
+        elif prompt != base_digest or counted != budget["counted"]:
+            raise ValueError("invalid_answer")
+        expected = {"examples": examples, "omissions": omissions, "budget": {**budget, "counted": counted},
+                    "imageRefs": request["imageRefs"]}
+        # During this attempt bind the answer to the prompt we actually sent.
+        # On resume the writer has already verified the full checkpoint digest.
+        # Old unguided windows have no extra digest and still match exactly.
+        capture = digest([key, prompt, expected]) if examples or omissions else None
+        if (canonical(audit) != canonical(expected) or reply.get("captureDigest") != capture
+                or self.unit_cache.get(key, capture) != capture):
+            raise ValueError("invalid_answer")
+        return counted
+
+    def complete_vision(self, chat, *, stage, window_id, pages, image_refs, system, user, schema, max_tokens,
+                        reply_policy=None):
+        """Replay a verified window or hand its images to the writer for this call only."""
+        from kei_exp.kie.extract.captured_provider import render_vision_images
+        from kei_exp.kie.vision.reply import checkpoint_text
+
+        if (not self.vision or self.lease.pdf is None or self.vision_index is None
+                or stage not in ("extract", "continue", "verification")):
+            raise ValueError("unsupported_reader")
+        if not image_refs or tuple(ref.page for ref in image_refs) != pages:
+            raise ValueError("stale_source")
+        self._check_vision_images(image_refs)
+        role = ROLE.get(stage, "fields")
+        split_on_length = stage == "extract" and len(pages) > 1 and not (reply_policy or {}).get("synthesis")
+        refs = [asdict(ref) for ref in image_refs]
+        budget = self._vision_budget(chat, stage, system, user, schema, max_tokens, refs)
+        request = {
+            "stage": "vision:" + stage, "system": system, "user": user, "schema": schema,
+            "max_tokens": budget["reserve"], "imageRefs": refs,
+        }
+        # Identify the window before amending its prompt. Start page and the
+        # project's current corrections cannot invalidate a paid answer.
+        base_digest = digest(request)
+        logical = self._vision_window_key(stage, window_id, schema, reply_policy)
+        budget["windowDigest"] = logical
+        key = digest([logical, pages, base_digest, budget, reply_policy])
+        if self._vision_windows.get(logical, key) != key:
+            raise ValueError("stale_source")
+        reply = self.answered.get(key)
+        if reply is None:
+            # One request may contain several records. A selected reread bypasses
+            # every earlier window on that cut, including split continuations.
+            reply = self.post_adoption_answers.get(key)
+            if reply is None and not self._reprocess_ids:
+                reply = self.prior_answers.get(key)
+        if reply is not None:
+            counted = self._vision_input_count(reply, key, request, base_digest, budget)
+            used, sent = reply.get("inputTokens"), reply.get("outputTokens")
+            if (type(used) is not int or type(sent) is not int or not 1 <= used <= counted
+                    or not 0 <= sent <= budget["reserve"]):
+                raise ValueError("invalid_budget")
+            finish, text = reply.get("finish"), reply.get("text")
+            if finish not in (None, "length") or not isinstance(text, str):
+                raise ValueError("invalid_answer")
+            if finish == "length" and len(pages) > 1 and not split_on_length:
+                raise ValueError("invalid_answer")
+            text = checkpoint_text(text, finish, stage, schema, len(pages), reply_policy)
+            if text is None:
+                raise ValueError("invalid_answer")
+            return {"rawText": text, "calls": [{"stage": stage, "finish": finish or "stop",
+                                                "input_tokens": used, "output_tokens": sent}]}
+
+        examples, omissions = self._vision_feedback(stage, request, budget)
+        audit = {"examples": examples, "omissions": omissions, "budget": budget, "imageRefs": refs}
+        prompt_digest = digest(request) if examples else base_digest
+        capture = digest([key, prompt_digest, audit]) if examples or omissions else None
+        self.unit_cache[key] = capture
+        rendered = render_vision_images(refs, self.lease.pdf)
+        self.pending[key] = {
+            **request, "key": key, "role": role,
+            "promptDigest": prompt_digest, "budget": budget,
+            "guidanceExamples": examples, "guidanceOmissions": omissions,
+            **({"splitOnLength": True} if split_on_length else {}),
+            **({"captureDigest": capture} if capture else {}),
+            "images": [{"mimeType": mime, "base64": b64encode(data).decode("ascii")} for mime, data in rendered],
+        }
+        raise NeedsCall()
+
     def complete(self, chat, *, stage, record, system, user, schema, max_tokens=None, counter=None,
                  minimum_reply_tokens=None, unit=None, page=None, source_only=False):
+        if self.vision:
+            raise ValueError("unsupported_reader")
         if stage not in ROLE:
             raise ValueError(f"stage {stage!r} has no role")
         stage_role = ROLE[stage]
@@ -1394,6 +1604,22 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
     if native is not None and (type(native) is not int or native != 1 or not _nuextract(fields_spec)):
         raise ValueError("unsupported_reader")
     effective_options = dict(inputs["options"])
+    vision = effective_options.get("reader") == PDF_READER
+    if vision != (inputs.get("replayKeyVersion") == 4):
+        raise ValueError("unsupported_reader")
+    if vision:
+        if _nuextract(fields_spec) or set(effective_options) != {"strategy", "reader"}:
+            raise ValueError("unsupported_reader")
+        if pdf is None:
+            pdf = directory / "input.pdf"
+        if pdf.is_symlink() or not pdf.is_file():
+            raise ValueError("stale_source")
+        with pdf.open("rb") as stream:
+            if file_digest(stream, "sha256").hexdigest() != inputs["sourceSha256"]:
+                raise ValueError("stale_source")
+    elif "reader" in effective_options or "vision" in effective_options or not (
+            "article" in effective_options or "unified" in effective_options):
+        raise ValueError("unsupported_reader")
     if "start_page" not in effective_options and inputs.get("startPage") is not None:
         start_page = inputs["startPage"]
         if type(start_page) is not int or start_page < 1:
@@ -1442,7 +1668,7 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
         answered,
         effective_options=effective_options,
         pdf=pdf,
-        passages=raw_evidence.passages,
+        passages=None if vision else raw_evidence.passages,
         place_cache=place_cache,
         adopted_snapshot=raw_adopted,
         reprocess_value_ids=raw_reprocess,
@@ -1451,50 +1677,44 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
         guidance=raw_guidance,
         unit_cache=unit_cache,
     )
-    if served:
+    if served and not vision:
         replay.budgets.update(served)
         replay.budget = replay.budgets["fields"]
         replay.tokenizer_pins = tokenizer_pins
-    evidence = replay.filter_evidence(raw_evidence)
-    fields_kind = OfflineNuExtract if native == 1 else Offline
-    fields_chat = fields_kind(url="", model=fields_spec["model"], max_tokens=fields_spec["maxTokens"])
-    if is_dual_target:
-        reasoning_chat = Offline(url="", model=reasoning_spec["model"], max_tokens=reasoning_spec["maxTokens"])
-        router = Router(fields_chat, reasoning_chat, runtime=replay)
-    else:
-        router = Router(fields_chat, fields_chat, runtime=replay)
-    request.options.article = admitted_article(
-        article, request.schema_.record_nodes, router.fields, router.reasoning,
-    )
+    # PDF windows use source positions. Only text readers mask prior passage ranges.
+    evidence = raw_evidence if vision else replay.filter_evidence(raw_evidence)
+    router = Router(replay.fields_chat, replay.reasoning_chat, runtime=replay)
+    if not vision:
+        request.options.article = admitted_article(
+            article, request.schema_.record_nodes, router.fields, router.reasoning,
+        )
     counters = dict(replay.budgets)
     conc = _effective_concurrency(inputs, article_concurrency)
     # With a durable runtime, chunks collects independent Article windows through
     # NeedsCall. Only the worker sends requests. Keep Catalog planning unchanged.
     chunks = conc if article is not None else 1
     with tokens.without_compiled_reuse():
-        if not evidence.passages and replay.historical.get("snapshot"):
+        result = None
+        if not vision and not evidence.passages and replay.historical.get("snapshot"):
             outstanding_doc, _ = retained.document_inputs(router, request.schema_)
             if not outstanding_doc.document_nodes and not retained.has_outstanding_filename_nodes(
                 router, request.schema_, evidence.source_name,
             ):
                 result = {"records": [], "completeness": {"processing": True}}
-            else:
-                try:
-                    result = dispatch(None, evidence, request, router, counter=counters, chunks=chunks)
-                except NeedsCall:
-                    if not replay.pending:
-                        raise ValueError("missing_call") from None
-                    result = None
-        else:
+        if result is None:
             try:
-                result = dispatch(None, evidence, request, router, counter=counters, chunks=chunks)
+                if vision:
+                    result = dispatch(directory, evidence, request, router, counter=counters, pdf_path=pdf)
+                else:
+                    result = dispatch(None, evidence, request, router, counter=counters, chunks=chunks)
             except NeedsCall:
                 if not replay.pending:
                     raise ValueError("missing_call") from None
-                result = None
     if replay.rejected and (not replay.rejected.issubset(fresh) or len(replay.rejected) == len(fresh)):
         raise ValueError("invalid_answer")
     unrecovered = []
+    # PDF windows validate cuts before checkpointing. Every accepted split or
+    # continuation is replayable even if a subsequent provider request fails.
     if result is not None and not retained.processing_complete(result) and replay.truncated:
         seen_counts: dict[tuple, int] = {}
         for _, sig in replay.truncated:

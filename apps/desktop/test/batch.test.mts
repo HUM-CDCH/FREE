@@ -101,7 +101,7 @@ async function setupWorkspace(
   return { ...f, lib, conns, reviews, engine, ws, target, call, parseCalls }
 }
 
-test('new batches refuse stale saved settings before dispatch, including on an explicit fresh run', async t => {
+test('new batches reject text reader requests and ignore saved text defaults even on a fresh run', async t => {
   let dispatched = 0
   const ctx = await setupWorkspace(t, { runJob() { dispatched++ } })
   const { id: projectId } = await ctx.call('createProject', { name: 'Method check' })
@@ -111,11 +111,11 @@ test('new batches refuse stale saved settings before dispatch, including on an e
     projectId, schemaRevisionId, strategy: 'ARTICLE', target: ctx.target,
     sourceDocumentIds: [source.documentId], expectedSourceRevisionIds: [source.id], trial: true,
   }
-  const stale = activeMethod(null, { article: { ...REFERENCE_ARTICLE, grounding_overflow: null } }, 'ARTICLE')
+  const stale = { models: null, settings: { article: REFERENCE_ARTICLE } }
   for (const force of [false, true]) {
     const expectedCredentialGenerations = { [ctx.target.id]: ctx.conns.credentialGeneration(ctx.target.id) + 1 }
     await assert.rejects(ctx.call('openBatchExtraction', { ...input, force, expectedCredentialGenerations }), /connection_changed/)
-    await assert.rejects(ctx.call('openBatchExtraction', { ...input, force, method: stale }), /method_changed/)
+    await assert.rejects(ctx.call('openBatchExtraction', { ...input, force, method: stale }), /selection_invalid/)
   }
   assert.equal(ctx.q.db.prepare('SELECT count(*) n FROM batch_extraction').get()?.n, 0)
   assert.equal(dispatched, 0)
@@ -128,8 +128,10 @@ test('new batches refuse stale saved settings before dispatch, including on an e
     .run(JSON.stringify(stale.settings))
   const prior = await ctx.call('openBatchExtraction', { ...input, method: current, startPage: 1 })
   assert.equal(prior.disposition, 'replayed')
-  await assert.rejects(ctx.call('openBatchExtraction', { ...input, method: current, startPage: 1, force: true }), /method_changed/)
-  assert.equal(dispatched, 1)
+  const fresh = await ctx.call('openBatchExtraction', { ...input, method: current, startPage: 1, force: true })
+  await ctx.engine.idle()
+  assert.equal(fresh.disposition, 'created')
+  assert.equal(dispatched, 2)
 })
 
 test('Catalog calculations are rejected on save and admission but a historical template can be repaired', async t => {

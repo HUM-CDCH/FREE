@@ -143,7 +143,13 @@ async function setupWorkspace(t: Parameters<Parameters<typeof test>[1]>[0], opts
       selectionId: selId,
       target,
       model: target.model,
-      options: { strategy: strategy.toLowerCase(), ...(params.startPage ? { start_page: params.startPage } : {}) },
+      options: {
+        strategy: strategy.toLowerCase(),
+        ...(strategy === 'ARTICLE'
+          ? { article: { reading: 'source_spans', document_overflow: 'batches', batches_version: 2 } }
+          : { unified: { defaults: 12, entry_version: 13, document_links: 'lexical' } }),
+        ...(params.startPage ? { start_page: params.startPage } : {}),
+      },
       strategy,
       mode: 'single',
       ...(params.startPage ? { startPage: params.startPage } : {}),
@@ -235,6 +241,36 @@ test('a later cell edit on an intermediate snapshot does not unreview the live r
   assert.equal(state.projects[0].summary.reviewedSourceDocumentCount, 1)
   assert.deepEqual((await ws.call('listProjectExtractions', { projectId })).latestExtractions[0].review,
     { snapshotVersion: 2, feedbackVersion: 1 })
+})
+
+test('a PDF correction requires both a saved occurrence and a real box on its pinned page', async t => {
+  const { ws, schemaInit, admitAndPublish } = await setupWorkspace(t)
+  const path = ['records', 0, 'title']
+  const anchorId = 'b_p1_1000_2000_9000_3200'
+  const outside = `${anchorId}_1000_4000_40000_5200`
+  // Inject inconsistent stored metadata below the worker validator to exercise the writer independently.
+  const { jobId: id } = admitAndPublish({
+    schemaRevisionId: schemaInit.id, def: articleDef, final: true,
+    values: [{
+      id: 'value', path, recordId: 'rec-0', fieldId: titleField.id, node: titleField,
+      modelValue: 'Flora', processing: 'saved', grounding: 'grounded', lineage: [],
+      evidence: [
+        { anchorId, occurrenceIds: [`${anchorId}_1`], producer: {
+          kind: 'box', page: 1, path, text: 'Flora', source: 'pdf', support: 'literal', boxes_pt: [[10, 20, 90, 32]],
+        } },
+        { anchorId: outside, occurrenceIds: [`${outside}_0`, `${outside}_1`], producer: {
+          kind: 'box', page: 1, path, text: 'Flora', source: 'pdf', support: 'literal', boxes_pt: [[10, 20, 90, 32], [10, 40, 400, 52]],
+        } },
+      ],
+    }],
+  })
+  for (const [anchor, index] of [[anchorId, 0], [anchorId, 1], [outside, 0]] as const) {
+    await assert.rejects(() => ws.call('durableSaveCorrection', {
+      id, valueId: 'value', snapshotVersion: 1, expectedRevision: 0, action: 'EDITED', value: 'Flora revised',
+      evidence: [{ anchorId: anchor, occurrenceIds: [`${anchor}_${index}`] }],
+    }), /invalid_request/)
+  }
+  assert.equal((await ws.call('durableRead', { id })).feedbackVersion, 0)
 })
 
 test('an optional review assessment stays pinned and never changes the decision revision', async t => {
@@ -1294,7 +1330,8 @@ test('real parsedDocument IPC (by sourceRevisionId & extractionId), allowIncompl
     startPage: 2,
   })) as string[]
   const catJobId = admittedIds[0]!
-  assert.equal(q.get(catJobId).inputs.replayKeyVersion, 3)
+  assert.equal(q.get(catJobId).inputs.replayKeyVersion, 4)
+  assert.deepEqual(q.get(catJobId).inputs.options, { strategy: 'catalog', reader: 'vision-v1' })
   assert.equal(q.get(catJobId).inputs.startPage, 2)
   // Wait for Engine pump to claim catJobId into 'running' state.
   for (let i = 0; i < 40 && q.get(catJobId).state !== 'running'; i++) {

@@ -152,8 +152,9 @@ export function anchorText(document: ParsedDocument, anchor: ParsedEvidenceAncho
   return block && 'text' in block ? block.text : block?.kind === 'list' ? block.items.join('\n') : undefined
 }
 
-/** Producer source segments name their physical page as p{page}_s{n}. */
+/** Producer source segments name their physical page as p{page}_s{n}, or p{page} for direct box/page links. */
 export function segmentPage(segment: unknown): number | null {
-  const page = typeof segment === 'string' ? /^p(\d+)_s\d+$/.exec(segment)?.[1] : undefined
+  if (typeof segment !== 'string') return null
+  const page = /^p(\d+)_s\d+$/.exec(segment)?.[1] ?? /^p([1-9]\d*)$/.exec(segment)?.[1]
   return page === undefined ? null : Number(page)
 }

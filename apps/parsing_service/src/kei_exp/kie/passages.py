@@ -1,13 +1,7 @@
-"""A finished parse run's canonical result as extraction sees it: passages in reading order, named by identity. It
-imports no extraction module.
+"""Immutable source metadata and canonical passages for pinned historical text readers.
 
-Extraction never reparses the PDF. It reads `result/result.json` and the page files through
-`pagefile.load_result`, which proves they belong together, and projects every readable segment into a `Passage`
-named `p{page}_s{index}`: the physical PDF page and the segment's position in that page file's `segments` list.
-The one exception is a value mark (ADR 0031, `kie/extract/value_mark.py`): the linker reads the run's own `input.pdf`
-to place, inside a passage's box, a printing these passages already located, and for nothing else.
-That name is the evidence identity every extracted value points at; it holds for the generation it was read from
-and means nothing outside it. FREE derives its anchor ids from the same pair.
+Current PDF extraction verifies source identity without loading any passage. Existing segments
+retain their original page-file order and names for review, export and historical replay.
 """
 from __future__ import annotations
 
@@ -70,6 +64,7 @@ class Evidence:
     masked_ranges: tuple[tuple[str, int, int, int, int], ...] = ()
     # Original unmasked eligible passages before historical primary masking (empty when unfiltered).
     canonical_passages: tuple[Passage, ...] = ()
+    pdf_sha256: str | None = None
 
     def by_id(self, passage_id: str) -> Passage:
         for passage in self.passages:
@@ -107,8 +102,10 @@ def project(run_dir: Path, loaded: LoadedResult) -> Evidence:
     """Project one verified generation into extraction passages without reopening its page files."""
     passages: list[Passage] = []
     withheld: list[Passage] = []
-    text_layer = loaded.manifest.recipe.get("transcriber") in ("native", "hybrid")
+    transcriber = loaded.manifest.recipe.get("transcriber")
+    sources = loaded.manifest.effective.get("word_sources", []) if transcriber == "page_index" else []
     for number in sorted(loaded.pages):
+        text_layer = transcriber in ("native", "hybrid") or (0 < number <= len(sources) and sources[number - 1] == "pdf")
         page = loaded.pages[number]
         crops = _placement(page, page_path(run_dir / "result", number))
         for index, segment in enumerate(page.segments):

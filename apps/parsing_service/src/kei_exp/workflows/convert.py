@@ -1,8 +1,8 @@
 """kei `convert`: a staged PDF into a run's canonical result (spec, *kei worker*).
 
-Three checkpointed steps: resolve_models (the admitted Ingestion Model Choice or kei's default, once, so a recovered
-attempt keeps it), prepare_run (the run directory, the verified source, params.json, the page limit) and convert_run
-(resolve native vs OCR, adopt another run's result of the same recipe or probe the OCR server and convert). The
+New ordinary PDFs pin the page index. Advanced and historical conversions checkpoint resolve_models first.
+Both paths checkpoint prepare_run (the run directory, verified source, params.json and page limit) and convert_run
+(adopt another run's result of the same recipe or convert). The
 result is published by rename inside the conversion; a re-executed convert_run publishes a new generation over it,
 and its output names the one it published. No worker output.md: the manifest and page files are the product; the
 standalone CLI keeps its Markdown.
@@ -20,9 +20,7 @@ from pydantic import ValidationError
 
 from kei_exp import reuse, runs, runtime
 from kei_exp.failures import STEP_RETRY, KeiFailure, TransientBackendError
-from kei_exp.kie import runner
 from kei_exp.kie.ingest_model import IngestConfig
-from kei_exp.kie.stages.ocr import check_ingest, check_knobs
 from kei_exp.models import DEFAULT_OCR_MODEL, MODELS
 from kei_exp.pagefile import read_manifest
 from kei_exp.pages import PdfPages
@@ -70,21 +68,26 @@ def prepare_run(workflow_id: str, request: dict, models: dict) -> dict:
             with PdfPages(target) as pages:
                 count = pages.count
         except Exception as error:  # pdfium raises its own error types
-            raise KeiFailure("source_unreadable", f"not a readable PDF: {error}") from error
+            raise KeiFailure("source_unreadable", f"Cannot read PDF ({type(error).__name__})") from None
         if count > MAX_PAGES:
             raise KeiFailure("too_many_pages", f"the PDF has {count} pages, more than this service's limit of {MAX_PAGES}")
-        try:
-            check_ingest(request["page_source"], request["ingest"])
-            check_knobs(RunParams(pdf=target, model=models["model"], url=VLLM_URL, cut=request["cut"],
-                                  layout_model=models["layout_model"], stream=False,
-                                  page_source=request["page_source"]))
-        except ValueError as error:
-            raise KeiFailure("invalid_request", str(error)) from error
-        record = MODELS[models["model"]]
+        if models.get("transcriber") == "page_index":
+            settings = models
+        else:
+            from kei_exp.kie.stages.ocr import check_ingest, check_knobs
+
+            try:
+                check_ingest(request["page_source"], request["ingest"])
+                check_knobs(RunParams(pdf=target, model=models["model"], url=VLLM_URL, cut=request["cut"],
+                                      layout_model=models["layout_model"], stream=False,
+                                      page_source=request["page_source"]))
+            except ValueError as error:
+                raise KeiFailure("invalid_request", str(error)) from error
+            record = MODELS[models["model"]]
+            settings = {**models, "transcriber": record.kind, "repo": record.repo, "url": VLLM_URL}
         params = {"id": run_id, "workflow_id": workflow_id, "created": runs.now(),
                   "source_name": request["source_name"], "page_count": count, "source_sha256": digest,
-                  "transcriber": record.kind, "model": models["model"], "repo": record.repo, "url": VLLM_URL,
-                  "cut": request["cut"], "crop_dpi": 250, "layout_model": models["layout_model"],
+                  **settings, "cut": request["cut"], "crop_dpi": 250,
                   "page_source": request["page_source"], "ingest": request["ingest"], "max_image_size": None,
                   "max_output_tokens": None, "stream": False, "pages": None, "debug": request["debug"]}
         runs.write_json(staging / "params.json", params)
@@ -146,6 +149,21 @@ def convert_run(workflow_id: str, params: dict) -> dict:
     check = CancelCheck(workflow_id)
     check(force=True)  # before anything reads the PDF
     directory = runs.RUNS / params["id"]
+    if params.get("transcriber") == "page_index":
+        from kei_exp.kie.vision.projection import convert_pdf
+
+        convert_pdf(directory, params, check)
+    else:
+        _convert_advanced(directory, params, check)
+    manifest = read_manifest(directory / "result")
+    return ConvertOk(ok=True, run_id=params["id"], generation=manifest.generation, page_count=manifest.page_count,
+                     source_sha256=manifest.recipe["source_sha256"],
+                     page_source=manifest.recipe["page_source"]).model_dump()
+
+
+def _convert_advanced(directory: Path, params: dict, check: CancelCheck) -> None:
+    from kei_exp.kie import runner
+
     execution = runs.execution_for(directory, params)
     check(force=True)  # resolution read the text layer; what follows publishes a result
 
@@ -172,10 +190,14 @@ def convert_run(workflow_id: str, params: dict) -> dict:
             fingerprint, directory / "result", source_sha256=params["source_sha256"], source_name=params["source_name"],
             page_count=params["page_count"], pages=pages, own=directory)}
     runner.convert(execution, emit=check.sink(_log), before_ocr=before_ocr, **reusing)
-    manifest = read_manifest(directory / "result")
-    return ConvertOk(ok=True, run_id=params["id"], generation=manifest.generation, page_count=manifest.page_count,
-                     source_sha256=manifest.recipe["source_sha256"],
-                     page_source=manifest.recipe["page_source"]).model_dump()
+
+
+def _conversion_models(request: ConvertInput) -> dict:
+    # Patch before resolve_models so even a recovery with only that first step saved keeps its old choice.
+    if (request.page_source == "pdf" and request.ingest is None and request.cut == "auto" and not request.debug
+            and request.model is None and request.layout_model is None and DBOS.patch("pdf-page-index-v1")):
+        return {"transcriber": "page_index", "model": None, "layout_model": None}
+    return resolve_models(request.model, request.layout_model)
 
 
 @DBOS.workflow(name="convert", max_recovery_attempts=config.MAX_RECOVERY_ATTEMPTS,
@@ -188,7 +210,7 @@ def convert_workflow(request: dict) -> dict:
     workflow_id = DBOS.workflow_id
 
     def steps() -> dict:
-        models = resolve_models(parsed.model, parsed.layout_model)
+        models = _conversion_models(parsed)
         params = prepare_run(workflow_id, parsed.model_dump(), models)
         return convert_run(workflow_id, params)
     return settled(steps, default="conversion_failed")

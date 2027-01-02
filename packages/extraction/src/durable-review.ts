@@ -2,7 +2,7 @@
 import type { z } from 'zod'
 import type { durableCellApprovalSchema, durableCorrectionSchema, DurableValue, ResultPath } from './durable-contract.js'
 import { adaptedCorrection, correctionValueFits, fieldMeaning, modelDigest, resolvedValue, stableJson } from './durable-feedback.js'
-import { plainEvidenceLink, unifiedEvidenceLink } from './kei-evidence.js'
+import { boxEvidenceLink, plainEvidenceLink, unifiedEvidenceLink } from './kei-evidence.js'
 import type { SchemaNode } from './schema.js'
 import { cellNode, tableCellReview, type CellEdit } from './table-cell-review.js'
 import { isRetiredNativePlaceholder } from './value-disagreement.js'
@@ -152,6 +152,7 @@ export function feedbackCompatibility(fields?: readonly SchemaNode[]) {
 }
 
 export function projectEvidenceLink(producer: DurableValue['evidence'][number]['producer'], anchorId: string) {
+  if ('kind' in producer) return boxEvidenceLink(producer, anchorId)
   return 'support' in producer ? unifiedEvidenceLink(producer, anchorId) : plainEvidenceLink(producer, anchorId)
 }
 

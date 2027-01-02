@@ -1,11 +1,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { createRequire, registerHooks } from 'node:module'
 import * as React from 'react'
 import type { DurablePage } from 'extraction/durable-types'
-import type { ParsedDocument } from 'extraction/parsed-document'
+import { evidenceAnchorIdOf } from 'extraction/kei-evidence'
+import type { ParsedDocument, ParsedEvidenceAnchor } from 'extraction/parsed-document'
 import type { SchemaNode } from 'extraction/schema'
+import { evidenceLinkForBasis } from '../../studio/shared/compareValueHelpers.ts'
 import type { DocumentHistory as DocumentHistoryPayload, ValueHistory as ValueHistoryPayload } from '../../studio/shared/documentHistory.contract'
 import type { SchemaRevision, SchemaRevisionSummary } from '../../studio/shared/schemaRevision.contract'
 import { createSelectionChannel } from '../../studio/src/selectionChannel'
@@ -19,6 +22,14 @@ import type { DurableState } from '../../studio/src/durableExtractionApi'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 import type { CompareEvidenceDispatchDeps, CompareSourceState } from '../ui/App.tsx'
 import type { DisplayedCutInfo, ReviewFlushHandle } from '../ui/Review.tsx'
+import { Connections } from '../src/connections.ts'
+import { Engine } from '../src/engine.ts'
+import { validator } from '../src/evidence.ts'
+import { render } from '../src/export.ts'
+import { fingerprint } from '../src/queue.ts'
+import { Reviews } from '../src/reviews.ts'
+import { Workspace } from '../src/workspace.ts'
+import { definition, fixture } from './archive.mts'
 
 // tsx uses classic JSX when transpiling Studio primitives outside Vite's react-jsx pipeline.
 ;(globalThis as { React?: typeof React }).React = React
@@ -780,6 +791,196 @@ test('Review (Studio DurableResults host): flush guard, secret rejection, admiss
     setDefaultDurableApiForbidden(false)
     env.cleanup()
   }
+})
+
+test('Desktop saves the selected PDF box from its own Snapshot value and Compare follows it across source revisions', async t => {
+  const { q, lib, root, file } = fixture(t)
+  const projectId = lib.create('Box review').id
+  const source = await lib.importPDF(projectId, file)
+  const fields = [titleNode, { id: 'f-note', name: 'note', type: 'string' as const }]
+  const schemaId = lib.saveSchema(projectId, { ...definition, schemaNodes: fields }).id
+  const recordId = fingerprint(['record', source.id, 'document'])
+  const valueId = fingerprint([recordId, titleNode.id])
+  const engine = new Engine(q, lib, async (job, pinned) => {
+    const check = validator(pinned, q)
+    for (const version of [1, 2]) {
+      const final = version === 2
+      const record: Record<string, string> = { title: 'Alpine Flora', note: 'Second edition' }
+      const values = fields.map(node => {
+        const path = ['records', 0, node.name]
+        const modelValue = record[node.name]
+        const top = version * 100 + (node.id === titleNode.id ? 0 : 50)
+        const producer = {
+          kind: 'box' as const, page: 2, path, text: modelValue, support: 'literal', source: 'pdf',
+          boxes_pt: [[10, top, 90, top + 12], [10, top + 15, 60, top + 27]] as [number, number, number, number][],
+        }
+        const anchorId = evidenceAnchorIdOf(producer)
+        const occurrenceIds = producer.boxes_pt.map((_, i) => `${anchorId}_${i}`)
+        return {
+          id: fingerprint([recordId, node.id]), recordId, fieldId: node.id, node, path, modelValue,
+          selectionId: job.inputs.selectionId, schemaRevisionId: schemaId, processing: 'saved', grounding: 'grounded',
+          evidence: [{ anchorId, occurrenceIds, producer }], lineage: [],
+        }
+      })
+      const packet = { answers: {}, snapshot: {
+        records: [record], recordScopes: { 0: 'document' }, values,
+        coverage: { recordScope: 'document', sourceGeneration: pinned.generation, processingComplete: final, incompletePages: [] },
+      } }
+      check(job, packet)
+      q.publish(q.get(job.id), version, packet, final)
+    }
+    return { finished: Promise.resolve(), control() {} }
+  })
+  const ws = new Workspace(q, lib, new Connections(q, root), engine, new Reviews(q), async () => {}, render, async () => ({ ready: true }))
+  const [{ id }] = engine.admit({
+    request: randomUUID(), mode: 'single', projectId, sourceIds: [source.id], schemaId,
+    target: { ...makeJob().inputs.target, id: randomUUID() },
+  })
+  await engine.idle()
+  const api = createDesktopDurableApi((method, params) => ws.call(method, params))
+  const original = await api.readSource(id)
+  const first = await api.readValues(id, { snapshotVersion: 1 })
+  const latest = await api.readValues(id, {})
+  const [{ anchorId, occurrenceIds }] = latest.values[0].evidence
+  const selected = { anchorId, occurrenceIds: [occurrenceIds[1]] }
+  assert.equal(latest.snapshotVersion, 2)
+  const sourceAnchors = structuredClone(original.document.evidence_index.anchors)
+  assert.ok(sourceAnchors.length > 0)
+  assert.ok(!sourceAnchors.some(anchor => anchor.anchor_id === anchorId))
+  const edit = { id, valueId, snapshotVersion: 2, expectedRevision: 0, action: 'EDITED', value: 'Flora' }
+  for (const invalid of [
+    first.values[0].evidence[0], latest.values[1].evidence[0],
+    { anchorId, occurrenceIds: [occurrenceIds[1], `${anchorId}_2`] },
+    { anchorId, occurrenceIds: [occurrenceIds[1], occurrenceIds[1]] },
+    { anchorId, occurrenceIds: latest.values[1].evidence[0].occurrenceIds },
+    { anchorId: 'p2', occurrenceIds: ['p2_0'] },
+  ]) {
+    await assert.rejects(() => ws.call('durableSaveCorrection', {
+      ...edit, evidence: [{ anchorId: invalid.anchorId, occurrenceIds: invalid.occurrenceIds }],
+    }), /invalid_request/)
+  }
+  assert.equal((await api.readHead(id)).feedbackVersion, 0)
+
+  type SelectEvidence = NonNullable<React.ComponentProps<typeof ExtractionCompareView>['onSelectEvidence']>
+  const requests: Parameters<SelectEvidence>[] = []
+  const env = setupJsdom()
+  const { createRoot } = await import('react-dom/client')
+  const view = createRoot(env.container)
+  try {
+    const job = (await ws.call('state', { projectId })).jobs.find(job => job.id === id)
+    await React.act(async () => {
+      view.render(React.createElement(DurableApiProvider, { api }, React.createElement(Review, {
+        job, projectId, parsedDocument: original.document, selection: createSelectionChannel(),
+      })))
+    })
+    const click = async (button: HTMLElement | null | undefined) => {
+      assert.ok(button)
+      await React.act(async () => { button.click() })
+    }
+    const button = (text: string) => [...env.container.querySelectorAll('button')].find(b => b.textContent?.trim() === text)
+    await click(env.container.querySelector(`button[data-review-value="${valueId}"]`))
+    await click(button('Edit'))
+    const input = env.container.querySelector('input[type="text"], textarea')
+    const picker = env.container.querySelector('details select') as HTMLSelectElement
+    assert.ok(input && picker)
+    await React.act(async () => {
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')!.set!.call(input, edit.value)
+      input.dispatchEvent(new env.win.Event('input', { bubbles: true }))
+      picker.value = JSON.stringify([anchorId, occurrenceIds[1]])
+      assert.ok(picker.value)
+      picker.dispatchEvent(new env.win.Event('change', { bubbles: true }))
+    })
+    await click(button('Save edit'))
+    await React.act(async () => {
+      view.render(React.createElement(DurableApiProvider, { api }, React.createElement(ExtractionCompareView, {
+        projectContextId: projectId, sourceDocumentId: source.documentId, sourceDocumentName: source.name,
+        extractionSchemaId: job.extractionSchemaId, shownExtractionId: id,
+        request: {
+          mode: 'runs', basis: 'reviewed', baselineExtractionId: id, targetExtractionId: id,
+          baselineCut: { snapshotVersion: 1, feedbackVersion: 0 }, targetCut: { snapshotVersion: 2, feedbackVersion: 1 },
+        },
+        onSelectEvidence: (...args) => { requests.push(args) },
+      })))
+    })
+    await click(env.container.querySelector('button[aria-label="Highlight title evidence in document"]'))
+  } finally {
+    await React.act(async () => { view.unmount() })
+    env.cleanup()
+  }
+
+  const reviewed = (await api.readValues(id, {})).values[0]
+  assert.deepEqual(reviewed.correction?.decision.evidence, [selected])
+  assert.equal(reviewed.correction?.decision.value, edit.value)
+  const [feedback] = await ws.call('durableFeedback', { projectId })
+  assert.deepEqual(JSON.parse(feedback.candidate.sourceContext).source.excerpts, [{ ...selected, text: 'Alpine Flora' }])
+  const [request] = requests
+  assert.equal(request[0], anchorId)
+  assert.deepEqual(request[1], selected.occurrenceIds)
+  const link = request[2]!
+  const model = evidenceLinkForBasis(reviewed, 'model')!
+  const exported = await ws.call('export', { id, snapshotVersion: 2, feedbackVersion: 1, format: 'json', filename: 'review.json' })
+  assert.equal(JSON.parse(Buffer.from(exported, 'base64').toString('utf8')).records[0].title, edit.value)
+  let current = source
+  let displayed = original
+  let cached: CompareSourceState | null = null
+  let reads = 0
+  const jumps: Array<{ anchor: ParsedEvidenceAnchor; revision?: string | null }> = []
+  const deps: CompareEvidenceDispatchDeps = {
+    getCurrentDocumentId: () => current.documentId, getCurrentSourceId: () => current.id,
+    getCurrentSource: () => displayed, getInspectedSourceId: () => current.id,
+    getJobSourceRevisionId: job => q.get(job).inputs.sourceRevisionId,
+    getCachedCompareSource: () => cached, setCompareSource: value => { cached = value },
+    onJump: (anchor, _link, revision) => jumps.push({ anchor, revision }),
+    readPinnedSource: (job, signal) => { reads++; return api.readSource(job, signal) },
+    abortRef: { current: null },
+  }
+  const jump = () => dispatchCompareEvidence(deps, ...request)
+  dispatchCompareEvidence(deps, anchorId, [occurrenceIds[0]], link)
+  dispatchCompareEvidence(deps, anchorId, [occurrenceIds[0], 'unknown'], model)
+  dispatchCompareEvidence(deps, anchorId, undefined, { ...model, page: 1 })
+  dispatchCompareEvidence(deps, anchorId, undefined, { ...model, valueBoxes: [...model.valueBoxes!].reverse() })
+  dispatchCompareEvidence(deps, anchorId, undefined, latest.values[1].links[0])
+  assert.equal(jumps.length, 0)
+  jump()
+  assert.equal(reads, 0)
+  assert.equal(jumps.length, 1)
+  // A reprocess can finish while the same Compare button is still visible.
+  current = await lib.reprocess(source.id, false)
+  displayed = await api.readSource(current.id)
+  jump()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(cached?.sourceRevisionId, source.id)
+  jump()
+  assert.equal(reads, 1)
+  assert.equal(jumps.length, 3)
+  for (const { anchor, revision } of jumps) {
+    assert.equal(revision, source.id)
+    assert.equal(anchor.preprocess_id, original.document.preprocessing.preprocess_id)
+    assert.deepEqual(anchor.producer_observations.map(o => [o.occurrence_id, o.page_number, o.bbox]),
+      [[occurrenceIds[1], 2, { x0: 10, y0: 215, x1: 60, y1: 227 }]])
+  }
+  dispatchCompareEvidence(deps, anchorId, undefined, model, { extractionId: id, currentSource: false })
+  assert.deepEqual(jumps.at(-1)?.anchor.producer_observations.map(o => o.occurrence_id), occurrenceIds)
+  assert.deepEqual(original.document.evidence_index.anchors, sourceAnchors)
+
+  const earlier = first.values[0].evidence[0]
+  const pinned = { anchorId: earlier.anchorId, occurrenceIds: [earlier.occurrenceIds[1]] }
+  await ws.call('durableSaveCorrection', { ...edit, snapshotVersion: 1, expectedRevision: 1, evidence: [pinned] })
+  const saved = await api.readValues(id, { snapshotVersion: 1, feedbackVersion: 2 })
+  assert.deepEqual(saved.values[0].correction?.decision.evidence, [pinned])
+  const carried = (await api.readValues(id, { snapshotVersion: 2, feedbackVersion: 2 })).values[0]
+  assert.deepEqual(carried.links, latest.values[0].links)
+  assert.deepEqual(evidenceLinkForBasis(carried, 'model'), model)
+  const restored = evidenceLinkForBasis(carried, 'reviewed')
+  assert.deepEqual(restored, evidenceLinkForBasis(saved.values[0], 'reviewed'))
+  const before = jumps.length
+  dispatchCompareEvidence(deps, earlier.anchorId, undefined, restored!, { extractionId: id, currentSource: false })
+  assert.equal(jumps.length, before + 1)
+  assert.equal(jumps.at(-1)?.revision, source.id)
+  assert.deepEqual(jumps.at(-1)?.anchor.producer_observations.map(o => [o.occurrence_id, o.page_number, o.bbox]),
+    [[earlier.occurrenceIds[1], 2, { x0: 10, y0: 115, x1: 60, y1: 127 }]])
+  const carriedExport = await ws.call('export', { id, snapshotVersion: 2, feedbackVersion: 2, format: 'json', filename: 'review.json' })
+  assert.equal(JSON.parse(Buffer.from(carriedExport, 'base64').toString('utf8')).records[0].title, edit.value)
 })
 
 test('DocumentHistory, ValueHistory, and ExtractionCompareView run end-to-end over desktopDurableApi with native saveExport and zero fetch', async () => {

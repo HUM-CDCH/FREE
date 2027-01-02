@@ -42,7 +42,8 @@ import {
 
 const temporaryDirectories = []
 
-it('enables the owned OCR model only with Docker GPU access', () => {
+it('enables the owned OCR model only with Docker GPU access', (t) => {
+  const log = t.mock.method(console, 'log', () => {})
   const profile = deriveDevProfile(parseDevOptions([]), {})
   assert.equal(developmentComposeEnvironment(profile, {}, 'test-secret').FREE_GPU, 'auto')
   assert.deepEqual(parsingGpuComposeArguments({ FREE_GPU: 'off' }, () => {
@@ -63,6 +64,7 @@ it('enables the owned OCR model only with Docker GPU access', () => {
   assert.ok(args.indexOf('compose.gpu.yaml') < args.indexOf('up'))
   for (const result of [{ status: 1 }, { status: null, error: new Error('timeout') }, { status: 0, stdout: '' }]) {
     assert.deepEqual(parsingGpuComposeArguments({}, () => result), [])
+    assert.match(log.mock.calls.at(-1).arguments[0], /PDFium and local RapidOCR when enabled/)
     assert.throws(() => parsingGpuComposeArguments({ FREE_GPU: 'required' }, () => result), /GPU access was required/)
   }
 })

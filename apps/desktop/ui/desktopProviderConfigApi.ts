@@ -1,5 +1,6 @@
 import { decodeExtractionRouteKey } from '../../studio/shared/modelTargetKey.ts'
 import * as React from 'react'
+import { supportsDesktopArticlePins } from '../src/article-pins.ts'
 import type { ExtractionSettings } from 'extraction/extraction-method'
 import { isCliProvider, supportsReasoning } from '../../studio/shared/providerCatalog.ts'
 import type { ExtractionModelListing } from '../../studio/shared/extraction.contract'
@@ -20,7 +21,6 @@ import {
   type ProviderConfigLoadResult,
 } from '../../studio/src/providerConfigApi'
 import { Button, Pill } from '../../studio/src/ui'
-import { supportsDesktopArticlePins } from '../src/article-pins.ts'
 import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
 import type { OcrModel } from '../src/models.ts'
 import {
@@ -451,14 +451,13 @@ export function createDesktopProviderConfigApi(
       baseUrlIssue: desktopBaseUrlIssue,
       normalizeBaseUrl: normalizeDesktopBaseUrl,
       serverManagesAddressKeyRemoval: true,
-      articleIssue: desktopArticleIssue,
       shouldAutoProbe: (connection, context) =>
         shouldAutoProbeDesktopConnection(connection, savedBaseUrls, context),
       localIngestion: true,
       ingestionSourceCopy:
         'Choose the local OCR engine and layout detector on this device. Applies to new imports and reprocessing.',
       extractionModelCopy: {
-        source: 'Choose models from your configured connections for field values and reasoning.',
+        source: 'Choose models that accept PDF page images for extraction.',
         group: 'Configured extraction models',
         empty: 'No extraction model is configured yet. Add a connection in the Connections tab first.',
         hint: 'Field values and reasoning can run on separate models, or reasoning can follow field values.',

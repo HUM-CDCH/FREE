@@ -89,6 +89,8 @@ def _text(span, passages):
 
 
 def _premise(link, passages):
+    if link.get("kind") == "box" or "segment" not in link:
+        return None
     passage = passages.get(link["segment"])
     if passage is None:
         return None

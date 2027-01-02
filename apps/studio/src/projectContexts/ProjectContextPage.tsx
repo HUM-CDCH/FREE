@@ -70,7 +70,7 @@ export default function ProjectContextPage({
   onOpenSourceDocument,
 }: ProjectContextPageProps) {
   const tab = resource.tab
-  // The saved advanced settings a Batch Extraction pins: the spreadsheet
+  // The saved extraction settings a Batch Extraction pins: the spreadsheet
   // suggestion's "Confirm schema" runs an Article batch, and admission refuses
   // a start whose method is stale.
   const {

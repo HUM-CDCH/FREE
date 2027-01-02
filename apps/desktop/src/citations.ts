@@ -7,7 +7,7 @@ type Excerpt = { before: string; after: string }
 export type DisplayValue = DurableValue & { excerpt?: Excerpt }
 type Citation = { area?: boolean; excerpt?: Excerpt; kind: 'exact' | 'indirect' | 'none'; page?: number; boxes?: number[][]; text?: string }
 
-// Match the native reader's _date_printings. Never infer the month from a numeric short date.
+// Match extract.locate.date_printings. Never infer the month from a numeric short date.
 function datePrintings(iso: string) {
   if (!/^\d{4}-\d\d-\d\d$/.test(iso) || iso.startsWith('0000')) return
   const date = new Date(iso)
@@ -49,6 +49,13 @@ export function evidence(value: DisplayValue, path: ResultPath): Citation[] {
   const at = scalar(value, path)
   if (at !== undefined) for (const { producer: link } of value.evidence) {
     if (path.length !== link.path.length || path.some((part, i) => part !== link.path[i])) continue
+    if ('kind' in link) {
+      const hasBoxes = Boolean(link.boxes_pt?.length)
+      const kind = link.support === 'literal' && hasBoxes && printed(at, link.text) && at.policy !== 'derived'
+        ? 'exact' : 'indirect'
+      results.push({ kind, page: link.page, boxes: link.boxes_pt ?? [], ...(link.text ? { text: link.text } : {}) })
+      continue
+    }
     const location = 'spans' in link ? link : link.location
     const kind = link.verbatim && (!('support' in link) || link.support === 'literal') &&
       location && printed(at, location.raw) && at.policy !== 'derived' ? 'exact' : 'indirect'

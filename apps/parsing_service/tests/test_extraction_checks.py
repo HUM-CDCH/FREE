@@ -17,7 +17,7 @@ def run_dir(tmp_path, monkeypatch):
 
 
 def article_request() -> extraction.ExtractRequest:
-    return extraction.ExtractRequest.model_validate({"schema": {"recordDescription":"A site", "schemaNodes":[{"id":"s","name":"site_name","type":"string"}]}, "options": {"strategy": "article"}})
+    return extraction.ExtractRequest.model_validate({"schema": {"recordDescription":"A site", "schemaNodes":[{"id":"s","name":"site_name","type":"string"}]}, "options": extraction.historical_options("article")})
 
 
 def article_answer(system, user, schema):

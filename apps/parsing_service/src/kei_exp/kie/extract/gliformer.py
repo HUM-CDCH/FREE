@@ -15,6 +15,7 @@ from kei_exp.kie.extract.discovery import plan, ranges_json
 from kei_exp.kie.extract.durable import digest
 from kei_exp.kie.extract.schema import Schema, notes
 from kei_exp.kie.extract.windows import Unit
+from kei_exp.provider_http import post, require_success
 
 MODEL = "knowledgator/gliformer-large-v1"
 PROTOCOL = 1
@@ -55,8 +56,8 @@ class GLiFormerFields:
     def info(self) -> dict:
         if self.pinned_info is not None:
             return self.pinned_info
-        response = requests.get(f"{self.url.rstrip('/')}/info", timeout=10)
-        response.raise_for_status()
+        response = requests.get(f"{self.url.rstrip('/')}/info", timeout=10, allow_redirects=False)
+        require_success(response)
         body = response.json()
         if body.get("protocol") != PROTOCOL or body.get("model") != self.model:
             raise ValueError("GLiFormer service protocol or model does not match the configured backend")
@@ -66,9 +67,9 @@ class GLiFormerFields:
         return NativeCounter(self, self.info())
 
     def structure(self, text: str, schema: dict, identity: dict) -> dict:
-        response = requests.post(f"{self.url.rstrip('/')}/structure", timeout=self.timeout,
+        response = post(f"{self.url.rstrip('/')}/structure", timeout=self.timeout,
                                  json={"text": text, "schema": schema, "identity": identity})
-        response.raise_for_status()
+        require_success(response)
         body = response.json()
         if body.get("identity") != identity:
             raise ValueError("GLiFormer identity changed during extraction")
@@ -92,9 +93,9 @@ class NativeCounter:
     def request_tokens(self, system: str, user: str, schema: dict | None = None) -> int:
         if system or schema is None:
             raise ValueError("GLiFormer counts native text and schema, not chat prompts")
-        response = requests.post(f"{self.backend.url.rstrip('/')}/tokenize", timeout=60,
+        response = post(f"{self.backend.url.rstrip('/')}/tokenize", timeout=60,
                                  json={"text": user, "schema": schema, "identity": self.info["identity"]})
-        response.raise_for_status()
+        require_success(response)
         body = response.json()
         if body.get("identity") != self.info["identity"] or type(body.get("count")) is not int or body["count"] < 0:
             raise ValueError("GLiFormer returned a foreign or invalid token count")

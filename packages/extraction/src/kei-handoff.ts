@@ -159,8 +159,10 @@ export function createKeiHandoff(
     throw new Error('FREE_PARSING_OCR_PARALLEL must be an integer from 1 to 64.')
   const windowMs = options.pollWindowMs ?? 30_000
   const intervalMs = options.pollIntervalMs ?? 2_000
-  // A poll measures elapsed time. The child deadline and updatedAt are Unix timestamps.
-  const now = options.now ?? (() => performance.now())
+  // A wall-clock correction must not shorten or extend the polling window.
+  // Stored DBOS deadlines use absolute epoch timestamps.
+  const elapsed = options.now ?? (() => performance.now())
+  const epoch = options.now ?? Date.now
   const status = async (workflowId: string, loadOutput: boolean) =>
     (await client.listWorkflows({ workflowIDs: [workflowId], loadInput: false, loadOutput }))[0]
   return {
@@ -184,7 +186,7 @@ export function createKeiHandoff(
       )
     },
     async poll(workflowId, signal) {
-      const deadline = now() + windowMs
+      const deadline = elapsed() + windowMs
       for (;;) {
         signal?.throwIfAborted()
         const current = await status(workflowId, true)
@@ -194,9 +196,9 @@ export function createKeiHandoff(
           return {
             state: current.status as 'ERROR' | 'CANCELLED' | 'MAX_RECOVERY_ATTEMPTS_EXCEEDED',
             // kei stamps a deadline cancel with the database clock (M0R 4); a live parent reads it right after.
-            deadlinePassed: current.deadlineEpochMS !== undefined && (current.updatedAt ?? options.now?.() ?? Date.now()) >= current.deadlineEpochMS,
+            deadlinePassed: current.deadlineEpochMS !== undefined && (current.updatedAt ?? epoch()) >= current.deadlineEpochMS,
           }
-        const remaining = deadline - now()
+        const remaining = deadline - elapsed()
         if (remaining <= 0) return { state: 'live' }
         await delay(Math.min(intervalMs, remaining), undefined, { signal })
       }

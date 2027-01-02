@@ -5,34 +5,21 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from collections import OrderedDict
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
 from kei_exp import files
-from kei_exp.kie.extract import desktop_tesseract, scan_mark
-from kei_exp.kie.extract.scan_mark import GROW_PX, PAD_PX, MARGIN_PX, Scan, Word
+from kei_exp.kie import local_ocr
+from kei_exp.kie.extract import scan_mark
+from kei_exp.kie.extract.scan_mark import GROW_PX, PAD_PX, Scan, Word
 from kei_exp.kie.extract.value_mark import SCALE, place_links
 from kei_exp.kie.passages import Passage
 from kei_exp.pagefile import PageTable, TableCell
-from tests.test_value_mark import block, located, write_pdf
-
-
-def _tsv_output(rows: list[tuple[str, int, int, int, int, tuple[int, int, int, int]]]) -> bytes:
-    """Build synthetic Tesseract TSV bytes from `(text, wx0, wy0, wx1, wy1, line_id)` in crop coords (pre-PAD_PX)."""
-    header = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext"
-    lines = [header]
-    for idx, (text, wx0, wy0, wx1, wy1, line_id) in enumerate(rows, 1):
-        p, b, par, ln = line_id
-        left = wx0 + PAD_PX
-        top = wy0 + PAD_PX
-        width = wx1 - wx0
-        height = wy1 - wy0
-        lines.append(f"5\t{p}\t{b}\t{par}\t{ln}\t{idx}\t{left}\t{top}\t{width}\t{height}\t95\t{text}")
-    return ("\n".join(lines) + "\n").encode("utf-8")
+from tests.test_value_mark import located, write_pdf
 
 
 def test_kei_no_dotenv_skips_dotenv_while_keeping_service_scan_mark_available(tmp_path, monkeypatch):
@@ -59,25 +46,9 @@ def test_kei_no_dotenv_skips_dotenv_while_keeping_service_scan_mark_available(tm
     files.load_dotenv()
     assert os.environ.get("PILOT_SECRET_MARKER") == "loaded_from_dotenv"
 
-    # 4) With KEI_NO_DOTENV="1" and FREE_DESKTOP unset, scan_mark.available() uses _service_available(),
-    #    NOT desktop_tesseract.installed()!
-    monkeypatch.delenv("FREE_DESKTOP", raising=False)
+    # Disabling dotenv discovery leaves service OCR enabled.
     monkeypatch.setenv("KEI_NO_DOTENV", "1")
-    scan_mark._service_available.cache_clear()
-    monkeypatch.setattr(
-        desktop_tesseract,
-        "installed",
-        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Desktop mode must not be used")),
-    )
-    monkeypatch.setattr(
-        scan_mark.subprocess,
-        "run",
-        lambda *a, **kw: SimpleNamespace(stdout="eng\ndan\ndeu\nfra\n", returncode=0),
-    )
-    try:
-        assert scan_mark.available() is True
-    finally:
-        scan_mark._service_available.cache_clear()
+    assert scan_mark.available() and not scan_mark.available(desktop=True)
 
 
 @pytest.mark.parametrize("module_name", ["infer_pilot", "infer_base"])
@@ -103,45 +74,56 @@ def test_scan_mark_read_drops_outside_and_clamps_pad_px_overshoot_while_preservi
     width, height = 220, 60
     crop = np.full((height, width), 255, dtype=np.uint8)
 
-    tsv = _tsv_output([
-        # Wholly outside left / top / right / bottom -> all must be discarded
-        ("LEFT_OUT", -30, 10, 0, 30, (1, 1, 1, 1)),
-        ("TOP_OUT", 20, -20, 50, 0, (1, 1, 1, 1)),
-        ("RIGHT_OUT", 220, 10, 250, 30, (1, 1, 1, 1)),
-        ("BOT_OUT", 20, 60, 50, 80, (1, 1, 1, 1)),
-        # Partially extending into PAD_PX on left/bottom -> clamped to [0, width] x [0, height]
-        ("opening", -4, 15, 55, 35, (1, 1, 1, 1)),
-        # Clean interior word
-        ("amber", 70, 15, 120, 35, (1, 1, 1, 1)),
-        # Partially extending into PAD_PX on right -> clamped to [0, width] x [0, height]
-        ("closing", 140, 15, 224, 35, (1, 1, 1, 1)),
-    ])
-    monkeypatch.setattr(
-        scan_mark.subprocess,
-        "run",
-        lambda *a, **kw: SimpleNamespace(returncode=0, stdout=tsv, stderr=b""),
-    )
+    def padded(text, x0, y0, x1, y1):
+        return Word(text, (x0 + PAD_PX, y0 + PAD_PX, x1 + PAD_PX, y1 + PAD_PX), (0,))
+
+    reading = [
+        padded("LEFT_OUT", -30, 10, 0, 30),
+        padded("TOP_OUT", 20, -20, 50, 0),
+        padded("RIGHT_OUT", 220, 10, 250, 30),
+        padded("BOT_OUT", 20, 60, 50, 80),
+        padded("opening", -4, -2, 55, 35),
+        padded("amber", 70, 15, 120, 35),
+        padded("closing", 140, 15, 224, 62),
+    ]
+    monkeypatch.setattr(local_ocr, "read_words", lambda *args, **kwargs: reading)
 
     words = scan_mark.read(crop)
     assert words is not None
     assert [w.text for w in words] == ["opening", "amber", "closing"]
-    assert words[0].box == (0, 15, 55, 35)
+    assert words[0].box == (0, 0, 55, 35)
     assert words[1].box == (70, 15, 120, 35)
-    assert words[2].box == (140, 15, 220, 35)
+    assert words[2].box == (140, 15, 220, 60)
 
-    # Scan does NOT fail the entire block with "word outside the crop"; interior "amber" places cleanly!
+    # Clipping an edge word still permits a clean interior match.
     scan_obj = Scan("opening amber closing", words, (width, height))
     assert scan_obj.refusal is None
     assert scan_obj.place([(8, 13)]) == [(70 - GROW_PX, 15 - GROW_PX, 120 + GROW_PX, 35 + GROW_PX)]
 
-    # Edge-clamped words STILL trigger per-value "at the crop's edge" refusal in Scan.place!
+    # The grown boxes of the clipped words would cross the crop edge.
     assert scan_obj.place([(0, 7)]) == "at the crop's edge"
     assert scan_obj.place([(14, 21)]) == "at the crop's edge"
 
-    # Direct Scan() calls still preserve Scan._disorder ("word outside the crop")
+    # Unclipped input remains invalid for direct callers of Scan.
     direct_out = Scan("amber", [Word("amber", (-1, 15, 50, 35), (1, 1, 1, 1))], (width, height))
     assert direct_out.place([(0, 5)]) == "word outside the crop"
     assert scan_mark.MARGIN_PX == 6
+
+
+@pytest.mark.parametrize("height,width", [(225, 2455), (2549, 310), (225, 2550), (2550, 2550)])
+def test_long_crops_trim_only_the_border_and_keep_original_coordinates(height, width, monkeypatch):
+    crop = np.full((height, width), 237, dtype=np.uint8)
+    crop[30:70, 50:120] = 0
+
+    def recognize(padded, **kwargs):
+        assert max(padded.shape) <= local_ocr.MAX_EDGE
+        y, x = np.where(padded == 0)
+        assert len(x) == 40 * 70
+        return [Word("4250", (min(x), min(y), max(x) + 1, max(y) + 1), (0,))]
+
+    monkeypatch.setattr(local_ocr, "read_words", recognize)
+    assert scan_mark.read(crop) == [Word("4250", (50, 30, 120, 70), (0,))]
+    assert scan_mark.read(np.zeros((225, local_ocr.MAX_EDGE + 1), dtype=np.uint8)) == []
 
 
 def test_value_mark_place_links_allows_coarse_ocr_table_while_refusing_native_and_celled_tables(
@@ -158,11 +140,9 @@ def test_value_mark_place_links_allows_coarse_ocr_table_while_refusing_native_an
     pdf = write_pdf(tmp_path / "scan.pdf", [[]], scan=np.array(page_img))
 
     monkeypatch.setattr(scan_mark, "available", lambda: True)
-    with scan_mark._LOCK:
-        scan_mark._READINGS.clear()
+    monkeypatch.setattr(scan_mark, "_READINGS", OrderedDict())
 
     def fake_read(crop, *, desktop=False, seconds=scan_mark.SECONDS):
-        h, w = crop.shape
         # Place three well-separated words cleanly inside the crop (clear of edge + GROW_PX)
         return [
             Word("Item", (20, 20, 80, 45), (1, 1, 1, 1)),

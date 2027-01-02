@@ -4,7 +4,7 @@ import '@testing-library/jest-dom/vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { createRef, type RefObject } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { METHOD_MESSAGES, REFERENCE_ARTICLE } from 'extraction/extraction-method'
+import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import {
   DEPLOYMENT_CONNECTION_IDS,
   type DeploymentModels,
@@ -15,6 +15,7 @@ import {
 } from '../../shared/modelConfig.contract'
 import type { ExtractionModelListing } from '../../shared/extraction.contract'
 import { ResearcherSessionContext } from '../auth/sessionContext'
+import { RoutePicker } from './ChoicePickers'
 import ProviderConfigPage from './ProviderConfigPage'
 
 const OLLAMA_ID = '11111111-1111-4111-8111-111111111111'
@@ -66,7 +67,7 @@ const openai: ModelConnection = { id: OPENAI_ID, name: 'Research OpenAI', provid
 const labVllm: ModelConnection = { id: VLLM_ID, name: 'Lab vLLM', provider: 'vllm', baseUrl: LAB_VLLM_BASE, hasKey: false }
 
 const extractionListing: ExtractionModelListing = {
-  defaults: { fields: 'nuextract', reasoning: 'instruct' },
+  defaults: { fields: 'instruct', reasoning: 'instruct' },
   models: [
     { key: 'instruct', repo: QWEN, roles: ['fields', 'reasoning'], reachable: true, serving: true },
     { key: 'nuextract', repo: NUEXTRACT, roles: ['fields'], reachable: true, serving: true },
@@ -192,11 +193,6 @@ async function renderPage(initialFocusRef?: RefObject<HTMLButtonElement | null>)
 
 /** Waits past an edit's 500 ms probe debounce with room for a loaded test run. */
 const DEBOUNCED = { timeout: 3_000 }
-function selectView(label: string, title: string) {
-  const selector = screen.getByRole('combobox', { name: label })
-  const option = within(selector).getByRole('option', { name: title }) as HTMLOptionElement
-  fireEvent.change(selector, { target: { value: option.value } })
-}
 const step = (title: string) => screen.getByRole('region', { name: title })
 const apply = () => fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
 
@@ -238,6 +234,26 @@ afterEach(() => {
 })
 
 describe('ProviderConfigPage', () => {
+  it('blocks template and text-only models in PDF routes, including a manually typed template ID', async () => {
+    const onChange = vi.fn()
+    const result = {
+      status: 'connected' as const, message: 'Connected.', checkedAt: '2026-09-26T00:00:00.000Z',
+      catalog: [{ id: NUEXTRACT, label: NUEXTRACT }, { id: 'plain', label: 'plain', images: false }],
+    }
+    render(<RoutePicker ariaLabel="Field values" requiresImages route={null} unset="Choose"
+      routable={[labVllm]} probes={{ [labVllm.id]: { phase: 'done', result } }} onChange={onChange} />)
+    const options = await pickerGroup('Field values', labVllm.name)
+    expect(options.getByRole('option', { name: /NuExtract/ })).toHaveAttribute('aria-disabled', 'true')
+    expect(options.getByRole('option', { name: /plain/ })).toHaveAttribute('aria-disabled', 'true')
+    const search = screen.getByRole('combobox', { name: 'Search Field values' })
+    fireEvent.change(search, { target: { value: 'NuExtract-test' } })
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(onChange).not.toHaveBeenCalled()
+    fireEvent.change(search, { target: { value: 'vision-test' } })
+    fireEvent.click(screen.getByRole('option', { name: 'Use vision-test' }))
+    expect(onChange).toHaveBeenCalledWith({ connectionId: labVllm.id, modelId: 'vision-test' })
+  })
+
   it('shows every deployment model in a plain list without model pages', async () => {
     const ids = Array.from({ length: 8 }, (_, index) => `codex-model-${index}`)
     studio(config(), { deployment, probe: () => jsonResponse({ checkedAt: '2026-10-20T00:00:00Z', status: 'connected',
@@ -248,16 +264,32 @@ describe('ProviderConfigPage', () => {
     expect(details.queryByRole('combobox', { name: 'Connection models page' })).not.toBeInTheDocument()
   })
 
-  it('saves independently selected Codex models for both extraction roles', async () => {
-    const server = studio(config(), { extraction: () => jsonResponse({ defaults: { fields: 'instruct', reasoning: 'instruct' },
-      models: ['gpt-6.1-sol', 'gpt-6-luna'].map(repo => ({ key: `codex:${repo}`, repo, roles: ['fields', 'reasoning'], reachable: true, serving: true })) }) })
+  it('shows the PDF instruction model even when the text fields default is NuExtract', async () => {
+    const server = studio(config(), { extraction: () => jsonResponse({
+      defaults: { fields: 'nuextract', reasoning: 'instruct' },
+      models: [
+        { key: 'instruct', repo: 'custom-image-model', roles: ['fields', 'reasoning'], reachable: true, serving: true },
+        { key: 'nuextract', repo: NUEXTRACT, roles: ['fields'], reachable: true, serving: true },
+        { key: 'other', repo: 'text-only-server', images: false, roles: ['fields', 'reasoning'], reachable: true, serving: true },
+        { key: 'codex:cli-vision', repo: 'cli-vision', roles: ['fields', 'reasoning'], reachable: true, serving: true },
+      ],
+    }) })
     await renderPage()
+    await waitFor(() => expect(step('Extracting data')).toHaveTextContent('custom-image-model reads field values from PDF pages.'))
     fireEvent.click(within(step('Extracting data')).getByRole('button', { name: 'Change' }))
-    await choose('Field values', 'Extraction models this deployment runs', 'gpt-6.1-sol')
-    await choose('Reasoning', 'Extraction models this deployment runs', 'gpt-6-luna')
+    expect(screen.getByRole('button', { name: 'Field values' })).toHaveTextContent('Deployment default · custom-image-model')
+    const models = await pickerGroup('Field values', 'Extraction models this deployment runs')
+    expect(models.getByRole('option', { name: 'cli-vision' })).toBeInTheDocument()
+    expect(models.queryByText('text-only-server')).not.toBeInTheDocument()
+    expect(models.queryByRole('option', { name: NUEXTRACT })).not.toBeInTheDocument()
+    fireEvent.click(models.getByRole('option', { name: 'custom-image-model' }))
+    const checks = await pickerGroup('Reasoning', 'Extraction models this deployment runs')
+    expect(checks.queryByRole('option', { name: NUEXTRACT })).not.toBeInTheDocument()
+    expect(checks.queryByText('text-only-server')).not.toBeInTheDocument()
+    fireEvent.click(checks.getByRole('option', { name: 'cli-vision' }))
     apply()
     await waitFor(() => expect(server.puts()).toHaveLength(1))
-    expect(server.puts()[0].extractionModels).toEqual({ fields: 'codex:gpt-6.1-sol', reasoning: 'codex:gpt-6-luna' })
+    expect(server.puts()[0].extractionModels).toEqual({ fields: 'instruct', reasoning: 'codex:cli-vision' })
   })
 
   it('opens on Models with each step as one sentence at its defaults', async () => {
@@ -269,7 +301,7 @@ describe('ProviderConfigPage', () => {
     expect(screen.getByRole('tab', { name: 'Connections · 2' })).toHaveAttribute('aria-selected', 'false')
 
     await waitFor(() => expect(step('Reading documents')).toHaveTextContent(
-      'Scanned pages are read by datalab-to/surya-ocr-2, page regions found by Heron-101.',
+      'FREE uses words from the PDF and reads scanned pages with OCR when available.',
     ))
     expect(step('Reading documents')).toHaveTextContent(
       'Choose among the models this deployment runs. Applies to new uploads and reprocessing.',
@@ -279,9 +311,9 @@ describe('ProviderConfigPage', () => {
     )
     expect(step('Template & chat')).toHaveTextContent('Choose any model from your connections.')
     await waitFor(() => expect(step('Extracting data')).toHaveTextContent(
-      `${NUEXTRACT} reads field values, ${QWEN} reasons over the source.`,
+      `${QWEN} reads field values from PDF pages.`,
     ))
-    expect(step('Extracting data')).toHaveTextContent('Choose among the models this deployment runs.')
+    expect(step('Extracting data')).toHaveTextContent('Choose a model that can read PDF page images.')
     for (const title of ['Reading documents', 'Template & chat', 'Extracting data']) {
       expect(step(title)).toBeVisible()
       expect(within(step(title)).getByRole('button', { name: 'Change' })).toBeInTheDocument()
@@ -350,8 +382,7 @@ describe('ProviderConfigPage', () => {
 
     // Change opens a step at its defaults on its pickers, which show the deployment's defaults.
     fireEvent.click(within(step('Extracting data')).getByRole('button', { name: 'Change' }))
-    expect(within(step('Extracting data')).getByRole('button', { name: 'Field values' })).toHaveTextContent(`Deployment default · ${NUEXTRACT}`)
-    expect(within(step('Extracting data')).getByRole('button', { name: 'Reasoning' })).toHaveTextContent(`Deployment default · ${QWEN}`)
+    expect(within(step('Extracting data')).getByRole('button', { name: 'Field values' })).toHaveTextContent(`Deployment default · ${QWEN}`)
     expect(within(step('Extracting data')).getByRole('button', { name: 'Use defaults' })).toBeInTheDocument()
 
     apply()
@@ -362,21 +393,41 @@ describe('ProviderConfigPage', () => {
     expect(saved.ingestionModels).toEqual({})
   })
 
-  it('selects GLiFormer for fields only and keeps the reasoning default', async () => {
-    const repo = 'knowledgator/gliformer-large-v1'
-    const server = studio(config(), { extraction: () => jsonResponse({ ...extractionListing,
-      models: [...extractionListing.models, { key: 'gliformer', repo, roles: ['fields'], reachable: true, serving: true }],
-    }) })
+  it('retires text-only choices, preserves historical preferences and supports changing to an image model', async () => {
+    const extractionSettings = { article: REFERENCE_ARTICLE, catalog: { unified: { overlap: 0 } } }
+    const server = studio(config({ extractionSettings, extractionModels: { fields: 'nuextract', reasoning: 'gliformer' } }), {
+      extraction: () => jsonResponse({ ...extractionListing, models: [
+        ...extractionListing.models,
+        { key: 'gliformer', repo: 'knowledgator/gliformer-large-v1', roles: ['fields'], reachable: true, serving: true },
+      ] }),
+    })
     await renderPage()
-    fireEvent.click(within(step('Extracting data')).getByRole('button', { name: 'Change' }))
-    await choose('Field values', 'Extraction models this deployment runs', repo)
-    expect(screen.getByText(/GLiFormer reads the entries found in a document of many records/)).toBeInTheDocument()
-    const reasoning = await pickerGroup('Reasoning', 'Extraction models this deployment runs')
-    expect(reasoning.queryByRole('option', { name: repo })).not.toBeInTheDocument()
-    fireEvent.keyDown(screen.getByRole('listbox', { name: 'Reasoning' }), { key: 'Escape' })
+    expect(screen.queryByRole('tab', { name: 'Advanced' })).not.toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent('Choose a model that accepts images')
+    const models = await pickerGroup('Field values', 'Extraction models this deployment runs')
+    expect(models.queryByRole('option', { name: /gliformer/i })).not.toBeInTheDocument()
+    expect(models.getByRole('option', { name: /nuextract/i })).toHaveAttribute('aria-disabled', 'true')
+    fireEvent.click(await models.findByRole('option', { name: QWEN }))
+    expect(screen.getByRole('alert')).toHaveTextContent('Choose a model that accepts images')
+    expect(screen.getByRole('button', { name: 'Reasoning' })).toHaveTextContent('gliformer')
+    const checks = await pickerGroup('Reasoning', 'Extraction models this deployment runs')
+    fireEvent.click(await checks.findByRole('option', { name: QWEN }))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     apply()
     await waitFor(() => expect(server.puts()).toHaveLength(1))
-    expect(server.puts()[0].extractionModels).toEqual({ fields: 'gliformer' })
+    expect(server.puts()[0].extractionModels).toEqual({ fields: 'instruct', reasoning: 'instruct' })
+    expect(server.puts()[0].extractionSettings).toEqual(extractionSettings)
+  })
+
+  it('wraps keyboard navigation between the Models and Connections tabs', async () => {
+    studio(config())
+    await renderPage()
+    const models = screen.getByRole('tab', { name: 'Models' })
+    fireEvent.keyDown(models, { key: 'ArrowLeft' })
+    const connections = screen.getByRole('tab', { name: /^Connections/ })
+    expect(connections).toHaveFocus()
+    fireEvent.keyDown(connections, { key: 'ArrowRight' })
+    expect(models).toHaveFocus()
   })
 
   it('an unset Template Suggestion route follows the Assistant model, and Use a different model stores an explicit route even when it equals it', async () => {
@@ -498,12 +549,11 @@ describe('ProviderConfigPage', () => {
     await renderPage()
 
     expect(step('Reading documents')).toHaveTextContent(
-      "Scanned pages are read and their page regions found by the deployment's default models.",
+      'FREE uses words from the PDF and reads scanned pages with OCR when available.',
     )
     expect(step('Template & chat')).toHaveTextContent('No model is configured yet.')
     // A saved choice stays saved and shown, though nothing lists it.
     expect(within(step('Extracting data')).getByRole('button', { name: 'Field values' })).toHaveTextContent('instruct')
-    expect(within(step('Extracting data')).getByRole('button', { name: 'Reasoning' })).toHaveTextContent('Deployment default')
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
 
     fireEvent.click(within(step('Template & chat')).getByRole('button', { name: 'Change' }))
@@ -532,23 +582,23 @@ describe('ProviderConfigPage', () => {
 
     expect(screen.getByRole('tab', { name: 'Models' })).toHaveAttribute('aria-selected', 'true')
     expect(step('Reading documents')).toHaveTextContent(
-      "Scanned pages are read and their page regions found by the deployment's default models.",
+      'FREE uses words from the PDF and reads scanned pages with OCR when available.',
     )
     expect(step('Extracting data')).toHaveTextContent(
-      "The deployment's default models read field values and reason over the source.",
+      "The deployment's default model reads field values from PDF pages.",
     )
     expect(within(step('Template & chat')).getByRole('button', { name: 'Change' })).toBeEnabled()
 
     listIngestion(jsonResponse(ingestionListing))
     await waitFor(() => expect(step('Reading documents')).toHaveTextContent(
-      'Scanned pages are read by datalab-to/surya-ocr-2, page regions found by Heron-101.',
+      'FREE uses words from the PDF and reads scanned pages with OCR when available.',
     ))
     expect(step('Extracting data')).toHaveTextContent(
-      "The deployment's default models read field values and reason over the source.",
+      "The deployment's default model reads field values from PDF pages.",
     )
     listExtraction(jsonResponse(extractionListing))
     await waitFor(() => expect(step('Extracting data')).toHaveTextContent(
-      `${NUEXTRACT} reads field values, ${QWEN} reasons over the source.`,
+      `${QWEN} reads field values from PDF pages.`,
     ))
   })
 
@@ -1010,379 +1060,5 @@ describe('ProviderConfigPage', () => {
     expect(screen.getByRole('button', { name: 'Assistant model' })).toBeEnabled()
     expect(screen.getByRole('button', { name: 'Assistant model' })).toHaveTextContent('llama3.3 · Local Ollama')
     expect(server.puts()).toHaveLength(1)
-  })
-})
-
-const openAdvanced = () => fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }))
-/** Find the native controls by label, then keep role/name/accessibility checks within their small owner labels. */
-function settingsSelector(): HTMLSelectElement {
-  const article = screen.getByLabelText<HTMLInputElement>('One record per document', { selector: 'input' })
-  expect(within(article.parentElement!).getByRole('radio', { name: 'One record per document' })).toBe(article)
-  const name = article.checked ? 'One-record setting' : 'Many-records setting'
-  const selector = screen.getByLabelText<HTMLSelectElement>(name, { selector: 'select' })
-  expect(within(selector.parentElement!).getByRole('combobox', { name })).toBe(selector)
-  expect(selector).toBeVisible()
-  return selector
-}
-
-function setting(title: string) {
-  const selector = settingsSelector()
-  const option = within(selector).getAllByRole('option').find((option) => option.textContent === title || option.textContent?.endsWith(`: ${title}`)) as HTMLOptionElement
-  if (!option) throw new Error(`No setting named ${title}`)
-  fireEvent.change(selector, { target: { value: option.value } })
-}
-const openSection = (title: string) => {
-  const selector = settingsSelector()
-  const option = within(selector).getAllByRole('option').find((option) => option.textContent === title || option.textContent?.startsWith(`${title}: `)) as HTMLOptionElement
-  fireEvent.change(selector, { target: { value: option.value } })
-}
-const radio = (group: string, name: string) => {
-  setting(group)
-  return within(screen.getByRole('group', { name: group })).getByRole('radio', { name })
-}
-function startingPoint(title: string) {
-  selectView('Guide section', title)
-  return within(screen.getByRole('dialog', { name: 'How this works' })).getByRole('region', { name: title })
-}
-
-describe('Advanced', () => {
-  it('opens clean on Article with the reference summary: no save, no model call, omission kept', async () => {
-    const server = studio(config())
-    await renderPage()
-    openAdvanced()
-    expect(screen.getByRole('heading', { name: 'Advanced extraction' })).toBeInTheDocument()
-    expect(radio('Scope', 'Full source')).toBeChecked()
-    expect(screen.getByRole('button', { name: 'Use service defaults', pressed: true })).toBeInTheDocument()
-    openSection('Source context')
-    expect(radio('Scope', 'Full source')).toBeDisabled()
-    openSection('Technical details')  // the request admission sends: the service defaults, explicit
-    expect(screen.getByRole('option', { name: 'article.grounding_overflow' })).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('radio', { name: 'Many records per document' }))
-    expect(screen.getByText('Applies to new Extractions in your Projects.')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('tab', { name: 'Models' }))
-    openAdvanced()
-    expect(screen.getByText('Everything saved')).toBeInTheDocument()
-    expect(server.puts()).toEqual([])
-    expect(server.request.mock.calls.map(([url]) => String(url))).not.toContainEqual(expect.stringMatching(/extractions|generation|model_probe$/))
-  })
-
-  it('a model choice and a span setting survive tab switches; Discard restores both', async () => {
-    const server = studio(config({ extractionModels: { fields: 'nuextract' } }))
-    await renderPage()
-    fireEvent.click(within(step('Extracting data')).getByRole('button', { name: 'Use defaults' }))
-    openAdvanced()
-    fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
-    openSection('Evidence')
-    fireEvent.click(radio('Verification', 'Source spans'))
-    expect(screen.getAllByText('Changed').some((label) => !label.closest('[hidden]'))).toBe(true)
-    fireEvent.click(screen.getByRole('tab', { name: 'Models' }))
-    expect(within(step('Extracting data')).getByRole('button', { name: 'Change' })).toBeInTheDocument()
-    openAdvanced()
-    openSection('Evidence')
-    expect(radio('Verification', 'Source spans')).toBeChecked()
-    fireEvent.click(screen.getByRole('button', { name: 'Discard' }))
-    expect(screen.getByRole('button', { name: 'Use service defaults', pressed: true })).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('tab', { name: 'Models' }))
-    expect(within(step('Extracting data')).getByRole('button', { name: 'Use defaults' })).toBeInTheDocument()
-    expect(screen.getByText('Everything saved')).toBeInTheDocument()
-    expect(server.puts()).toEqual([])
-  })
-
-  it('Apply saves the whole draft; a failed Apply keeps the draft and the saved state', async () => {
-    let fail = true
-    const server = studio(config(), { put: () => (fail ? jsonResponse({ error: { code: 'persistence_unavailable', message: 'Unavailable.' } }, 503) : undefined) })
-    await renderPage()
-    openAdvanced()
-    fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
-    openSection('Evidence')
-    fireEvent.click(radio('Verification', 'Source spans'))
-    apply()
-    expect(await screen.findByRole('alert')).toHaveTextContent('persistence_unavailable')
-    expect(screen.getByText('Unsaved changes')).toBeInTheDocument()
-    expect(radio('Verification', 'Source spans')).toBeChecked()
-    expect(server.stored().extractionSettings).toEqual({})
-    fail = false
-    apply()
-    await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
-    expect(server.stored().extractionSettings).toEqual({ article: {
-      context: 'full', context_tokens: 12288, overlap_passages: 0, grounding: 'spans', grounding_overflow: 'windows',
-    } })
-  })
-
-  it('Bounded + overlap 1 → Full keeps overlap 1 visibly invalid and blocks Apply; Bounded again resolves it', async () => {
-    studio(config())
-    await renderPage()
-    openAdvanced()
-    fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
-    openSection('Source context')
-    expect(radio('Previous passages', '1')).toBeDisabled()
-    expect(screen.getAllByText(`(${METHOD_MESSAGES.bounded})`).length).toBeGreaterThan(0)
-    fireEvent.click(radio('Scope', 'Bounded source units'))
-    fireEvent.click(radio('Previous passages', '1'))
-    fireEvent.click(radio('Scope', 'Full source'))
-    expect(radio('Previous passages', '1')).toBeChecked()
-    expect(radio('Previous passages', '1')).toHaveAttribute('aria-invalid', 'true')
-    expect(screen.getByText(METHOD_MESSAGES.bounded, { selector: 'p' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Apply' })).toBeDisabled()
-    fireEvent.click(screen.getByRole('button', { name: '1 issue blocks Apply' }))
-    await waitFor(() => expect(radio('Previous passages', '1')).toHaveFocus())
-    fireEvent.click(radio('Scope', 'Bounded source units'))
-    expect(radio('Previous passages', '1')).toBeChecked()
-    expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled()
-  })
-
-  it('an invalid field remains available when moving between settings', async () => {
-    studio(config({ extractionSettings: { article: { ...REFERENCE_ARTICLE, grounding: 'spans', evidence_policy: 'schema' } } }))
-    await renderPage()
-    openAdvanced()
-    openSection('Evidence')
-    fireEvent.click(radio('Verification', 'Source labels'))
-    setting('Fields to verify')
-    expect(screen.getByText(METHOD_MESSAGES.schemaPolicy, { selector: 'p' })).toBeVisible()
-  })
-
-  it('numbers state their unit and minimum and are never clamped', async () => {
-    const server = studio(config())
-    await renderPage()
-    openAdvanced()
-    fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
-    openSection('Source context')
-    setting('Context ceiling')
-    const ceiling = screen.getByRole('textbox', { name: /Context ceiling/ })
-    expect(ceiling).toHaveAttribute('readonly')
-    expect(screen.getByText('Used with bounded source units')).toBeInTheDocument()
-    fireEvent.click(radio('Scope', 'Bounded source units'))
-    setting('Context ceiling')
-    for (const text of ['8191', '12288.5', 'twelve']) {
-      fireEvent.change(ceiling, { target: { value: text } })
-      expect(ceiling).toHaveValue(text)
-      expect(screen.getByText(METHOD_MESSAGES.contextTokens, { selector: 'p' })).toBeInTheDocument()
-      expect(screen.getByRole('button', { name: 'Apply' })).toBeDisabled()
-    }
-    fireEvent.change(ceiling, { target: { value: '8192' } })
-    apply()
-    await waitFor(() => expect(server.puts()).toHaveLength(1))
-    expect(server.puts()[0]!.extractionSettings.article?.context_tokens).toBe(8192)
-  })
-
-  it('with the unified Catalog, one group replaces Generic and Recipe; a cleared ceiling is Auto again', async () => {
-    const server = studio(config(), { deployment: { ...NO_DEPLOYMENT, } })
-    await renderPage()
-    openAdvanced()
-    fireEvent.click(screen.getByRole('radio', { name: 'Many records per document' }))
-    expect(screen.queryByText('Generic Catalog')).not.toBeInTheDocument()
-    expect(screen.queryByText('Recipe Catalog')).not.toBeInTheDocument()
-    expect(screen.getByText('Service defaults, version 12')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
-    setting('Input token ceiling')
-    const ceiling = screen.getByRole('textbox', { name: 'Input token ceiling' })
-    expect(ceiling).toHaveValue('')
-    expect(ceiling).toHaveAttribute('placeholder', 'Auto')
-    fireEvent.change(ceiling, { target: { value: '100' } })
-    expect(screen.getByText(METHOD_MESSAGES.inputTokens, { selector: 'p' })).toBeVisible()
-    // One control per view: from another view, the issue summary brings the ceiling back and focuses it.
-    setting('Heading context')
-    expect(screen.queryByRole('textbox', { name: 'Input token ceiling' })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: '1 issue blocks Apply' }))
-    await waitFor(() => expect(screen.getByRole('textbox', { name: 'Input token ceiling' })).toHaveFocus())
-    fireEvent.change(ceiling, { target: { value: '' } })
-    setting('Window overlap')
-    fireEvent.change(screen.getByRole('textbox', { name: 'Window overlap' }), { target: { value: '0' } })
-    setting('Heading excerpts measured')
-    fireEvent.change(screen.getByRole('textbox', { name: 'Heading excerpts measured' }), { target: { value: '0' } })
-    expect(screen.getByText(METHOD_MESSAGES.catalogCandidates, { selector: 'p' })).toBeVisible()
-    fireEvent.change(screen.getByRole('textbox', { name: 'Heading excerpts measured' }), { target: { value: '8' } })
-    setting('Heading context')
-    fireEvent.click(screen.getByRole('switch', { name: 'Heading context' }))
-    setting('Heading excerpts measured')
-    expect(screen.getByText('Heading context is off, so no excerpt is measured or shown.')).toBeVisible()
-    setting('Effective settings')
-    expect(screen.getByText(/Shared headings are checked separately/)).toBeInTheDocument()
-    expect(screen.getByText('Many records per document, defaults version 12 with custom settings')).toBeInTheDocument()
-    apply()
-    await waitFor(() => expect(server.puts()).toHaveLength(1))
-    expect(server.puts()[0]!.extractionSettings.catalog).toEqual({ unified: { overlap: 0, candidates: 8, headings: false } })
-  })
-
-  it('the issue summary opens Advanced from another tab on the issue\'s strategy and focuses its control', async () => {
-    studio(config())
-    await renderPage()
-    openAdvanced()
-    fireEvent.click(screen.getByRole('radio', { name: 'Many records per document' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
-    selectView('Many-records setting', 'Many records: Input token ceiling')
-    fireEvent.change(screen.getByRole('textbox', { name: 'Input token ceiling' }), { target: { value: '511' } })
-    fireEvent.click(screen.getByRole('tab', { name: 'Models' }))
-    fireEvent.click(screen.getByRole('button', { name: '1 issue blocks Apply' }))
-    await waitFor(() => expect(screen.getByRole('textbox', { name: 'Input token ceiling' })).toHaveFocus())
-    expect(screen.getByRole('radio', { name: 'Many records per document' })).toBeChecked()
-    expect(screen.getByRole('textbox', { name: 'Input token ceiling' })).toHaveValue('511')
-    expect(screen.getByRole('textbox', { name: 'Input token ceiling' })).toHaveAttribute('aria-invalid', 'true')
-    expect(screen.getByText(METHOD_MESSAGES.inputTokens, { selector: 'p' })).toBeVisible()
-  })
-
-  it('a Catalog shape issue does not hide an Article cross-field issue: both count, the Article section opens, no preview', async () => {
-    studio(config())
-    await renderPage()
-    openAdvanced()
-    fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
-    openSection('Source context')
-    fireEvent.click(radio('Scope', 'Bounded source units'))
-    fireEvent.click(radio('Previous passages', '1'))
-    fireEvent.click(radio('Scope', 'Full source'))
-    fireEvent.click(screen.getByRole('radio', { name: 'Many records per document' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
-    selectView('Many-records setting', 'Many records: Input token ceiling')
-    fireEvent.change(screen.getByRole('textbox', { name: 'Input token ceiling' }), { target: { value: '511' } })
-    fireEvent.click(screen.getByRole('button', { name: '2 issues block Apply' }))
-    await waitFor(() => expect(radio('Previous passages', '1')).toHaveFocus())
-    expect(screen.getByText(METHOD_MESSAGES.bounded, { selector: 'p' })).toBeVisible()
-    openSection('Technical details')
-    expect(screen.getByText('Fix the issues above to preview the request.')).toBeInTheDocument()
-    expect(screen.queryByText(/"strategy"/)).not.toBeInTheDocument()
-  })
-
-  it('Explain opens from a section while service defaults are in use, changes nothing, and Escape returns focus', async () => {
-    const server = studio(config())
-    await renderPage()
-    openAdvanced()
-    openSection('Evidence')
-    const trigger = screen.getByRole('button', { name: 'Explain Evidence' })
-    expect(trigger).toBeEnabled()
-    trigger.focus()
-    fireEvent.click(trigger)
-    const dialog = screen.getByRole('dialog', { name: 'Verification' })
-    selectView('Topic section', 'Example')
-    fireEvent.click(within(dialog).getByRole('radio', { name: 'Generated quotes' }))
-    selectView('Topics', 'Fields to verify')
-    fireEvent(dialog, new Event('cancel', { cancelable: true }))
-    await waitFor(() => expect(trigger).toHaveFocus())
-    expect(screen.getByRole('button', { name: 'Use service defaults', pressed: true })).toBeInTheDocument()
-    expect(screen.getByText('Everything saved')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('radio', { name: 'Many records per document' }))
-    selectView('Many-records setting', 'Many records: Heading context')
-    fireEvent.click(screen.getByRole('button', { name: 'Explain Many records per document' }))
-    expect(screen.getByRole('dialog', { name: 'Many records per document' })).toBeInTheDocument()
-    expect(server.puts()).toEqual([])
-    expect(server.request.mock.calls.map(([url]) => String(url))).not.toContainEqual(expect.stringMatching(/extractions|generation/))
-  })
-
-  it('a starting point changes only the Article draft, Undo restores it, and service defaults restore the request shape', async () => {
-    const server = studio(config({ extractionModels: { fields: 'nuextract' }, extractionSettings: { catalog: { unified: { input_tokens: 30000 } } } }))
-    await renderPage()
-    openAdvanced()
-    fireEvent.click(screen.getByRole('button', { name: 'How this works' }))
-    const point = startingPoint('Explore spans and template policies')
-    fireEvent.click(within(point).getByRole('button', { name: 'Show changes' }))
-    fireEvent.click(within(point).getByRole('button', { name: 'Use these settings' }))
-    expect(screen.getByText('Settings from “Explore spans and template policies” are in your draft. Apply saves them.')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Undo' }))
-    expect(screen.getByText('Everything saved')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'How this works' }))
-    const again = within(startingPoint('Explore spans and template policies'))
-    fireEvent.click(again.getByRole('button', { name: 'Show changes' }))
-    fireEvent.click(again.getByRole('button', { name: 'Use these settings' }))
-    apply()
-    await waitFor(() => expect(server.puts()).toHaveLength(1))
-    expect(server.puts()[0]).toMatchObject({ extractionModels: { fields: 'nuextract' }, extractionSettings: { catalog: { unified: { input_tokens: 30000 } }, article: { grounding: 'spans' } } })
-    expect(JSON.stringify(server.puts()[0])).not.toMatch(/preset|Explore spans/)
-    // Apply ended the notice: an edit that keeps those Article settings does not bring it, or its Undo, back.
-    await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
-    expect(screen.queryByText(/are in your draft/)).toBeNull()
-    fireEvent.click(screen.getByRole('radio', { name: 'Many records per document' }))
-    selectView('Many-records setting', 'Many records: Heading context')
-    selectView('Many-records setting', 'Many records: Heading context')
-    fireEvent.click(screen.getByRole('switch', { name: 'Heading context' }))
-    expect(screen.getByText('Unsaved changes')).toBeInTheDocument()
-    expect(screen.queryByText(/are in your draft/)).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull()
-    selectView('Many-records setting', 'Many records: Heading context')
-    fireEvent.click(screen.getByRole('switch', { name: 'Heading context' }))
-    fireEvent.click(screen.getByRole('radio', { name: 'One record per document' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Use service defaults' }))
-    apply()
-    await waitFor(() => expect(server.puts()).toHaveLength(2))
-    expect(server.puts()[1]!.extractionSettings).toEqual({ catalog: { unified: { input_tokens: 30000, headings: true } } })
-  })
-
-  it('Undo restores the prior Article draft exactly, number text included, and returns focus to How this works', async () => {
-    studio(config())
-    await renderPage()
-    openAdvanced()
-    fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
-    openSection('Source context')
-    fireEvent.click(radio('Scope', 'Bounded source units'))
-    setting('Context ceiling')
-    fireEvent.change(screen.getByRole('textbox', { name: /Context ceiling/ }), { target: { value: '12k' } })
-    expect(screen.getByRole('button', { name: '1 issue blocks Apply' })).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'How this works' }))
-    const point = within(startingPoint('Reference controls'))
-    fireEvent.click(point.getByRole('button', { name: 'Show changes' }))
-    expect(point.getByText('Bounded source units → Full source', { exact: false })).toBeInTheDocument()
-    fireEvent.click(point.getByRole('button', { name: 'Use these settings' }))
-    expect(radio('Scope', 'Full source')).toBeChecked()
-    expect(screen.queryByRole('button', { name: /blocks? Apply/ })).toBeNull()
-    const undo = screen.getByRole('button', { name: 'Undo' })
-    undo.focus()
-    fireEvent.click(undo)
-    expect(radio('Scope', 'Bounded source units')).toBeChecked()
-    setting('Context ceiling')
-    expect(screen.getByRole('textbox', { name: /Context ceiling/ })).toHaveValue('12k')
-    expect(screen.getByRole('button', { name: '1 issue blocks Apply' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'How this works' })).toHaveFocus()
-  })
-
-  it('a starting point used from a Catalog Explain shows the Article draft and keeps focus; editing it away ends the notice', async () => {
-    studio(config())
-    await renderPage()
-    openAdvanced()
-    fireEvent.click(screen.getByRole('radio', { name: 'Many records per document' }))
-    selectView('Many-records setting', 'Many records: Heading context')
-    fireEvent.click(screen.getByRole('button', { name: 'Explain Many records per document' }))
-    selectView('Topics', 'How this works')
-    const point = within(startingPoint('Explore spans and template policies'))
-    fireEvent.click(point.getByRole('button', { name: 'Show changes' }))
-    fireEvent.click(point.getByRole('button', { name: 'Use these settings' }))
-    expect(screen.getByRole('radio', { name: 'One record per document' })).toBeChecked()
-    await waitFor(() => expect(screen.getByRole('button', { name: 'How this works' })).toHaveFocus())
-    expect(screen.getByText('Settings from “Explore spans and template policies” are in your draft. Apply saves them.')).toBeInTheDocument()
-    openSection('Evidence')
-    fireEvent.click(radio('Fields to verify', 'All populated record fields'))
-    expect(screen.queryByText(/are in your draft/)).toBeNull()
-    expect(screen.getByText('Unsaved changes')).toBeInTheDocument()
-  })
-
-  it('an Article edit ends the notice for good: editing back to the starting point, or number text, brings no Undo back', async () => {
-    studio(config())
-    await renderPage()
-    openAdvanced()
-    const useExplore = () => {
-      fireEvent.click(screen.getByRole('button', { name: 'How this works' }))
-      const point = within(startingPoint('Explore spans and template policies'))
-      fireEvent.click(point.getByRole('button', { name: 'Show changes' }))
-      fireEvent.click(point.getByRole('button', { name: 'Use these settings' }))
-      expect(screen.getByRole('button', { name: 'Undo' })).toBeInTheDocument()
-    }
-    useExplore()
-    openSection('Evidence')
-    fireEvent.click(radio('Fields to verify', 'All populated record fields'))
-    fireEvent.click(radio('Fields to verify', 'Follow template policies'))
-    expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: 'Use service defaults' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
-    useExplore()
-    setting('Context ceiling')
-    fireEvent.change(screen.getByRole('textbox', { name: /Context ceiling/ }), { target: { value: '16384' } })
-    expect(screen.getByRole('textbox', { name: /Context ceiling/ })).toHaveValue('16384')
-    expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull()
-  })
-
-  it('the tablist keeps arrow-key navigation across three tabs', async () => {
-    studio(config())
-    await renderPage()
-    const models = screen.getByRole('tab', { name: 'Models' })
-    fireEvent.keyDown(models, { key: 'ArrowLeft' })
-    expect(screen.getByRole('tab', { name: 'Advanced' })).toHaveFocus()
-    expect(screen.getByRole('tab', { name: 'Advanced' })).toHaveAttribute('aria-selected', 'true')
   })
 })

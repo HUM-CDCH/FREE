@@ -1,3 +1,4 @@
+import { PDF_READER } from 'extraction/extraction-method'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   durableCellApprovalSchema,
@@ -197,7 +198,7 @@ function formatSelection(row: SelectionRow) {
       : typeof options.start_page === 'number'
         ? options.start_page
         : null
-  const methodSettings =
+  const methodSettings = options.reader === PDF_READER ? { reader: options.reader } :
     'unified' in options && isRecord(options.unified)
       ? { unified: options.unified }
       : 'article' in options && isRecord(options.article)
@@ -213,7 +214,7 @@ function formatSelection(row: SelectionRow) {
     protocol: 1,
     plannerVersion: 1,
     promptVersion: 1,
-    fieldPreviewVersion: 1,
+    ...(inputs.replayKeyVersion === 4 ? { replayKeyVersion: 4 } : { fieldPreviewVersion: 1 }),
     options,
     startPage,
     ...(typeof inputs.catalogConcurrency === 'number' ? { catalogConcurrency: inputs.catalogConcurrency } : {}),

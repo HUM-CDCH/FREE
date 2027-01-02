@@ -101,6 +101,57 @@ it('stops a streaming consumer before handing it any chunk beyond the limit', as
   expect(response.body?.locked).toBe(false)
 })
 
+it('keeps text-only models for chat and gives an explicit image refusal precedence across metadata', async () => {
+  const entries = [
+    { id: 'mixed', input_modalities: ['text', 'image'], capabilities: { vision: false } },
+    { id: 'nested', input_modalities: ['vision'], architecture: { inputModalities: ['text'] } },
+    { id: 'alias', supports_vision: true, supportsVision: false },
+    { id: 'flags', vision: true, capabilities: { supportsVision: false } },
+    { id: 'modalities', supportsVision: true, capabilities: { input_modalities: ['text'] } },
+    { id: 'architecture', architecture: { vision: false }, capabilities: { supports_vision: true } },
+    { id: 'camera', architecture: { inputModalities: [' VISION '] }, vision: 'false' },
+    { id: 'unknown', input_modalities: [], capabilities: ['chat'] },
+    { id: 'omitted' },
+  ]
+  let requests = 0
+  const result = await discoverHttpModels('openai-compatible', 'https://models.example/v1', null, {
+    signal: new AbortController().signal,
+    fetch: async () => { requests++; return Response.json({ data: entries }) },
+  })
+  expect(requests).toBe(1)
+  expect(result.status).toBe('connected')
+  expect(result.catalog).toEqual([
+    ...['mixed', 'nested', 'alias', 'flags', 'modalities', 'architecture'].map(id => ({ id, label: id, images: false })),
+    { id: 'camera', label: 'camera', images: true },
+    { id: 'unknown', label: 'unknown' },
+    { id: 'omitted', label: 'omitted' },
+  ])
+})
+
+it('merges repeated model declarations across catalog pages and keeps the first label', async () => {
+  const pages = [
+    { models: [
+      { name: 'models/a', displayName: 'First', inputModalities: ['image'] },
+      { name: 'models/b', vision: false },
+      { name: 'models/c' },
+    ], nextPageToken: 'next' },
+    { models: [
+      { name: 'models/a', displayName: 'Second', capabilities: { vision: false } },
+      { name: 'models/b', supportsVision: true },
+      { name: 'models/c', input_modalities: ['images'] },
+    ] },
+  ]
+  const result = await discoverHttpModels('google', 'https://models.example/v1', null, {
+    signal: new AbortController().signal,
+    fetch: async () => Response.json(pages.shift()),
+  })
+  expect(result.catalog).toEqual([
+    { id: 'a', label: 'First', images: false },
+    { id: 'b', label: 'b', images: false },
+    { id: 'c', label: 'c', images: true },
+  ])
+})
+
 it('uses the same provider-specific credential headers for discovery and JSON requests', async () => {
   for (const { kind } of PROVIDERS) {
     if (isCliProvider(kind)) continue

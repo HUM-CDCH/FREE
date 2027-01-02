@@ -11,6 +11,7 @@ import type { ProposedCorrection, ResultCorrectionProposal } from '../shared/res
 type EvidenceQuoteProducer = {
   readonly raw?: string | null
   readonly location?: { readonly raw?: string | null } | null
+  readonly text?: string | null
 }
 
 /** Structural shape of one saved value of a result page: the model's value, with the researcher's latest decision. */
@@ -80,7 +81,7 @@ function sliceUtf16Safe(value: string, limit: number): string {
 
 function quoteOf(value: CorrectableValue): string | null {
   const quotes = value.evidence.flatMap(({ producer }) => {
-    const raw = producer.raw ?? producer.location?.raw
+    const raw = producer.raw ?? producer.location?.raw ?? producer.text
     return raw?.trim() ? [sliceUtf16Safe(raw.trim(), 200)] : []
   })
   return quotes.length ? quotes.join(' … ') : null

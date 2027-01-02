@@ -1,6 +1,6 @@
 # Opt-in after compose.gpu.yaml: the instruction model runs as NVIDIA's NVFP4 Qwen3.8-27B with multi-token
 # prediction in place of the FP8 checkpoint, under the same service name, so every client address stays the same.
-# This is the DGX Spark rollback from compose.qwen4.yaml, with the flags it was measured with.
+# This is the DGX Spark rollback from compose.qwen4.yaml, with the same four-image input contract.
 services:
   extraction_model:
     command: !override
@@ -11,7 +11,10 @@ services:
       - 0.0.0.0
       - --port
       - "8000"
-      - --language-model-only
+      - --limit-mm-per-prompt
+      - '{"image":4,"video":0}'
+      - --chat-template-content-format
+      - openai
       - --generation-config
       - vllm
       - --seed

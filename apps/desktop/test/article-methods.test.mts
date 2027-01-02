@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { activeSettings, articleSettingsSchema, REFERENCE_ARTICLE } from 'extraction/extraction-method'
+import { activeSettings, articleSettingsSchema, canonicalArticle, REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import { buildValidatedOptions, supportedOptions } from '../src/engine.ts'
 
 const defaults = { strategy: 'article', article: REFERENCE_ARTICLE }
@@ -17,10 +17,13 @@ for (const options of [
     const original = buildValidatedOptions('ARTICLE', undefined, web, null)
     assert.deepEqual(original, expected)
     const changed = buildValidatedOptions('ARTICLE', defaults, { article }, null)
-    assert.deepEqual(changed, expected)
+    assert.deepEqual(expected, { strategy: 'article', reader: 'vision-v1' })
+    assert.deepEqual(changed, { strategy: 'article', article: canonicalArticle({
+      ...article, document_overflow: 'batches', object_batches: REFERENCE_ARTICLE.object_batches,
+    }) })
     assert.ok(supportedOptions('ARTICLE', changed))
     for (const invalid of [{ reading: 'source_spans' }, { row_blocks: 'auto' }, { batches_version: 2 }]) {
-      assert.ok(!supportedOptions('ARTICLE', { ...expected, article: { ...expected.article, ...invalid } }))
+      assert.ok(!supportedOptions('ARTICLE', { ...changed, article: { ...changed.article, ...invalid } }))
     }
     const restored = buildValidatedOptions('ARTICLE', changed, { article: REFERENCE_ARTICLE }, null)
     assert.deepEqual(restored, defaults)

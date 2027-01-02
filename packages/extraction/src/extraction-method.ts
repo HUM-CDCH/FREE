@@ -191,8 +191,10 @@ export function canonicalExtractionSettings(settings: ExtractionSettings): Extra
   }
 }
 
-/** The explicitly pinned settings one Extraction uses, as it is compared, pinned and recorded. */
+/** Reader versions are admission pins. The other shapes are retained for pre-cutover history. */
+export const PDF_READER = 'vision-v1' as const
 export const activeSettingsSchema = z.union([
+  z.object({ reader: z.literal(PDF_READER) }).strict(),
   z.object({ article: articleSettingsSchema }).strict(),
   z.object({ unified: unifiedCatalogSettingsSchema }).strict(),
 ])
@@ -200,6 +202,7 @@ export type ActiveSettings = z.output<typeof activeSettingsSchema>
 
 /** Only the settings belonging to the declared strategy can run. */
 export function settingsFit(strategy: ExtractionStrategy, settings: object): boolean {
+  if ('reader' in settings) return settings.reader === PDF_READER
   return (strategy === 'ARTICLE' ? 'article' : 'unified') in settings
 }
 
@@ -215,23 +218,8 @@ export function supportsDeclaredCalculations(article: unknown): boolean {
   return parsed.success && !!parsed.data.reading && sourceBatchReading(parsed.data) === 'source_spans'
 }
 
-export function activeSettings(settings: ExtractionSettings, strategy: ExtractionStrategy): ActiveSettings {
-  const canonical = canonicalExtractionSettings(settings)
-  if (strategy === 'CATALOG') return {
-    unified: { ...canonicalUnified(canonical.catalog?.unified), entry_version: 13, document_links: 'lexical' },
-  }
-  const article = canonical.article ?? REFERENCE_ARTICLE
-  const reading = sourceBatchReading(article)
-  return {
-    article: canonicalArticle({
-      ...article,
-      reading,
-      document_overflow: 'batches',
-      batches_version: reading === 'source_spans' ? 2 : undefined,
-      row_blocks: reading === 'source_spans' ? 'auto' : undefined,
-      object_batches: 'split',
-    }),
-  }
+export function activeSettings(_settings: ExtractionSettings, _strategy: ExtractionStrategy): ActiveSettings {
+  return { reader: PDF_READER }
 }
 
 /** What a start view shows and submits, and what admission compares and pins: the Extraction Model Choice and the
@@ -270,6 +258,7 @@ export function canonicalIntent(value: unknown, strategy: ExtractionStrategy): E
   if (!parsed.success || !settingsFit(strategy, parsed.data.settings)) return null
   const { settings } = parsed.data
   const models = modelChoice(parsed.data.models)
+  if ('reader' in settings) return { models, settings }
   if ('unified' in settings) return { models, settings: { unified: canonicalUnified(settings.unified) } }
   const { article } = settings
   return articleSettingsIssues(article).length > 0 ? null : { models, settings: { article: canonicalArticle(article) } }
@@ -317,14 +306,13 @@ export function extractionMethod(
 /** The Parsing Service's options for the same pinned method. */
 export function keiMethodOptions(method: ExtractionMethod): Record<string, unknown> {
   const settings = method.requestedSettings
-  const article = 'article' in settings ? settings.article : null
-  const unified = 'unified' in settings ? settings.unified : null
-  if (method.strategy === 'CATALOG' && !unified)
-    throw new ExtractionError('invalid_extraction_method', 'Catalog requires unified settings.')
+  if (!settingsFit(method.strategy, settings))
+    throw new ExtractionError('invalid_extraction_method', 'The pinned reader does not serve this strategy.')
   return {
     strategy: method.strategy === 'CATALOG' ? 'catalog' : 'article',
     ...(method.requestedModels === null ? {} : { models: method.requestedModels }),
-    ...(unified ? { unified: canonicalUnified(unified) } : {}),
-    ...(method.strategy === 'ARTICLE' && article ? { article: canonicalArticle(article) } : {}),
+    ...('reader' in settings ? settings : 'unified' in settings
+      ? { unified: canonicalUnified(settings.unified) }
+      : { article: canonicalArticle(settings.article) }),
   }
 }

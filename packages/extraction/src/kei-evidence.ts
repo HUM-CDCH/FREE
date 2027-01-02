@@ -88,9 +88,40 @@ export const unifiedEvidenceSchema = linkSchema.extend({
   item: z.array(span).nullable(),
 }).refine(withinBoxBudget, { path: ['alternative_boxes_pt'], message: 'combined value boxes may not exceed 64' })
 
-/** The Evidence anchor a kei link names: the segment's text anchor, or the cell's when the link is a table cell. */
-export const evidenceAnchorIdOf = (link: { segment: string; cell?: string | null }): string =>
-  `a_${link.segment}${link.cell ? `_${link.cell}` : ''}`
+/** Direct box evidence emitted by the vision-first line-anchored engine (`kei_exp.kie.vision`).
+ *  Grounded strictly when `boxes_pt` holds verified printed word/line boxes; absent `boxes_pt` is page-only. */
+export const boxEvidenceSchema = z.object({
+  kind: z.literal('box'),
+  path,
+  page: z.number().int().positive(),
+  boxes_pt: z.array(valueBox).min(1).max(64).optional(),
+  text: z.string(),
+  source: z.enum(['pdf', 'ocr']),
+  support: z.enum(['literal', 'supporting']),
+}).strict().superRefine((link, context) => {
+  if (!link.boxes_pt?.length) {
+    if (link.text !== '') {
+      context.addIssue({ code: 'custom', path: ['text'], message: 'Page-only box Evidence must carry empty text.' })
+    }
+    if (link.support !== 'supporting') {
+      context.addIssue({ code: 'custom', path: ['support'], message: 'Page-only box Evidence must be supporting.' })
+    }
+  }
+})
+
+/** The Evidence anchor a kei link names: the segment's text anchor (or cell anchor), or for direct box links
+ *  `b_p{page}` followed by each box's four coordinates in 1/100 pt, or `p{page}` when page-only. */
+export const evidenceAnchorIdOf = (
+  link:
+    | { kind: 'box'; page: number; boxes_pt?: readonly [number, number, number, number][] }
+    | { kind?: undefined; segment: string; cell?: string | null },
+): string => {
+  if (link.kind === 'box') {
+    if (!link.boxes_pt?.length) return `p${link.page}`
+    return `b_p${link.page}_${link.boxes_pt.flat().map(point => Math.round(point * 100)).join('_')}`
+  }
+  return `a_${link.segment}${link.cell ? `_${link.cell}` : ''}`
+}
 
 const valueBoxes = (link: { value_boxes_pt?: [number, number, number, number][] }) =>
   link.value_boxes_pt ? { valueBoxes: link.value_boxes_pt.map(([x0, y0, x1, y1]) => ({ x0, y0, x1, y1 })) } : {}
@@ -120,6 +151,18 @@ export function unifiedEvidenceLink(link: z.infer<typeof unifiedEvidenceSchema>,
     ...valueBoxes(link),
     ...alternativeBoxes(link),
     ...contextSpans(link),
+  }
+}
+
+/** A direct vision-first box link as the Extraction keeps it (`precision: 'segment'` so anchor dimming applies). */
+export function boxEvidenceLink(link: z.infer<typeof boxEvidenceSchema>, evidenceAnchorId: string) {
+  return {
+    resultPath: link.path,
+    evidenceAnchorId,
+    page: link.page,
+    precision: 'segment' as const,
+    verbatim: link.support === 'literal',
+    ...(link.boxes_pt ? { valueBoxes: link.boxes_pt.map(([x0, y0, x1, y1]) => ({ x0, y0, x1, y1 })) } : {}),
   }
 }
 

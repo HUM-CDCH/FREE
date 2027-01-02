@@ -26,5 +26,8 @@ ENV PATH="/app/.venv/bin:$PATH" \
     KEI_RUNS="/app/runs" \
     HOME="/models"
 
+RUN --network=none python -c 'import pypdfium2' \
+    && python -I src/kei_exp/kie/vision/rapid.py --check
+
 WORKDIR /app
 CMD ["python", "-m", "experiments.extraction.eval_watcher", "--interval", "60"]

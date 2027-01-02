@@ -196,7 +196,7 @@ describe('ProviderConfigApi fail-closed seam', () => {
     }
   })
 
-  it('mounts ProviderConfigPage across Models, Connections, Advanced, and AdvancedGuide with zero fetch or localStorage access', async () => {
+  it('mounts ProviderConfigPage across Models and Connections with zero fetch or localStorage access', async () => {
     const fetchSpy = vi.fn(async () => {
       throw new Error('unexpected_fetch')
     })
@@ -334,40 +334,10 @@ describe('ProviderConfigApi fail-closed seam', () => {
       ])
       await screen.findByText('Key active for this session')
 
-      // 3. Advanced tab + AdvancedGuide: articleIssue disables unsupported choices & starting points, formats opaque keys
-      fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }))
-      fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
-
-      const selectByLabel = (select: HTMLElement, text: string) => {
-        const option = within(select).getByRole('option', { name: text }) as HTMLOptionElement
-        fireEvent.change(select, { target: { value: option.value } })
-      }
-
-      // Bounded source units and other non-source_spans choices are disabled with Desktop's explanatory reason
-      const boundedRadio = screen.getByRole('radio', { name: 'Bounded source units' })
-      expect(boundedRadio).toBeDisabled()
-      expect(screen.getAllByText('(Desktop supports the source-spans reader only.)').length).toBeGreaterThanOrEqual(1)
-      // Large checks (grounding_overflow) remain enabled!
-      const settingSelect = screen.getByRole('combobox', { name: 'One-record setting' })
-      selectByLabel(settingSelect, 'Evidence: Large checks')
-      expect(screen.getByRole('radio', { name: 'Leave unchecked' })).toBeEnabled()
-      expect(screen.getByRole('radio', { name: 'Check in windows' })).toBeEnabled()
-
-      // Effective settings formats opaque Desktop extraction model keys via labelForKey
-      selectByLabel(settingSelect, 'Effective settings')
-      const effectiveSummaryLine = screen.getByText(/field values OpenAI · gpt-5-mini, reasoning OpenAI · gpt-5\./)
-      expect(effectiveSummaryLine).toBeInTheDocument()
-      expect(effectiveSummaryLine).not.toHaveTextContent(/desktop:openai:/)
-
-      // AdvancedGuide disables unsupported starting point ("Explore spans and template policies")
-      fireEvent.click(screen.getByRole('button', { name: 'How this works' }))
-      const dialog = screen.getByRole('dialog')
-      const guideSectionSelect = within(dialog).getByRole('combobox', { name: 'Guide section' })
-      selectByLabel(guideSectionSelect, 'Explore spans and template policies')
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Show changes' }))
-      expect(within(dialog).getByText('Desktop supports the source-spans reader only.')).toBeInTheDocument()
-      expect(within(dialog).getByRole('button', { name: 'Use these settings' })).toBeDisabled()
-
+      // Existing text preferences must not expose the retired account controls.
+      expect(screen.queryByRole('tab', { name: 'Advanced' })).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('tab', { name: 'Models' }))
+      expect(screen.getByRole('region', { name: 'Extracting data' })).toHaveTextContent(/OpenAI · gpt-5-mini/)
       expect(fetchSpy).not.toHaveBeenCalled()
       expect(localStorageAccessed).toBe(false)
     } finally {
@@ -454,12 +424,8 @@ describe('ProviderConfigApi fail-closed seam', () => {
     expect(screen.queryByText(/Template Suggestion follow Field values/i)).not.toBeInTheDocument()
     expect(screen.getAllByText(/OpenAI Primary · gpt-5-mini/).length).toBeGreaterThanOrEqual(1)
 
-    // P4-20 (AdvancedTab): unset reasoning reports following field values, never "Not configured".
-    fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }))
-    const settingSelect = screen.getByRole('combobox', { name: 'One-record setting' })
-    const effectiveOpt = within(settingSelect).getByRole('option', { name: 'Effective settings' }) as HTMLOptionElement
-    fireEvent.change(settingSelect, { target: { value: effectiveOpt.value } })
-    expect(screen.getByText(/reasoning follows field values \(OpenAI Primary · gpt-5-mini\)/i)).toBeInTheDocument()
+    fireEvent.click(within(screen.getByRole('region', { name: 'Extracting data' })).getByRole('button', { name: 'Change' }))
+    expect(screen.getByRole('button', { name: 'Reasoning' })).toHaveTextContent('Follow field values · gpt-5-mini')
 
     // P4-15: Appending trailing slash to saved OpenAI URL keeps saved key intact & sends removedKeys: [].
     fireEvent.click(screen.getByRole('tab', { name: /Connections/ }))
@@ -612,14 +578,10 @@ describe('ProviderConfigApi fail-closed seam', () => {
     await screen.findByText('Reading documents')
     await waitFor(() => expect(probesSeen.length).toBeGreaterThanOrEqual(3))
 
-    // P4R2-21 (part 1): Shared-connection hashed keys render exact distinct models in AdvancedTab.
-    fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }))
-    const settingSelect = screen.getByRole('combobox', { name: 'One-record setting' })
-    const effectiveOpt = within(settingSelect).getByRole('option', { name: 'Effective settings' }) as HTMLOptionElement
-    fireEvent.change(settingSelect, { target: { value: effectiveOpt.value } })
-    const summaryLine = screen.getByText(/Field and reasoning models follow the Models tab:/)
-    expect(summaryLine).toHaveTextContent(`field values Lab OpenAI · ${longFieldsModel}`)
-    expect(summaryLine).toHaveTextContent(`reasoning Lab OpenAI · ${longReasoningModel}`)
+    // The two route pickers must resolve opaque keys to the exact shared-connection model IDs.
+    fireEvent.click(within(screen.getByRole('region', { name: 'Extracting data' })).getByRole('button', { name: 'Change' }))
+    expect(screen.getByRole('button', { name: 'Field values' })).toHaveTextContent(longFieldsModel)
+    expect(screen.getByRole('button', { name: 'Reasoning' })).toHaveTextContent(longReasoningModel)
 
     // P4R2-6: Typing a replacement API key on saved Lab OpenAI must trigger ZERO automatic probes.
     fireEvent.click(screen.getByRole('tab', { name: /Connections/ }))

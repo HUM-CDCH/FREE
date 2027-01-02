@@ -8,8 +8,10 @@ OIDC identity provider, the certificates come from `mkcert`, and nginx always
 runs as a container, rendering the same
 `docker/nginx/free-studio-locations.inc.template` as production.
 
-Parsing deadlines adapt to OCR capacity and recent matching conversion times.
-The standalone default assumes one concurrent OCR request; GPU/model overlays
+Parsing deadlines use recent matching conversion times and a minimum
+budget based on configured OCR capacity. This allowance also covers the
+local page index, which processes scans one at a time per worker process.
+The standalone default assumes one concurrent OCR request. GPU/model overlays
 pass their `OCR_MAX_NUM_SEQS` (default four) to Studio as
 `FREE_PARSING_OCR_PARALLEL`. The Codex overlay pins this value and the worker's
 OCR client concurrency to one, regardless of the OCR server's capacity.
@@ -52,13 +54,15 @@ and the nginx container with a 60-second grace period. It runs
 process overlaps its replacement. Failed builds
 leave the running application intact; a failed migration prevents startup.
 On the first run, building the Python image and, with a GPU, downloading the
-models can take several minutes. The model cache is persistent. The model
-servers run only with the GPU overlay (`compose.gpu.yaml`); without it (no GPU,
-or `FREE_GPU=off`) only PDFs that need no OCR parse unless a model server
-is provided separately. See the README's [Run](../../README.md#run) section.
+models can take several minutes. The model cache is persistent.
+`FREE_GPU=off` skips the model servers. Ordinary PDF imports, including
+scans, use PDFium and RapidOCR locally. The service image checks the OCR
+weights offline at build time. For extraction configure an image-capable
+provider as described in [Models](../../README.md#models).
 
-For Granite Docling v2 in place of Surya, set the variables in the launching
-shell. Local development ignores the root deployment `.env` for this choice.
+To serve Granite Docling v2 in place of Surya for advanced transcription,
+set the variables in the launching shell. Local development ignores the
+root deployment `.env` for this choice.
 
 ```bash
 FREE_GPU=required KEI_OCR_MODEL=granite_docling_v2_2b pnpm dev
@@ -223,7 +227,12 @@ workflows start a new trace (find them by `operationUUID`); spans still open
 when a process died are lost, so the calls it completed before appear as
 separate roots in the trace list.
 
-Prompts, raw responses and parsed outputs are not recorded unless listed:
+PDF extraction spans contain model, token and status metadata only. A
+refused format attempt appears as an event on the call span. Images,
+numbered lines, prompts, replies and parsed PDF results stay out of these
+spans regardless of `FREE_TRACE_CAPTURE`.
+
+For text calls, content capture is opt-in. To capture all three categories, run
 
 ```bash
 FREE_TRACE_CAPTURE=prompts,responses,parsed pnpm dev
@@ -349,12 +358,12 @@ pnpm --filter free-desktop exec vite build
 | `pnpm test:postgres` | Requires caller-created and migrated disposable databases. Set `PROJECT_STORE_POSTGRES_URL` and `EXTRACTION_TEST_DATABASE_URL` to separate fresh targets such as `postgresql://postgres:postgres@localhost:5432/free_test_cascade` and `postgresql://postgres:postgres@localhost:5432/free_test_extraction`. `DATABASE_URL` must equal `EXTRACTION_TEST_DATABASE_URL` for Studio's DBOS tier, which creates and drops its own `dbos_t_*`/`kei_dbos_t_*` schemas. Also set `PARSING_TEST_DATABASE_URL` to an existing `postgres` loopback:5432 `free_test_parsing` database on PostgreSQL 17 for the durable replay mutation checks. The Parsing Service creates and drops fresh `free_test_parsing_*` databases for individual cases. The checks write and delete integration fixtures; a failed run may leave data, so do not reuse that database as if it were fresh. |
 | `pnpm test:durable-replay` | Requires the locked Node and Parsing Service dependencies and a disposable PostgreSQL 17 server. Set `PARSING_TEST_DATABASE_URL` to an existing `free_test_*` database as `postgres` on loopback port 5432. Each case creates, migrates and drops its own database and restricted worker role. The tier replays recorded model traffic offline and compares SQL history, snapshots and exports byte for byte. |
 | `pnpm test:e2e` | Requires Docker and Playwright's browser. It runs the default browser suite, then the recovery, durable and `/free` base-path suites (Catalog coverage is in the default suite), each on its own test stack. Under `CI` every suite refuses a committed `test.only`. By default each removes any prior test stack of its own, creates isolated PostgreSQL and interactive mock-OIDC containers, migrates the test database, starts Studio on a test loopback port, and removes the stack and volumes afterward. Browser sign-in runs through that mock OIDC service; kei is a TypeScript stand-in speaking kei's workflow contract, and the default development stack is not used. |
-| `pnpm test:service` | Creates its own PostgreSQL and mock-OIDC stack and starts the real Python API and DBOS worker. Exercises native conversion recovery and reuse, durable Article/Catalog controls, retained corrections after reload and export, deletion and garbage collection. Model responses are scripted by default; the first native conversion may download Docling weights. Set both `FREE_REAL_EXTRACT_URL` and `FREE_REAL_EXTRACT_MODEL` for the separate real-provider checks. The native unified Catalog checks (historical v9 and v13) also need `FREE_REAL_GLIFORMER_URL` for the fields server. Live OCR also requires `FREE_REAL_OCR_URL` (the chat completions endpoint). To test reuse across projects, also set `FREE_REAL_OCR_REUSE_PDF` to an image-only, black-and-white scan. The workspace command then runs the Parsing Service's native service smoke (`tests/test_service_smoke.py`): a real worker on `PARSING_TEST_DATABASE_URL`, a generated born-digital PDF and no model server. |
+| `pnpm test:service` | Creates its own PostgreSQL and mock-OIDC stack and starts the real Python API and DBOS worker. Exercises native conversion recovery and reuse, durable Article/Catalog controls, retained corrections after reload and export, deletion and garbage collection. Model responses are scripted by default. Ordinary PDF imports use PDFium and local RapidOCR. Leave `FREE_SCAN_MARKS` enabled for the raster-only Catalog check, which follows six OCR marks to Review. The tests that explicitly select a historical transcription method may download Docling weights on first use. Set both `FREE_REAL_EXTRACT_URL` and `FREE_REAL_EXTRACT_MODEL` for real-provider checks, including an Article table with CSV and Excel export and a nine-page Catalog with ordered records and Review links. The native unified Catalog checks (historical v9 and v13) also need `FREE_REAL_GLIFORMER_URL` for the fields server. Testing the separate Surya transcription service requires `FREE_REAL_OCR_URL` (the chat completions endpoint). To test reuse across projects, also set `FREE_REAL_OCR_REUSE_PDF` to an image-only, black-and-white scan. The workspace command then runs the Parsing Service's native service smoke (`tests/test_service_smoke.py`): a real worker on `PARSING_TEST_DATABASE_URL`, a generated born-digital PDF and no model server. |
 | `pnpm test:all` | Runs typecheck, lint, the production build (`pnpm build`), unit, safety, PostgreSQL integration, `test:durable-replay`, E2E, and `test:service` sequentially. The caller must provide the Docker/browser prerequisites and three fresh PostgreSQL targets (the two Studio targets must be migrated) required by `test:postgres`. |
 | `pnpm test:all:node` | Runs typecheck, lint, the production build, the Node unit tiers, safety, the `db`, `extraction` and `studio` PostgreSQL integration tiers, and E2E sequentially. It skips the Parsing Service and `test:service` tiers. Provide the Docker/browser prerequisites and two fresh, migrated PostgreSQL targets (`PROJECT_STORE_POSTGRES_URL` and `EXTRACTION_TEST_DATABASE_URL`). For Studio's DBOS checks, set `DATABASE_URL` equal to `EXTRACTION_TEST_DATABASE_URL`. Set `FREE_SKIP_PYTHON=1` to skip the extraction checks that use a Python worker. |
 | `pnpm test:ci` | Requires `CI=true` and the fixed CI URLs `free_test_project_store` and `free_test_extraction` on PostgreSQL at `127.0.0.1:5432`. It also requires the fixed `free_test_parsing` URL unless `FREE_SKIP_PYTHON=1`; a parsing URL that is present is always validated. It requires `DATABASE_URL` to equal `EXTRACTION_TEST_DATABASE_URL`, migrates both Studio targets (a migration failure stops the run), then runs each step of `test:all:node` when `FREE_SKIP_PYTHON=1` and of `test:all` otherwise (GitHub's `verify` job). A failing step does not stop the later ones; a PASS/FAIL summary follows and the command fails if any step failed. |
-| `pnpm test:live-model` | Studio checks model discovery and Schema Suggestion on `FREE_LIVE_VLLM_URL` (default `http://127.0.0.1:8002/v1`) serving `FREE_LIVE_VLLM_MODEL` (default `Qwen/Qwen3.8-27B-FP8`). The same model classifies chat messages (`api/_chat_intent.live.test.ts`, ADR 0034) and routes result corrections to value edits, another run, a template change or a clarification (`api/_result_correction.live.test.ts`, ADR 0043). Each suite prints its misreads and fails below its own accuracy threshold, respectively `FREE_CHAT_INTENT_MIN_ACCURACY` and `FREE_RESULT_ROUTE_MIN_ACCURACY` (both default to `0.8`). The Parsing Service runs a real Docling conversion, which may download model weights. See the optional live checks below. |
-| `pnpm test:system` | Requires Docker and `mkcert` (or an existing local certificate pair). It builds an isolated Compose project with a disposable PostgreSQL volume and scripted external extraction-model responses, then checks authentication, upload, Schema Suggestion, durable Article admission/completion, saved values, whole-stack restart persistence, deletion and garbage collection over HTTPS. It does not assert producer Evidence or a correction write. It removes its own project and volume afterward; the development stack and its database are outside this test's scope. |
+| `pnpm test:live-model` | Studio checks model discovery and Schema Suggestion on `FREE_LIVE_VLLM_URL` (default `http://127.0.0.1:8002/v1`) serving `FREE_LIVE_VLLM_MODEL` (default `Qwen/Qwen3.8-27B-FP8`). The same model classifies chat messages (`api/_chat_intent.live.test.ts`, ADR 0034) and routes result corrections to value edits, another run, a template change or a clarification (`api/_result_correction.live.test.ts`, ADR 0043). Each suite prints its misreads and fails below its own accuracy threshold, respectively `FREE_CHAT_INTENT_MIN_ACCURACY` and `FREE_RESULT_ROUTE_MIN_ACCURACY` (both default to `0.8`). The Parsing Service also exercises the explicit Docling conversion path, which may download model weights. See the optional live checks below. |
+| `pnpm test:system` | Requires Docker and `mkcert` (or an existing local certificate pair). It builds an isolated Compose project with a disposable PostgreSQL volume and scripted external extraction-model responses, then checks authentication, upload, Schema Suggestion, PDF reader admission and rejection of obsolete settings, durable Article completion, saved values and their box Evidence, whole-stack restart persistence, deletion and garbage collection over HTTPS. It does not write a correction. It removes its own project and volume afterward; the development stack and its database are outside this test's scope. |
 | `pnpm typecheck` | Runs the workspace TypeScript checks without services or data mutation. |
 | `pnpm lint` | Runs ESLint over Studio without services or data mutation. |
 

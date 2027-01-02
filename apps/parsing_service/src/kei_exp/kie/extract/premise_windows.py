@@ -11,19 +11,6 @@ from kei_exp.kie.extract.stages import Issue
 from kei_exp.kie.extract.token_lineage import CapturedAnswer, Reading
 
 
-SELECT = """Read this source window and return the requested JSON object. For the derived fields, collect premises in this window.
-Return a collection report for EVERY derived field. Use state "selected" and the integer block IDs of the relevant
-passages, including partial facts, qualifications, contradictions and explicitly stated totals. A passage may help
-even if the question cannot yet be answered. Use state "none" and an empty sources array when this window contains
-no relevant passage. Use state "uncertain" and an empty sources array only when this window cannot be judged or more
-than eight blocks are necessary. Never count the selected mentions or treat silence as evidence of absence.
-Do not answer these fields or return a null report."""
-REDUCE = """Answer the field from the selected source blocks. Identify the source IDs first. Use only the supplied
-passages. Use scope local only when the cited passages establish a positive claim or explicitly state the requested
-answer. A count of mentions, a negative inferred from silence, or any result requiring the omitted material is
-out of scope. Return null for those questions and when the evidence is incomplete or contradictory."""
-
-
 class PremiseWindows(ArchiveWindows):
     def __init__(self, evidence, schema, archive, fields, *, value_only_prompt=False, allow_long_literal=False):
         super().__init__(evidence, schema, archive, value_only_prompt=value_only_prompt,
@@ -33,7 +20,7 @@ class PremiseWindows(ArchiveWindows):
         self.premises = {}
         # The selection occupies the field in the transport. Leave it out of scalar validation and live values.
         self.nodes = [n for n in self.nodes if (n.name,) not in fields]
-        self.system = "\n".join((SELECT, "Document: " + schema.record_description, "Derived fields:",
+        self.system = "\n".join((derived.SELECT, "Document: " + schema.record_description, "Derived fields:",
                                  *notes(list(fields.values()), include_undescribed=True)))
         if self.nodes:
             self.system += "\nOrdinary fields: read these values from this window and return null when absent.\n"
@@ -46,9 +33,7 @@ class PremiseWindows(ArchiveWindows):
                 value_only_prompt=value_only_prompt,
             )
         for node in fields.values():
-            self.spec["properties"][node.name] = {"type": "object", "additionalProperties": False,
-                "required": ["state", "sources"], "properties": {"state": {"type": "string", "enum": ["selected", "none", "uncertain"]},
-                "sources": {"type": "array", "items": {"type": "integer"}, "maxItems": 8}}}
+            self.spec["properties"][node.name] = derived.collection_schema()
 
     def materialize(self, answer, group):
         root, issues = super().materialize(answer, group)
@@ -58,13 +43,8 @@ class PremiseWindows(ArchiveWindows):
         for path, node in self.derived.items():
             reply = answer.get(node.name)
             root[node.name] = None
-            state = reply.get("state") if isinstance(reply, dict) else None
-            ids = reply.get("sources") if isinstance(reply, dict) else None
-            if (state in ("selected", "none", "uncertain") and isinstance(ids, list) and len(ids) <= 8
-                    and bool(ids) == (state == "selected") and all(type(i) is int and i in offered for i in ids)):
-                accepted[path] = (state, list(dict.fromkeys(ids)))
-            else:
-                accepted[path] = ("invalid", [])
+            accepted[path] = derived.selection(reply, offered)
+            if accepted[path][0] == "invalid":
                 issues.append(Issue("invalid_premise_selection", "invalid collection report or ID outside the source window",
                                     0, ("records", 0, *path)))
         self.premises[tuple(p.id for p in group.passages)] = accepted
@@ -105,7 +85,7 @@ class PremiseWindows(ArchiveWindows):
         issue_path = ("records", 0, *path)
         selected = {i: self.tools.passages[i-1] for i in ids}
         source = "\n".join(render_block(i, p) for i, p in selected.items())
-        instruction = f"{REDUCE}\nRecord: {self.schema.record_description}\nField: {node.name}. {node.instruction_description or ''}"
+        instruction = f"{derived.REDUCE}\nRecord: {self.schema.record_description}\nField: {node.name}. {node.instruction_description or ''}"
         spec = json_schema([node])
         derived.with_premises(spec, {path: node})
         leaf = spec["properties"][node.name]

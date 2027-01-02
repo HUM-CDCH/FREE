@@ -3632,7 +3632,7 @@ test('Round 10 HIGH #3, MEDIUM #4, MEDIUM #8, and LOW #10: compact state.schemas
       jobs: [],
       connections: [],
       roles: {},
-      preferences: { ocrModel: 'tesseract', wizardNeeded: false },
+      preferences: { ocrModel: 'surya', wizardNeeded: false },
       active: false,
       modelInventory: [],
     } as unknown as DesktopWorkspaceState,

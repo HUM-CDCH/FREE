@@ -47,10 +47,9 @@ from difflib import SequenceMatcher
 from functools import partial
 from itertools import pairwise
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Literal
 
 import requests
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from kei_exp.canonical import canonical_json
 from kei_exp.failures import TransientBackendError, classify
@@ -65,7 +64,7 @@ from kei_exp.kie.extract.durable import NeedsCall
 from kei_exp.kie.extract.grounding import running_footer_copies
 from kei_exp.kie.extract.locate import GAP, BlockText, _spans, forms, locate, nearly, normalise, printed, raw_range, unspaced
 from kei_exp.kie.extract.llm import bounded
-from kei_exp.kie.extract.method import stop_requested
+from kei_exp.kie.extract.method import DEFAULT_ENTRY_VERSION, DEFAULTS_VERSION, ITEM, UnifiedOptions, stop_requested
 from kei_exp.kie.extract.models import ROLE, Router, instruction_chat
 from kei_exp.kie.extract.schema import Node, Schema, conform, evidence_policy, json_schema, notes, typed_reading
 from kei_exp.kie.extract.source_tools import SourceTools, repeated_header_parts
@@ -125,13 +124,11 @@ RECORD_VERSION = 1  # the execution record's layout
 # complete canonical `completedScopes` coverage from persisted overlapping/multi-row native outputs and reconciling
 # interrupted pre-upgrade empty placeholders), and emits non-mutating duplicate-label diagnostics for non-adjacent repeats when `recordIdentity` is unset.
 ENTRY_VERSION_WITHOUT_PIN = 9
-DEFAULT_ENTRY_VERSION = 13
 # How the document-level fields' windows are assembled, in the artifact and its fingerprint. 2: by
 # `contexts.assemble_document`, every list occurrence kept (1 was `reconcile_values`' exact union, which dropped equal
 # items, a single window's included). 3: an item two windows returned is joined only when their shared source
 # prints it as exactly one occurrence.
 DOCUMENT_VERSION = 3
-ITEM = "_item_text"  # a list item's occurrence in the record: its identity, apart from its values' evidence
 # Approximate repair for entry quotes of at least `NEAR` normalised characters searches within max(3, length // 50)
 # edits for a unique source match. Copies of 75, 478 and 655 characters in an excavation report (13 October 2026,
 # NuExtract3-FP8) were off by 3, 8 and 3 edits. A successful repair restores the printed text and records
@@ -185,56 +182,13 @@ NEAR = 40
 # 84, 2,328 to 926 (3,861 to 1,390) and 307 to 109 tokens, 4 to 77 s a document; two documents kept every link, the
 # third went from 264 to 270 (308 to 307).
 _RESERVES = {"discovery": 4096, "entry": 4096, "verification": 2048, "arbitration": 512, "document": 2048}
-# Only `DEFAULTS_VERSION` is admitted; the notes above record how its choices were reached. A change of behaviour
+# Legacy selections pin `DEFAULTS_VERSION`. The notes above record how its choices were reached. A change of behaviour
 # replaces it under a new number, never beside it: the number is the execution's provenance, not a switch. Behaviour
 # every admitted run has (budget windows, pipelined entries and children, nearby boundaries, one reading per value,
 # complete text values, record evidence) is code, not a default. The verification switch (Studio's Pro mode, which
 # also judged every value a record states) is retired, unmeasured on this version; version 5's corrections with it.
-DEFAULTS_VERSION = 12
 DEFAULTS = {DEFAULTS_VERSION: {"reserves": _RESERVES, "overlap": 3, "headings": True, "splits": 6,
                                "entry_reply": "context"}}
-
-
-class UnifiedOptions(BaseModel):
-    """`options.unified`: the versioned defaults the method was admitted under and the overrides of its controls,
-    absent where the defaults apply. Budgets change how primary text is partitioned, never how much of it is read."""
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)  # as Studio's schema: "yes" is no boolean
-    defaults: Literal[12]  # DEFAULTS_VERSION
-    input_tokens: int | None = Field(default=None, ge=512, le=1_048_576)
-    output_tokens: int | None = Field(default=None, ge=64, le=65_536)
-    overlap: int | None = Field(default=None, ge=0, le=4)
-    candidates: int | None = Field(default=None, ge=1, le=1024)
-    headings: bool | None = None
-    entry_version: Literal[10, 11, 12, 13] | None = Field(default=None, exclude_if=lambda value: value is None)
-    row_blocks: Literal["auto"] | None = Field(default=None, exclude_if=lambda value: value is None)
-    document_links: Literal["lexical"] | None = Field(default=None, exclude_if=lambda value: value is None)
-
-    @field_validator("entry_version")
-    @classmethod
-    def _recorded_entry_version(cls, version: int | None) -> int:
-        if version is None:
-            raise ValueError("omit entry_version to use Catalog entry version 9")
-        return version
-
-    @model_validator(mode="after")
-    def _validate_pins(self) -> Self:
-        if "row_blocks" in self.model_fields_set and self.row_blocks is None:
-            raise ValueError("omit row_blocks instead of passing null")
-        if "document_links" in self.model_fields_set:
-            if self.document_links is None:
-                raise ValueError("omit document_links instead of passing null")
-            if self.entry_version != 13:
-                raise ValueError("document_links requires Catalog entry version 13")
-        return self
-
-    def dumped(self) -> dict:
-        return self.model_dump(exclude_none=True)
-
-    def setting(self, name: str) -> Any:
-        value = getattr(self, name, None)
-        if name == "candidates":
-            return discovery.CANDIDATES if value is None else value
-        return DEFAULTS[self.defaults][name] if value is None else value
 
 
 class BudgetRefused(ValueError):

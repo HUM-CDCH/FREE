@@ -7,6 +7,8 @@ import {
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   rmdirSync,
   rmSync,
   symlinkSync,
@@ -19,7 +21,9 @@ import { dirname, join, resolve } from 'node:path'
 import { OCR_MODELS, OCR_MODEL_LABELS, models, ocrModelKind } from '../src/models.ts'
 import { download } from '../src/download.ts'
 import { modelFolder, Preparation } from '../src/preparation.ts'
-import { tesseract, tesseractUrl } from '../src/tesseract.ts'
+import { pythonEnvironment, readerEnvironment } from '../src/python-env.ts'
+import { rapidocr, rapidocrUrl } from '../src/rapidocr.ts'
+import wheel from '../../parsing_service/src/kei_exp/kie/vision/desktop_rapidocr.json' with { type: 'json' }
 const root = resolve('private-models')
 const layout = { kind: 'layout', revision: models.layout.revision }
 const ocr = { kind: 'ocr', revision: models.ocr.revision }
@@ -277,41 +281,155 @@ test('models.surya manifest and OCR model helpers are valid', () => {
   }
 })
 
-test('Tesseract uses only pinned files and never becomes a PDF model', async t => {
+test('RapidOCR accepts only the confirmed PyPI wheel and stays separate from import OCR', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'free-positioning-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const p = new Preparation(dir, async (_, assets) => {
-    assert.equal(assets.length, 5)
-    for (const asset of assets) {
-      const expected = asset.name.endsWith('.whl') ? 'files.pythonhosted.org' : 'raw.githubusercontent.com'
-      assert.equal(new URL(tesseractUrl(asset)!).hostname, expected)
-      assert.throws(() => tesseractUrl({ ...asset, name: '../other' }))
-      assert.throws(() => tesseractUrl({ ...asset, sha256: 'a'.repeat(64) }))
-    }
-  })
-  assert.equal(p.tesseractFolder, undefined)
-  assert.equal('tesseract' in p.local.models, false)
-  const item = p.inventory().find(i => i.kind === 'tesseract')
-  assert.throws(() => p.start({ kind: 'tesseract', revision: 'bad' }))
-  if (!tesseract) return assert.equal(item, undefined)
-  assert.ok(item)
-  assert.equal(item.size, tesseract.files.reduce((sum, file) => sum + file.size, 0))
-  const request = { kind: item.kind, revision: item.revision }
-  assert.throws(() => p.start({ ...request, url: 'https://example.org/' }))
+  const transfers = []
+  const p = new Preparation(dir, async (_, assets) => { transfers.push(assets) })
+  const { name, size, sha256, url } = wheel
+  assert.equal(name, 'rapidocr-3.10.1-py3-none-any.whl')
+  assert.match(sha256, /^[0-9a-f]{64}$/)
+  assert.equal(size, 27_292_350)
+  assert.equal(new URL(url).origin, 'https://files.pythonhosted.org')
+  assert.equal(new URL(url).pathname.split('/').at(-1), name)
+  const kind = 'rapidocr'
+  const repo = 'pypi/rapidocr'
+  const revision = sha256.slice(0, 40)
+  const request = { kind, revision }
+  const asset = { repo, revision, name, size, sha256 }
+  assert.deepEqual(p.inventory().filter(i => i.kind === kind), [
+    { ...request, repo, size, installed: false, partialBytes: 0 },
+  ])
+  assert.equal(kind in p.local.models, false)
+  assert.equal(rapidocrUrl(asset), url)
+  for (const change of [{ repo: 'other/host' }, { revision: '0'.repeat(40) }, { name: '../other' },
+                        { size: size + 1 }, { sha256: 'a'.repeat(64) }]) {
+    assert.throws(() => rapidocrUrl({ ...asset, ...change }), /invalid_request/)
+  }
+  for (const change of [{ kind: 'obsolete' }, { revision: 'bad' }, { url }, { repo }, { name }]) {
+    const invalid = { ...request, ...change }
+    assert.throws(() => p.start(invalid), /invalid_request/)
+    assert.throws(() => p.startBatch({ items: [request, invalid] }), /invalid_request/)
+  }
+  assert.deepEqual(transfers, [])
+  assert.deepEqual(readdirSync(dir), [])
   p.startBatch({ items: [request] })
   await p.finish()
   assert.equal(p.read()?.state, 'ready')
-  const folder = modelFolder(dir, 'tesseract')
-  mkdirSync(folder, { recursive: true })
-  for (const file of tesseract.files) {
-    const path = join(folder, file.name)
-    writeFileSync(path, '')
-    truncateSync(path, file.size)
+  assert.deepEqual(transfers, [[asset]])
+})
+
+test('RapidOCR refuses redirects and never sends credentials or tries another source', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'free-pypi-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const requests = []
+  const p = new Preparation(dir, (root, assets, signal, report) =>
+    download(root, assets, signal, report, async (url, init) => {
+      requests.push({ url, init })
+      return new Response(null, { status: 302, headers: { location: 'https://example.invalid/elsewhere' } })
+    }))
+  p.start({ kind: 'rapidocr', revision: rapidocr.revision })
+  await p.finish()
+  assert.equal(p.read()?.state, 'failed')
+  assert.equal(requests.length, 1)
+  const [{ url, init }] = requests
+  assert.equal(url, wheel.url)
+  assert.equal(init.redirect, 'error')
+  assert.equal(init.credentials, 'omit')
+  assert.deepEqual([...new Headers(init.headers)], [['accept-encoding', 'identity']])
+  assert.equal(existsSync(join(modelFolder(dir, 'rapidocr'), wheel.name)), false)
+})
+
+test('RapidOCR is enabled only for a freshly verified local wheel, even with hostile host settings', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'free-rapidocr-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  // Keep the published filename and use locally hashed synthetic bytes, never a Python installation.
+  const bytes = Buffer.from('offline model data')
+  const sha256 = createHash('sha256').update(bytes).digest('hex')
+  const pinned = { ...rapidocr }
+  t.after(() => { Object.assign(rapidocr, pinned) })
+  Object.assign(rapidocr, {
+    revision: sha256.slice(0, 40), files: [{ name: wheel.name, size: bytes.length, sha256 }],
+  })
+  const folder = modelFolder(dir, 'rapidocr')
+  const path = join(folder, wheel.name)
+  const legacy = join(dir, 'previous-component')
+  mkdirSync(legacy)
+  writeFileSync(join(legacy, wheel.name), bytes)
+  for (const [key, value] of Object.entries({
+    FREE_SCAN_MARKS: '1', FREE_RAPIDOCR_DIR: legacy, FREE_DESKTOP: '0',
+    PYTHONPATH: legacy, HF_HUB_OFFLINE: '0', OPENAI_API_KEY: 'synthetic',
+  })) {
+    const before = process.env[key]
+    t.after(() => {
+      if (before === undefined) delete process.env[key]
+      else process.env[key] = before
+    })
+    process.env[key] = value
   }
-  assert.equal(p.tesseractFolder, folder)
-  assert.deepEqual(await p.verify('tesseract'), { kind: 'tesseract', valid: false })
-  p.remove('tesseract')
-  assert.equal(p.tesseractFolder, undefined)
+  const signal = new AbortController().signal
+  let requests = 0
+  const p = new Preparation(dir, (root, assets, signal, report) =>
+    download(root, assets, signal, report, async () => {
+      requests++
+      return new Response(bytes)
+    }))
+  const source = join(dir, 'source')
+  const off = pythonEnvironment(source)
+  assert.equal(off.FREE_DESKTOP, '1')
+  assert.equal(off.FREE_SCAN_MARKS, '0')
+  assert.ok(!('FREE_RAPIDOCR_DIR' in off))
+  assert.ok(!('OPENAI_API_KEY' in off))
+  assert.equal(off.PYTHONPATH, source)
+  assert.equal(off.HF_HUB_OFFLINE, '1')
+  assert.equal(off.TRANSFORMERS_OFFLINE, '1')
+  const environment = () => readerEnvironment(source, p, signal)
+  assert.deepEqual(await environment(), off)
+  assert.equal(requests, 0)
+  assert.equal(folder, join(dir, rapidocr.revision, 'pypi--rapidocr'))
+  const request = { kind: 'rapidocr', revision: rapidocr.revision }
+  p.start(request)
+  await p.finish()
+  assert.equal(p.read()?.state, 'ready')
+  assert.equal(requests, 1)
+  assert.deepEqual(readdirSync(folder), [wheel.name])
+  assert.deepEqual(readFileSync(path), bytes)
+  const on = { ...off, FREE_SCAN_MARKS: '1', FREE_RAPIDOCR_DIR: folder }
+  assert.deepEqual(await environment(), on)
+  assert.deepEqual(await p.verify('rapidocr'), { kind: 'rapidocr', valid: true })
+  assert.deepEqual(await readerEnvironment(source, new Preparation(dir), signal), on)
+  await assert.rejects(readerEnvironment(source, p, AbortSignal.abort()), { name: 'AbortError' })
+
+  // An unrelated transfer must not silently change a reader's word index on Resume.
+  const gate = Promise.withResolvers<void>()
+  const busy = new Preparation(dir, () => gate.promise)
+  busy.start(layout)
+  try {
+    assert.deepEqual(await readerEnvironment(source, busy, signal), on)
+  } finally {
+    gate.resolve()
+    await busy.finish()
+  }
+
+  const extra = join(folder, 'extra')
+  writeFileSync(extra, 'unlisted')
+  assert.deepEqual(await environment(), off)
+  unlinkSync(extra)
+  const linked = join(dir, 'alias')
+  linkSync(path, linked)
+  assert.deepEqual(await environment(), off)
+  unlinkSync(linked)
+  assert.deepEqual(await environment(), on)
+  writeFileSync(path, Buffer.alloc(bytes.length))
+  assert.deepEqual(await p.verify('rapidocr'), { kind: 'rapidocr', valid: false })
+  assert.deepEqual(await environment(), off)
+  assert.equal(requests, 1)
+  writeFileSync(extra, 'unrelated')
+  p.remove('rapidocr')
+  assert.equal(existsSync(path), false)
+  assert.equal(readFileSync(extra, 'utf8'), 'unrelated')
+  assert.deepEqual(await environment(), off)
+  assert.deepEqual(readFileSync(join(legacy, wheel.name)), bytes)
 })
 
 test('Preparation.inventory detects missing, partial, complete, extra, and symlinked files', (t) => {
@@ -328,7 +446,7 @@ test('Preparation.inventory detects missing, partial, complete, extra, and symli
       ['ocr', false, 0],
       ['embedding', false, 0],
       ['support', false, 0],
-      ...(tesseract ? [['tesseract', false, 0]] : []),
+      ['rapidocr', false, 0],
     ],
   )
   const folder = join(dir, models.layout.revision, models.layout.repo.replace('/', '--'))

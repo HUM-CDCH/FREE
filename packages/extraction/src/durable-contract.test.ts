@@ -5,7 +5,11 @@ import { test } from 'node:test'
 import { batchExecutionStatus } from './batch.js'
 import { medianPageRate } from './conversion-estimate.js'
 import { durableCellApprovalSchema, durableValueSchema, plannedRecords } from './durable-contract.js'
-import { plainEvidenceLink, unifiedEvidenceLink } from './kei-evidence.js'
+import { boxEvidenceSchema, evidenceAnchorIdOf, plainEvidenceLink, unifiedEvidenceLink } from './kei-evidence.js'
+import { projectEvidenceLink } from './durable-review.js'
+import { correctionSourceContext, stripDisplayEvidence } from './durable-feedback.js'
+import { segmentPage, type ParsedDocument } from './parsed-document.js'
+import { originPages } from './value-disagreement.js'
 import { cellNode, tableCellReview } from './table-cell-review.js'
 import { reviewedValue } from './value-disagreement.js'
 import type { SchemaNode } from './schema.js'
@@ -106,6 +110,7 @@ test('Python version-3 producer Evidence satisfies the durable producer contract
   for (const link of fixture.artifact.evidence) {
     const producer = durableValueSchema.shape.evidence.element.shape.producer.parse(link)
     assert.deepEqual(producer.path, link.path)
+    assert.ok('segment' in producer)
     assert.equal(producer.segment, link.segment)
   }
 })
@@ -294,4 +299,127 @@ test('plannedRecords preserves segment, page, ranges, recordId and entryOrdinal 
     { ordinal: 3, segment: 'p3_s0', page: 3 },
     { ordinal: 4, segment: null, page: null },
   ])
+})
+
+test('boxEvidenceSchema, anchor IDs, projection ordering, page segments, disagreements, and feedback context', () => {
+  const boxed = {
+    kind: 'box' as const,
+    path: ['records', 0, 'total'],
+    page: 3,
+    boxes_pt: [[72, 104.5, 181, 116] as [number, number, number, number]],
+    text: '123.45',
+    source: 'pdf' as const,
+    support: 'literal' as const,
+  }
+  const pageOnly = {
+    kind: 'box' as const,
+    path: ['records', 0, 'note'],
+    page: 3,
+    text: '',
+    source: 'ocr' as const,
+    support: 'supporting' as const,
+  }
+  assert.deepEqual(boxEvidenceSchema.parse(boxed), boxed)
+  assert.deepEqual(boxEvidenceSchema.parse(pageOnly), pageOnly)
+  assert.equal(boxEvidenceSchema.safeParse({ ...boxed, boxes_pt: [] }).success, false)
+  assert.equal(boxEvidenceSchema.safeParse({ ...boxed, boxes_pt: Array.from({ length: 65 }, () => [1, 2, 3, 4]) }).success, false)
+  assert.equal(boxEvidenceSchema.safeParse({ ...boxed, boxes_pt: [[10, 20, 10, 30]] }).success, false)
+
+  const boxedAnchorId = evidenceAnchorIdOf(boxed)
+  assert.equal(boxedAnchorId, 'b_p3_7200_10450_18100_11600')
+  assert.equal(evidenceAnchorIdOf({ kind: 'box', page: 2, boxes_pt: [[10, 20.5, 50.25, 32.75], [10.125, 40, 72.125, 50]] }),
+    'b_p2_1000_2050_5025_3275_1013_4000_7213_5000')
+  assert.equal(evidenceAnchorIdOf(pageOnly), 'p3')
+
+  const value = {
+    id: 'total-val',
+    recordId: 'rec-0',
+    fieldId: 'total',
+    path: ['records', 0, 'total'],
+    selectionId: randomUUID(),
+    schemaRevisionId: randomUUID(),
+    node: { id: 'total', name: 'total', type: 'number' as const },
+    modelValue: 123.45,
+    evidence: [{ anchorId: boxedAnchorId, occurrenceIds: [`${boxedAnchorId}_0`], producer: boxed }],
+    grounding: 'grounded' as const,
+    processing: 'saved' as const,
+    lineage: [],
+  }
+  assert.deepEqual(durableValueSchema.parse(value).evidence[0]?.producer, boxed)
+  assert.equal(durableValueSchema.safeParse({ ...value, evidence: [{ ...value.evidence[0], anchorId: 'p3' }] }).success, false)
+  assert.equal(durableValueSchema.safeParse({
+    ...value,
+    evidence: [{ ...value.evidence[0], producer: { ...boxed, path: ['records', 1, 'total'] } }],
+  }).success, false)
+
+  // Must match `kind === 'box'` BEFORE `'support' in producer` so no v3 `grounding` object is fabricated.
+  const projected = projectEvidenceLink(boxed, boxedAnchorId)
+  assert.deepEqual(projected, {
+    resultPath: ['records', 0, 'total'],
+    evidenceAnchorId: boxedAnchorId,
+    page: 3,
+    precision: 'segment',
+    verbatim: true,
+    valueBoxes: [{ x0: 72, y0: 104.5, x1: 181, y1: 116 }],
+  })
+  assert.equal('grounding' in projected, false)
+
+  const projectedPageOnly = projectEvidenceLink(pageOnly, 'p3')
+  assert.deepEqual(projectedPageOnly, {
+    resultPath: ['records', 0, 'note'],
+    evidenceAnchorId: 'p3',
+    page: 3,
+    precision: 'segment',
+    verbatim: false,
+  })
+
+  assert.equal(segmentPage('p3'), 3)
+  assert.equal(segmentPage('p0'), null)
+  assert.equal(originPages(['p3', 'p4']), 'pp. 3–4')
+  const disputed = durableValueSchema.parse({
+    ...value,
+    modelValue: null,
+    grounding: 'ungrounded',
+    evidence: [],
+    disagreement: [{ path: [], alternatives: [{ value: 10, segments: ['p3'] }, { value: 12, segments: ['p4'] }] }],
+  })
+  assert.deepEqual(disputed.disagreement?.[0]?.alternatives.map(a => a.segments), [['p3'], ['p4']])
+  assert.equal(durableValueSchema.safeParse({ ...value, modelValue: null }).success, false)
+  const segProducer = {
+    path: ['records', 0, 'total'] as (string | number)[],
+    segment: 'p3_s0',
+    page: 3,
+    bbox_pt: null,
+    verbatim: true,
+    linked_by: 'verification' as const,
+    support: 'literal' as const,
+    item: null,
+    spans: [{ segment: 'p3_s0', start: 0, end: 6 }],
+    alternatives: [],
+    precision: 'segment' as const,
+    raw: '123.45',
+  }
+  const mixedEvidence = [...value.evidence, { anchorId: 'a_p3_s0', occurrenceIds: [], producer: segProducer }]
+  assert.equal(durableValueSchema.safeParse({ ...value, evidence: mixedEvidence }).success, true)
+  assert.equal(
+    durableValueSchema.safeParse({ ...value, modelValue: null, evidence: mixedEvidence }).success,
+    false,
+  )
+
+  assert.deepEqual(plannedRecords([{ ordinal: 2, scope: { page: 2, line: 5, row: 1 }, recordId: 'vr-2' }]), [
+    { ordinal: 2, segment: null, page: 2, recordId: 'vr-2' },
+  ])
+
+  const stripped = stripDisplayEvidence(value.evidence)
+  assert.equal('boxes_pt' in (stripped[0]?.producer as Record<string, unknown>), false)
+  assert.deepEqual(stripped[0]?.producer, {
+    kind: 'box', path: ['records', 0, 'total'], page: 3, text: '123.45', source: 'pdf', support: 'literal',
+  })
+
+  const emptyDoc = { evidence_index: { anchors: [] } } as unknown as ParsedDocument
+  const ctx = correctionSourceContext(emptyDoc, 'fallback markdown', value, [{ anchorId: boxedAnchorId, occurrenceIds: [`${boxedAnchorId}_0`] }])
+  assert.deepEqual(ctx.source, {
+    scope: 'correction-anchors',
+    excerpts: [{ anchorId: boxedAnchorId, occurrenceIds: [`${boxedAnchorId}_0`], text: '123.45' }],
+  })
 })

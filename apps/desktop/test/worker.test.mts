@@ -47,6 +47,50 @@ function setup(t, mode = 'one', hook?, overrides = {}) {
   }
   return { id, q, db, asks, startJob }
 }
+test('PDF calls reject mismatched images, injected metadata, wrong roles and budget drift before dispatch', async t => {
+  const target = { provider: 'vllm', contextTokens: 32768, maxTokens: 1024 }
+  const inputs = { target, reasoningTarget: target, replayKeyVersion: 4, options: { strategy: 'catalog', reader: 'vision-v1' } }
+  for (const [mode, error] of [
+    ['one', 'reader_failed'],
+    ['vision-digest', 'stale_source'],
+    ['vision-metadata', 'reader_failed'],
+    ['vision-text', 'reader_failed'],
+    ['vision-budget', 'invalid_budget'],
+    ['vision-index', 'invalid_budget'],
+    ['vision-window', 'invalid_budget'],
+    ['vision-role', 'reader_failed'],
+    ['vision-verifier-role', 'reader_failed'],
+    ['vision-overrun', 'invalid_budget'],
+  ]) {
+    const { id, q, asks, startJob } = setup(t, mode, undefined, inputs)
+    await startJob(() => ({ ...reply, inputTokens: 2001 })).worker.finished
+    assert.equal(q.get(id).error, error, mode)
+    assert.equal(asks.length, mode === 'vision-overrun' ? 1 : 0, mode)
+    assert.equal(q.get(id).version, 0)
+    assert.deepEqual(q.unknown(id), [])
+  }
+  const { id, q, asks, startJob } = setup(t, 'vision-legacy', undefined, { ...inputs, replayKeyVersion: 3,
+    options: { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } } })
+  await startJob().worker.finished
+  assert.equal(q.get(id).error, 'reader_failed')
+  assert.equal(asks.length, 0)
+})
+
+test('PDF calls reject injected guidance, incomplete audits and examples on independent verification', async t => {
+  const target = { provider: 'vllm', contextTokens: 32768, maxTokens: 1024 }
+  const inputs = { target, replayKeyVersion: 4, options: { strategy: 'catalog', reader: 'vision-v1' } }
+  const node = { id: 'title', name: 'title', type: 'string' }
+  const guidance = [{ id: 'safe', candidate: { node, fieldId: node.id, value: 'sample', meaning: 'c'.repeat(64) } }]
+  for (const mismatch of ['unknown', 'value', 'missing', 'omission', 'duplicate', 'verify', 'digest']) {
+    const { id, q, asks, startJob } = setup(t, 'vision-audit-' + mismatch, undefined, inputs)
+    await startJob(() => reply, { guidance }).worker.finished
+    assert.equal(q.get(id).error, 'reader_failed', mismatch)
+    assert.equal(asks.length, 0)
+    assert.equal(q.get(id).version, 0)
+    assert.deepEqual(q.unknown(id), [])
+  }
+})
+
 for (const mode of ['one', 'empty', 'two'])
   test('normal ' + mode, async (t) => {
     const { id, q, asks, startJob } = setup(t, mode)
@@ -353,7 +397,8 @@ test('screenGuidance drops any candidate containing a secret and retains safe ca
   const safe = { id: 'g-safe', candidate: { fieldId: 'f1', value: 'Alpine Flora', sourceContext: '{"text":"clean"}' } }
   const leakyValue = { id: 'g-leaky-val', candidate: { fieldId: 'f1', value: 'sk-live-secret-123', sourceContext: '{}' } }
   const leakyContext = { id: 'g-leaky-ctx', candidate: { fieldId: 'f1', value: 'clean', sourceContext: '{"text":"https://auth.openai.com/oauth/authorize?code=1"}' } }
-  const screened = await screenGuidance([safe, leakyValue, leakyContext], async (texts) =>
+  const leakyKey = { id: 'g-leaky-key', candidate: { fieldId: 'f1', value: [{ 'sk-live-secret-123': 'clean' }] } }
+  const screened = await screenGuidance([safe, leakyValue, leakyContext, leakyKey], async (texts) =>
     texts.some((t) => t.includes('sk-live-secret-123') || t.includes('auth.openai.com')),
   )
   assert.deepEqual(screened.map((g) => g.id), ['g-safe'])

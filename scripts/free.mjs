@@ -366,7 +366,7 @@ export function parsingGpuComposeArguments(environment = process.env, execute = 
     'codex-cli': 'Codex', 'claude-code': 'Claude Code', 'openai-compatible': 'OpenAI-compatible',
   }[environment.KEI_EXTRACT_PROVIDER]
   if (provider && mode !== 'off')
-    throw new Error(`${provider} extraction requires FREE_GPU=off. Configure an external OCR server through a Compose overlay for scans.`)
+    throw new Error(`${provider} extraction requires FREE_GPU=off.`)
   if (mode === 'off') return []
   if (mode === 'shared') {
     console.log('Models: using the model servers another stack shares on the free-models network.')
@@ -385,7 +385,8 @@ export function parsingGpuComposeArguments(environment = process.env, execute = 
   }
   if (mode === 'required')
     throw new Error(`GPU access was required but Docker GPU access failed: ${probe.stderr || probe.error || 'no GPU found'}`)
-  console.log('Docker GPU unavailable. PDFs with fully readable native text can still be parsed. Scans require an OCR server. ' +
+  console.log('Docker GPU unavailable. Default PDF indexing uses PDFium and local RapidOCR when enabled. ' +
+    'New extractions require an image-capable model. ' +
     (probe.stderr?.trim() || probe.error?.message || 'No NVIDIA GPU found.'))
   return []
 }

@@ -10,7 +10,7 @@ from pathlib import Path
 import requests
 
 from kei_exp.kie.extract import retained, run, tokens
-# Load the value-mark dependencies (including desktop_tesseract.json) before spending any inference time.
+# Load the value-mark dependencies before spending any inference time.
 from kei_exp.kie.extract import scan_mark as _scan_mark  # noqa: F401
 from kei_exp.kie.extract.calls import Call, GroundingDeadline
 from kei_exp.kie.extract.llm import OpenAIChat, Reply, _reply

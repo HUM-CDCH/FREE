@@ -57,11 +57,11 @@ How FREE applies an Extraction Schema to Source Context: Article or Catalog. The
 _Avoid_: document type, extraction mode, profile
 
 **Article Extraction Strategy**:
-An Extraction Strategy whose result is exactly one document-level object (Record Scope `document`), which may contain arrays. Its values are gathered from the complete canonical Source Context, in separate parts when the whole source does not fit one model call; a model call then settles each place to the document's own reading and keeps the list items that belong to the document, and readings it cannot settle stay a Value Disagreement.
+An Extraction Strategy with one document-level object (Record Scope `document`), which may contain arrays. The [PDF reader](docs/adr/0050-vision-first-extraction-and-box-evidence.md) combines readings in page order. Scalar readings it cannot reconcile stay a Value Disagreement. Derived answers require independently checked premises. Earlier text methods retain their original semantics on replay.
 _Avoid_: article mode, narrative mode, direct extraction
 
 **Catalog Extraction Strategy**:
-An Extraction Strategy whose result is a collection of record objects (Record Scope `records`), each of which may contain arrays. It discovers the repeated records in canonical Source Context, extracts each separately, and combines them under the result's records collection; an empty collection is a valid result. Unified is the only Catalog method. When a top-level record field declares `recordIdentity: true`, non-adjacent repeated occurrences sharing that identifier merge into the first entry seen ([ADR 0048](docs/adr/0048-schema-declared-record-identity-reconciles-catalog-discovery.md)).
+An Extraction Strategy whose result is a collection of record objects (Record Scope `records`), each of which may contain arrays. The [PDF reader](docs/adr/0050-vision-first-extraction-and-box-evidence.md) reads records and document fields together. An empty collection is valid. A declared `recordIdentity` can reconcile non-adjacent occurrences with the same identifier. Case and spacing differences do not split a record. Punctuation inside a code is significant. The first occurrence supplies the spelling and position.
 _Avoid_: catalog mode, hierarchical extraction, schema-guided extraction
 
 **Record Scope**:
@@ -133,11 +133,11 @@ be undone; it is never approved or rejected, and review does not wait on it
 _Avoid_: status, vote, review draft
 
 **Value Disagreement**:
-A saved value whose readings in separate parts of the source differ at one
-place, and that resolution did not settle: the field itself or a value nested
-in its objects, never inside a list. When an Article is read in parts, the model
-first settles each such place with a reading or none (ADR 0019); a place it
-leaves unsure, or that a failed resolution left, stays a Value Disagreement.
+A saved value with distinct readings of the same field or a scalar nested
+in its objects, outside lists. The PDF reader keeps conflicting readings
+from different windows or fragments for Review (ADR 0050). For historical
+Article selections the model first tries to settle each such place
+(ADR 0019). Any disagreement it leaves unresolved remains available.
 FREE leaves that place empty and keeps each distinct reading as an alternative,
 with where it was read; it picks none and marks them not checked. Approving it
 means choosing one alternative per place; an edit or a rejection also decides
@@ -178,8 +178,7 @@ rather than invented.
 _Avoid_: citation, source, provenance, annotation text
 
 **Evidence Anchor**:
-An exact location in a source document to which evidence is linked, identifying
-source text or a table cell without requiring visual geometry.
+A location in a source document to which Evidence is linked. A text anchor identifies source text or a table cell. The [PDF reader](docs/adr/0050-vision-first-extraction-and-box-evidence.md) creates `kind: "box"` anchors with a physical page and ordered boxes in displayed PDF points, computed from visible PDF or OCR words. A page reference without a verified location leaves the value visibly ungrounded.
 _Avoid_: citation anchor, model reference, highlight
 
 **Model Connection**:
@@ -195,23 +194,23 @@ The Capability Route for generating an Extraction Schema and proposing changes t
 _Avoid_: extraction route, extraction model, ext route
 
 **Extraction Model Choice**:
-The choice of extraction models by role. The field model reads values off the source for the Extraction Schema. The reasoning model decides where records start, which passage grounds a value and which competing candidate is right. Studio uses the Parsing Service, with the deployment's default for an unchosen role. Desktop uses the configured local or remote model connections. A vLLM NuExtract field model needs a separate reasoning model for reasoning work.
+A Researcher Account's choice of the Parsing Service's extraction models by role. For PDF reading the *field model* reads values from pages and the *reasoning model* independently checks derived answers. Both must accept page images. A role left unchosen uses the deployment's default. Historical readers retain their original division of work. The choice is separate from Capability Routes and names no Model Connection. Desktop uses its selected destinations directly.
 _Avoid_: extraction model, extraction route, model setting
 
 **Extraction Method Settings**:
-A Researcher Account's saved choices, per Extraction Strategy, of how future Extractions run, set on the Model Configuration page's Advanced tab. Unset settings use the service defaults. Studio explicitly records the shared Article default that the Parsing Service uses when Article settings are omitted: the whole source, with large checks in windows. They never edit an Extraction Schema: whether verification follows the schema's evidence policies is a setting, the policies are the schema's.
+The versioned settings that specify how a strategy reads its source. New single and batch Extractions pin `reader: "vision-v1"` for either strategy. Advanced text-reader settings remain part of historical selections. They cannot change the reader for a new Extraction. Evidence policies belong to the Extraction Schema.
 _Avoid_: preset, profile, pipeline configuration, advanced extraction
 
 **Extraction Method**:
-What one Extraction is admitted with and pinned to: its Extraction Strategy, Extraction Model Choice and the applicable Extraction Method Settings, including the unified Catalog's defaults version; an Article Extraction recorded without settings ran the whole source. A producing input selection's method stays fixed during execution, apart from explicit version migrations. Extraction details distinguish stored settings from the historical execution records kept in plans and snapshots.
+What one Extraction is admitted with and pinned to, comprising its Extraction Strategy, Extraction Model Choice and Extraction Method Settings. Its reader stays fixed through Resume and Change inputs. Extraction details distinguish the selected method from execution records kept in plans and Snapshots.
 _Avoid_: current settings, configuration, method profile
 
 **Unified Catalog Method**:
-The sole, versioned method for single and batch Catalog Extractions: it discovers records over the complete admitted source and gives every nonblank source range a disposition. Only defaults version 12 is admitted; the number is the run's provenance, never a switch. Each value is read once: code links Evidence when it locates the value in the record's own text, or a supporting passage for a field that allows one. A record field with a typed reading and an unmatched value or quote remains available for review. A located quote that does not print that value can supply supporting Evidence. With the lexical document pin, a settled top-level quoted document scalar can have Evidence when the source prints it. Missing or unlocated document quotes leave only a diagnostic candidate. A field whose policy takes no Evidence has none. A value inherited from a heading requires an independent reading that agrees with the candidate and checks intervening source for supersession. Evidence retains the record context separately from the value's source spans. There is no Pro mode: the verification switch that judged every value again is retired. Children discovery is pipelined for settled records: the schema defines peer records, enclosing records retain separately discovered children, and explicitly identified shared table qualifications inform field interpretation without becoming record text. It needs no recipe, language, numbering convention, field name or particular model.
+The historical text method for Catalog. It discovers entries in canonical text, assigns each nonblank source range a disposition, then reads each record in context. Defaults version 12 and the entry version identify its behaviour. Existing selections keep their discovery rules, quoted readings, document links, child records and Evidence on replay.
 _Avoid_: generic Catalog, recipe Catalog, model discovery
 
 **Ingestion Model Choice**:
-A Researcher Account's choice of the Parsing Service's OCR model (text recognition for scanned pages and textless embedded artwork) and layout model (the detector that cuts scanned pages into regions); it names no Model Connection. Each new ingestion or reprocessing freezes it at admission; native PDF text uses neither model, except that its textless artwork, its blocks with undecodable font glyphs and its unreadable tables are read by the OCR model, and a role left unchosen uses the deployment's default.
+A Researcher Account's optional choice of OCR and layout models for service ingestion. New ingestions and reprocessing pin the choice. With the ordinary PDF settings the service uses the local page index. Explicit model choices request transcription. Existing revisions keep their original representation. The choice names no Model Connection.
 _Avoid_: OCR setting, parser model
 
 **Interaction Route**:

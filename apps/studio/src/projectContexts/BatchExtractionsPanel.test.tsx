@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
 
-import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import '@testing-library/jest-dom/vitest'
 import {
   act,
@@ -49,9 +48,8 @@ vi.mock('../savedMethod', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../savedMethod')>()),
   useSavedMethod: () => saved,
 }))
-// The account keeps every service default, which an Article run records explicitly.
-const DEFAULTS_HEADLINE = 'Service defaults · Full source · Plain text · Source-label verification · Large checks in windows'
-const SERVICE_DEFAULTS = { models: null, settings: { article: REFERENCE_ARTICLE } }
+const DEFAULTS_HEADLINE = 'PDF page reader'
+const SERVICE_DEFAULTS = { models: null, settings: { reader: 'vision-v1' } }
 
 const projectContextId = '51000000-0000-4000-8000-000000000001'
 const schemaRevisionId = '51000000-0000-4000-8004-000000000001'
@@ -1344,8 +1342,8 @@ describe('BatchExtractionsPanel', () => {
     ).toBeDisabled()
   })
 
-  it('shows the saved advanced settings; a method_changed refusal opens them with a refresh and no run failure', async () => {
-    const message = 'Your saved advanced settings changed after this summary was shown. Nothing was started; review the updated summary and start again.'
+  it('shows the saved extraction settings; a method_changed refusal opens them with a refresh and no run failure', async () => {
+    const message = 'Your saved extraction settings changed after this summary was shown. Nothing was started; review the updated summary and start again.'
     const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.startsWith('/api/schema-revisions?')) return response({ revisions: [] })
@@ -1380,7 +1378,7 @@ describe('BatchExtractionsPanel', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Custom Batch Extraction' }))
     await screen.findByLabelText('Extraction Template fields')
-    expect(screen.getByText(`Saved advanced settings: ${DEFAULTS_HEADLINE}`)).toBeInTheDocument()
+    expect(screen.getByText(`Extraction settings: ${DEFAULTS_HEADLINE}`)).toBeInTheDocument()
     fireEvent.click(screen.getByText('Failed.pdf').closest('label')!.querySelector('input')!)
     fireEvent.click(await enabledRun('Run 1 Source Document'))
 
@@ -1460,7 +1458,7 @@ describe('BatchExtractionsPanel', () => {
     await waitFor(() => expect(strategy).toBeEnabled())
     expect(strategy).toHaveValue('')
     expect(strategy).toHaveAccessibleDescription(help)
-    expect(screen.queryByText(/Saved advanced settings/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Extraction settings/)).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Run 1 Source Document' })).toBeDisabled()
 
     fireEvent.change(strategy, { target: { value: 'ARTICLE' } })
@@ -1542,7 +1540,7 @@ describe('BatchExtractionsPanel', () => {
     expect(screen.queryAllByRole('alert')).toHaveLength(0)
   })
 
-  it('with the unified Catalog enabled, a Catalog batch submits the same unified method as a single run', async () => {
+  it('a Catalog batch submits the same PDF reader as a single run', async () => {
     const posted: unknown[] = []
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -1581,11 +1579,11 @@ describe('BatchExtractionsPanel', () => {
     await screen.findByLabelText('Extraction Template fields')
     await waitFor(() => expect(screen.getByLabelText('Batch extraction strategy')).toBeEnabled())
     fireEvent.change(screen.getByLabelText('Batch extraction strategy'), { target: { value: 'CATALOG' } })
-    expect(await screen.findByText('Saved advanced settings: Many records per document, defaults version 12')).toBeInTheDocument()
+    expect(await screen.findByText('Extraction settings: PDF page reader')).toBeInTheDocument()
     fireEvent.click(screen.getByText('Failed.pdf').closest('label')!.querySelector('input')!)
     fireEvent.click(await enabledRun('Run 1 Source Document'))
     await waitFor(() => expect(posted).toHaveLength(1))
-    expect(posted[0]).toMatchObject({ strategy: 'CATALOG', method: { models: null, settings: { unified: { defaults: 12 } } } })
+    expect(posted[0]).toMatchObject({ strategy: 'CATALOG', method: { models: null, settings: { reader: 'vision-v1' } } })
   })
 
 
@@ -1794,7 +1792,7 @@ describe('BatchExtractionsPanel', () => {
       expect.objectContaining({
         strategy: 'CATALOG',
         schemaRevisionId: appendedRevisionId,
-        method: { models: { fields: 'instruct' }, settings: { unified: { defaults: 12, input_tokens: 30_000, entry_version: 13, document_links: 'lexical' } } },
+        method: { models: { fields: 'instruct' }, settings: { reader: 'vision-v1' } },
       }),
     )
   })
@@ -2254,7 +2252,7 @@ describe('BatchExtractionsPanel', () => {
   })
 
   it('Run again shows the saved settings it submits; a method_changed refusal is shown there with a refresh', async () => {
-    const message = 'Your saved advanced settings changed after this summary was shown. Nothing was started; review the updated summary and start again.'
+    const message = 'Your saved extraction settings changed after this summary was shown. Nothing was started; review the updated summary and start again.'
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.startsWith('/api/batch-extractions?')) return response({ batchExtractions: [batch] })
@@ -2272,7 +2270,7 @@ describe('BatchExtractionsPanel', () => {
     renderPanel(vi.fn(), batchExtractionId)
 
     const rerun = await screen.findByRole('button', { name: 'Run again' })
-    expect(screen.getByText(`Saved advanced settings: ${DEFAULTS_HEADLINE}`)).toBeInTheDocument()
+    expect(screen.getByText(`Extraction settings: ${DEFAULTS_HEADLINE}`)).toBeInTheDocument()
     fireEvent.click(rerun)
     expect(await screen.findByText(message, { exact: false })).toHaveAttribute('role', 'alert')
     fireEvent.click(screen.getByRole('button', { name: 'Refresh summary' }))

@@ -71,7 +71,8 @@ test('an adopted pair of saved models resumes only the displayed selection and k
   const ws = new Workspace(q, lib, conns, engine, new Reviews(q), noAccess, render, noAccess)
   const assigned = await conns.add({ provider: 'codex-cli', model: 'instruction-model' })
   conns.assign({ extract: assigned.id })
-  const chosen = await conns.add({ provider: 'vllm', model: 'NuExtract3-FP8', baseUrl: 'https://example.invalid/v1' })
+  const textOnly = await conns.add({ provider: 'vllm', model: 'NuExtract3-FP8', baseUrl: 'https://example.invalid/v1' })
+  const chosen = await conns.add({ provider: 'vllm', model: 'Vision-Instruct', baseUrl: 'https://example.invalid/v1' })
   const { id: projectId } = lib.create('Selection')
   const source = await lib.importPDF(projectId, file)
   const { schemaRevisionId } = await ws.call('initializeSchemaRevision', { projectId, name: 'Test', definition })
@@ -85,20 +86,26 @@ test('an adopted pair of saved models resumes only the displayed selection and k
   const listing = await api.readExtractionModels()
   const fields = listing.models.find(model => model.repo.includes(chosen.model))!
   const reasoning = listing.models.find(model => model.repo.includes(assigned.model))!
-  assert.deepEqual(fields.roles, ['fields'])
+  const historical = listing.models.find(model => model.repo.includes(textOnly.model))!
+  assert.deepEqual(historical.roles, ['fields'])
+  assert.equal(historical.images, false)
+  assert.deepEqual(fields.roles, ['fields', 'reasoning'])
   const edit = await api.control(id, { id: randomUUID(), action: 'editing', expectedVersion: q.get(id).controlVersion })
   const selection = {
     targetId: fields.key, expectedVersion: edit.controlVersion, schemaRevisionId,
     method: activeMethod(null, {}, 'ARTICLE'),
   }
-  await assert.rejects(api.saveSelection(id, selection), { code: 'reasoning_model_required' })
+  await assert.rejects(api.saveSelection(id, { ...selection, targetId: historical.key }), { code: 'reasoning_model_required' })
+  await assert.rejects(api.saveSelection(id, { ...selection, targetId: historical.key, reasoningTargetId: reasoning.key }),
+    { code: 'vision_unsupported' })
   await api.saveSelection(id, { ...selection, reasoningTargetId: reasoning.key })
   const staged = q.get(id)
   await api.adoptSelection(id, {
     expectedVersion: staged.controlVersion, selectionId: staged.pendingSelection, reprocessValueIds: [],
   })
   const job = { ...q.get(id), unknown: 0 }
-  assert.equal(job.inputs.nuExtractVersion, 1)
+  assert.equal(job.inputs.nuExtractVersion, undefined)
+  assert.equal(job.inputs.replayKeyVersion, 4)
   const options = { job, currentTarget: assigned, callResume: (params: object) => ws.call('resume', params) }
   await assert.rejects(resumeExtractionFlow(options), /connection_changed/)
   await assert.rejects(resumeExtractionFlow({

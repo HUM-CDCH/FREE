@@ -151,6 +151,25 @@ test('inventory uses only packaged license texts and reports missing, linked and
   assert(!report.includes('/home/person') && !report.includes('../../../../outside'))
 })
 
+test('ONNX Runtime requires both license texts in the bundled package directory', (t) => {
+  const { base } = tree(t)
+  const root = join(base, 'staged')
+  const site = join(root, 'python', process.platform === 'win32' ? 'Lib' : 'lib/python3.13', 'site-packages')
+  const meta = join(site, 'onnxruntime-1.dist-info')
+  const pkg = join(site, 'onnxruntime')
+  mkdirSync(meta, { recursive: true })
+  mkdirSync(pkg)
+  writeFileSync(join(root, 'versions.json'), JSON.stringify({ packages: { onnxruntime: '1' } }))
+  writeFileSync(join(meta, 'METADATA'), 'Name: onnxruntime\nVersion: 1\nLicense: MIT License\n')
+  writeFileSync(join(pkg, 'LICENSE'), 'MIT')
+  writeFileSync(join(pkg, 'ThirdPartyNotices.txt'), 'Third-party notices')
+  assert.match(notices(root), /onnxruntime \| 1 \| MIT License \| .*onnxruntime\/LICENSE, .*onnxruntime\/ThirdPartyNotices\.txt/)
+
+  writeFileSync(join(pkg, 'LICENSE'), '  ')
+  rmSync(join(pkg, 'ThirdPartyNotices.txt'))
+  assert.match(notices(root), /GAP missing onnxruntime LICENSE, GAP missing onnxruntime ThirdPartyNotices\.txt/)
+})
+
 function tarHeader(name: string, size: number, typeflag = '0', mode = 0o644) {
   const hdr = Buffer.alloc(512, 0)
   hdr.write(name, 0, Math.min(Buffer.byteLength(name), 100), 'utf8')

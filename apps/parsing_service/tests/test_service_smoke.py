@@ -16,8 +16,7 @@ no token log and no `debug/` it was not asked for.
 Env: KEI_SMOKE_PDF — a readable PDF to parse instead of the generated native-text fixture (one of the consumer's own
 examples, say). It must be born-digital, for the reason above.
 
-Marked slow: it spawns a real worker process against the session's PostgreSQL and converts a whole document, most of
-the time being the worker's startup and Docling's model loading.
+Marked slow: it spawns a real worker process against the session's PostgreSQL and converts a whole document.
 """
 from __future__ import annotations
 
@@ -170,7 +169,8 @@ def test_a_document_is_parsed_and_its_evidence_served_over_http(service: Service
     assert manifest.page_count == pages
     assert sorted(manifest.pages) == list(range(1, pages + 1))
     assert manifest.recipe["source_sha256"] == source_sha256
-    assert manifest.recipe["transcriber"] == "native", "a born-digital document must need no model server"
+    assert manifest.recipe["transcriber"] == "page_index" and manifest.recipe["model"] is None
+    assert "pdf" in manifest.effective["word_sources"]
 
     parsed: dict[int, PageResult] = {}
     for number in sorted(manifest.pages):

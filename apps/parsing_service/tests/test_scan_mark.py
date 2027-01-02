@@ -1,25 +1,22 @@
 """Value marks placed from the page image (ADR 0031, "Scanned pages from the page image"): the rule over readings
 this file lays out, whose every word's place is therefore known; its alignment against every alignment enumerated;
-the reader over a canned Tesseract result; and `place_links` on a scan with no text layer, with a reader that
-answers from the generator's positions and, where Tesseract is installed, with Tesseract itself.
+the reader over known RapidOCR words, and placement on a scan with no text layer using
+both the generator's positions and the local CPU reader.
 """
-import io
 import random
-import shutil
-import subprocess
 import time
 from collections import OrderedDict
 
 import numpy as np
 import pypdfium2 as pdfium
 import pytest
-from PIL import Image
 
+from kei_exp.kie import local_ocr
 from kei_exp.kie.extract import scan_mark
 from kei_exp.kie.extract.scan_mark import GROW_PX, MARGIN_PX, PAD_PX, Scan, Word
 from kei_exp.kie.extract.value_mark import SCALE, place_links
 from kei_exp.pagefile import PageTable, TableCell
-from tests.test_value_mark import ADVANCE, PARAGRAPH, around, assert_at, block, located, write_pdf
+from tests.test_value_mark import ADVANCE, PARAGRAPH, SIZE, around, assert_at, block, located, write_pdf
 
 
 def lay(lines: list[str], x: int = 20) -> list[Word]:
@@ -294,65 +291,53 @@ def test_the_alignment_agrees_with_every_alignment_enumerated():
 
 # --- the reader ------------------------------------------------------------------------------------------------------
 
-HEADER = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
-ROWS = ("1\t1\t0\t0\t0\t0\t0\t0\t300\t200\t-1\t\n4\t1\t1\t1\t1\t0\t60\t58\t150\t20\t-1\t\n"
-        "5\t1\t1\t1\t1\t1\t60\t58\t50\t20\t96.1\tFound\n5\t1\t1\t1\t1\t2\t120\t60\t30\t18\t91.0\t1962,\n"
-        "5\t1\t1\t1\t2\t1\t60\t90\t40\t20\t12.0\t \n")
-
-
-def reading(monkeypatch, stdout: bytes = (HEADER + ROWS).encode(), code: int = 0, error: Exception | None = None):
-    calls = []
-
-    def run(command, **given):
-        calls.append((command, given))
-        if error:
-            raise error
-        return subprocess.CompletedProcess(command, code, stdout, b"")
-    monkeypatch.delenv("FREE_DESKTOP", raising=False)
-    monkeypatch.setattr(shutil, "which", lambda name, *a, **kw: None if isinstance(error, FileNotFoundError) else (
-        f"/usr/bin/{name}" if name == "tesseract" else None))
-    monkeypatch.setattr(subprocess, "run", run)
-    return calls
-
-
-def test_the_reader_gives_tesseracts_words_in_the_crops_own_pixels(monkeypatch):
-    calls = reading(monkeypatch)
-    crop = np.full((100, 200), 180, dtype=np.uint8)  # a grey page
+def test_the_reader_returns_words_in_crop_pixels_and_preserves_line_ids(monkeypatch):
+    # Half of the outer ring has each tone. The lower median should win.
+    crop = np.full((100, 200), 180, dtype=np.uint8)
+    crop[50:] = 220
     crop[40:60, 20:120] = 20
-    crop[0, 0] = 255
-    assert scan_mark.read(crop) == [Word("Found", (60 - PAD_PX, 58 - PAD_PX, 110 - PAD_PX, 78 - PAD_PX), (1, 1, 1, 1)),
-                                    Word("1962,", (120 - PAD_PX, 60 - PAD_PX, 150 - PAD_PX, 78 - PAD_PX), (1, 1, 1, 1))]
-    command, given = calls[0]
-    assert command[command.index("tesseract"):] == ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", "6", "-l",
-                                                    scan_mark.LANGUAGES, "--dpi", str(72 * SCALE), "tsv"]
-    sent = np.asarray(Image.open(io.BytesIO(given["input"])))
-    assert sent.shape == (100 + 2 * PAD_PX, 200 + 2 * PAD_PX) and (sent[PAD_PX:-PAD_PX, PAD_PX:-PAD_PX] == crop).all()
-    assert sent[0, 0] == sent[-1, -1] == sent[70, 3] == 180  # the border is the page's tone, not white
+
+    def read_words(image, *, seconds, desktop):
+        assert not desktop and seconds == scan_mark.SECONDS == 30
+        assert image.dtype == crop.dtype
+        np.testing.assert_array_equal(image, np.pad(crop, PAD_PX, constant_values=180))
+        return [
+            local_ocr.Word("Found", (60, 58, 110, 78), (0,)),
+            local_ocr.Word("1962,", (120, 60, 150, 78), (0,)),
+            local_ocr.Word("Ostia", (60, 90, 100, 110), (1,)),
+        ]
+
+    monkeypatch.setattr(local_ocr, "read_words", read_words)
+    assert PAD_PX == 48
+    assert scan_mark.read(crop) == [
+        Word("Found", (12, 10, 62, 30), (0,)),
+        Word("1962,", (72, 12, 102, 30), (0,)),
+        Word("Ostia", (12, 42, 52, 62), (1,)),
+    ]
 
 
-@pytest.mark.parametrize("given", [
-    {"code": 1}, {"error": subprocess.TimeoutExpired("tesseract", 30)}, {"error": FileNotFoundError("nice")},
-    {"stdout": (HEADER + "5\t1\t1\t1\t1\t1\tsixty\t58\t50\t20\t96\tFound\n").encode()},
-    {"stdout": (HEADER + "5\t1\t1\n").encode()}])
-def test_a_reading_that_fails_is_no_reading(monkeypatch, given):
-    reading(monkeypatch, **given)
-    assert scan_mark.read(np.full((100, 200), 255, dtype=np.uint8)) is None
+@pytest.mark.parametrize("result", [None, []])
+def test_the_reader_distinguishes_failure_from_an_empty_reading(monkeypatch, result):
+    monkeypatch.setattr(local_ocr, "read_words", lambda *args, **kwargs: result)
+    assert scan_mark.read(np.full((100, 200), 255, dtype=np.uint8)) == result
 
 
-def test_a_reading_of_no_words_is_an_empty_one(monkeypatch):
-    reading(monkeypatch, HEADER.encode())
-    assert scan_mark.read(np.full((100, 200), 255, dtype=np.uint8)) == []
-
-
-@pytest.mark.parametrize("listed, there", [
-    ("List of available languages (5):\ndan\ndeu\neng\nfra\nosd\n", True),
-    ("List of available languages (2):\neng\nosd\n", False)])  # the reader without its models reads nothing
-def test_the_reader_counts_only_with_its_language_models(monkeypatch, listed, there):
-    calls = reading(monkeypatch, listed)
-    monkeypatch.setattr(scan_mark, "_service_available", scan_mark._service_available.__wrapped__)
-    assert scan_mark.available() is there and calls[0][0] == ["tesseract", "--list-langs"]
-    reading(monkeypatch, error=FileNotFoundError("tesseract"))
-    assert scan_mark.available() is False
+@pytest.mark.parametrize("paper", [0, 237, 255])
+def test_only_empty_paper_rows_trim_a_scan_line_and_clipping_still_refuses_placement(paper, monkeypatch):
+    crop = np.full((64, 128), paper, dtype=np.uint8)
+    crop[20:40, 20:40] = 255 - paper
+    crop[18:37, 70:100] = 255 - paper
+    crop[41, 79] = paper ^ 1  # Even one faint pixel on a neighbour keeps the whole row.
+    words = [
+        Word(text, tuple(n + PAD_PX for n in box), (0,))
+        for text, box in [("one", (17, 15, 41, 46)), ("two", (65, 16, 105, 47)), ("end", (110, 0, 123, 46))]
+    ]
+    monkeypatch.setattr(local_ocr, "read_words", lambda *args, **kwargs: words)
+    recognized = scan_mark.read(crop)
+    assert [word.box for word in recognized] == [(17, 18, 41, 42), (65, 18, 105, 42), (110, 0, 123, 46)]
+    reading = Scan("one two end", recognized, (128, 64))
+    assert reading.place([(0, 3)]) == [(16, 17, 42, 43)]
+    assert reading.place([(8, 11)]) == "at the crop's edge"
 
 
 # --- place_links on a scan with no text layer ------------------------------------------------------------------------
@@ -380,7 +365,7 @@ def scan_run(tmp_path, texts: list[str]):
 
 @pytest.fixture
 def reader(monkeypatch):
-    """Stands in for Tesseract: `reader.words` is what it reads, `reader.crops` what it was shown."""
+    """Stands in for the crop reader. `reader.words` is what it reads, `reader.crops` what it was shown."""
     class Reader:
         words: list[Word] | None = None
         crops: list[tuple[int, int]] = []
@@ -513,10 +498,11 @@ def test_without_the_reader_a_scan_keeps_what_the_text_layer_gave(tmp_path, monk
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(not scan_mark.available(), reason="Tesseract and its language models are not installed")
-def test_tesseract_itself_places_a_value_on_a_scan_with_no_text_layer(tmp_path, monkeypatch):
+def test_rapidocr_places_a_value_on_a_scan_with_no_text_layer(tmp_path, monkeypatch):
     """The whole path with the real reader, as the service's image runs it: a wrong box fails, and so does a clean
     page it cannot place its plainest value on."""
+    if not scan_mark.available():
+        pytest.skip("Local scan marks are disabled")
     monkeypatch.setattr(scan_mark, "_READINGS", OrderedDict())
     pdf, passage, _ = scan_run(tmp_path, PARAGRAPH)
     printed = {"1962": [(142, 5, 9)], "plaster": [(114, 22, 29)], "Trench four": [(100, 0, 6), (100, 7, 11)]}
@@ -528,4 +514,6 @@ def test_tesseract_itself_places_a_value_on_a_scan_with_no_text_layer(tmp_path, 
         boxes = links[value].get("value_boxes_pt", [])
         assert len(boxes) in (0, len(places)), value
         for box, (y, start, end) in zip(boxes, places):
-            assert_at(box, 72, y, start, end)
+            # Compare the grown OCR box with the known advance cells to within one PDF point.
+            assert box[::2] == pytest.approx([72 + ADVANCE * start, 72 + ADVANCE * end], abs=1)
+            assert y - SIZE <= box[1] < box[3] <= y + 3

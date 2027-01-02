@@ -1,10 +1,10 @@
-"""Explicit experimental choices. Omitted options retain the captured production reference."""
+"""Decode historical Article and Catalog settings without loading their execution engines."""
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Literal
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
@@ -85,10 +85,61 @@ class ArticleOptions(BaseModel):
         return self
 
 
-# Article uses the same explicit defaults in Studio and the Parsing Service.
+# Before the PDF reader, Studio and the Parsing Service shared this explicit Article pin.
 REFERENCE = ArticleOptions(grounding_overflow="windows", reading="source_spans",
                            document_overflow="batches", batches_version=2,
                            row_blocks="auto", object_batches="split")
+
+
+# Pinned text-reader options. Execution and discovery are loaded only for a historical selection.
+DEFAULT_ENTRY_VERSION = 13
+DEFAULTS_VERSION = 12
+ITEM = "_item_text"
+
+
+class UnifiedOptions(BaseModel):
+    """`options.unified`: the versioned defaults the method was admitted under and the overrides of its controls,
+    absent where the defaults apply. Budgets change how primary text is partitioned, never how much of it is read."""
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)  # as Studio's schema: "yes" is no boolean
+    defaults: Literal[12]  # DEFAULTS_VERSION
+    input_tokens: int | None = Field(default=None, ge=512, le=1_048_576)
+    output_tokens: int | None = Field(default=None, ge=64, le=65_536)
+    overlap: int | None = Field(default=None, ge=0, le=4)
+    candidates: int | None = Field(default=None, ge=1, le=1024)
+    headings: bool | None = None
+    entry_version: Literal[10, 11, 12, 13] | None = Field(default=None, exclude_if=lambda value: value is None)
+    row_blocks: Literal["auto"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    document_links: Literal["lexical"] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("entry_version")
+    @classmethod
+    def _recorded_entry_version(cls, version: int | None) -> int:
+        if version is None:
+            raise ValueError("omit entry_version to use Catalog entry version 9")
+        return version
+
+    @model_validator(mode="after")
+    def _validate_pins(self) -> Self:
+        if "row_blocks" in self.model_fields_set and self.row_blocks is None:
+            raise ValueError("omit row_blocks instead of passing null")
+        if "document_links" in self.model_fields_set:
+            if self.document_links is None:
+                raise ValueError("omit document_links instead of passing null")
+            if self.entry_version != 13:
+                raise ValueError("document_links requires Catalog entry version 13")
+        return self
+
+    def dumped(self) -> dict:
+        return self.model_dump(exclude_none=True)
+
+    def setting(self, name: str) -> Any:
+        from kei_exp.kie.extract import discovery
+        from kei_exp.kie.extract.unified import DEFAULTS
+
+        value = getattr(self, name, None)
+        if name == "candidates":
+            return discovery.CANDIDATES if value is None else value
+        return DEFAULTS[self.defaults][name] if value is None else value
 
 
 class LimitedCounter:

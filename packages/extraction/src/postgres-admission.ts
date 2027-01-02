@@ -279,7 +279,7 @@ export async function admitInteractiveExtraction(
 
       const admittedMethod = { models: pins.requestedModels, settings: pins.requestedSettings }
       refuseIncompatibleGliformer(admittedMethod, pins.schemaTree)
-      refuseUnusableTemplate(admittedMethod, pins.schemaTree)
+      refuseUnusableTemplate(admittedMethod, pins.schemaTree, pins.strategy)
       // ADR 0020, as Studio's Run: a single run waits while the newest Extraction on this revision, a batch member
       // included, is unfinished. Read under the document lock, so of two concurrent runs one is refused.
       const { heads, candidates } = await documentAttempts(transaction.orm, pins.sourceDocumentId)
@@ -470,7 +470,7 @@ export async function admitBatchExtraction(
       const currentSchema = await lockCurrentSchema(transaction, client, input.projectContextId, schema.extractionSchemaId, input.schemaRevisionId)
       if (!currentSchema) return 'invalid' as const
       refuseIncompatibleGliformer(method, schema.schemaTree)
-      refuseUnusableTemplate(method, schema.schemaTree)
+      refuseUnusableTemplate(method, schema.schemaTree, input.strategy)
       await orm.public.BatchExtraction.create({
         id: batchExtractionId,
         trial: currentSchema.stabilisedAt === null,

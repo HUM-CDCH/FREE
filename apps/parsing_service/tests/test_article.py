@@ -40,7 +40,7 @@ def test_article_reads_the_complete_source_as_one_document_root_without_an_ident
         systems.append(system)
         assert "site" in schema["properties"]  # nothing is bound before the value call
         return {"entry_no": "31", "site": "Hill", "year": 1827, "finds": ["spear", "spear"]}
-    result = run.extract(None, run.ExtractRequest(schema=SCHEMA, options={"strategy": "article"}),
+    result = run.extract(None, run.ExtractRequest(schema=SCHEMA, options=run.historical_options("article")),
                          Router(CountingChat(fields), CountingChat(reason)),
                          counter={role: WordCounter() for role in ("fields", "reasoning")})
     assert len(systems) == 1 and DOCUMENT in systems[0] and "Extract ONLY the record" not in systems[0]
@@ -88,7 +88,7 @@ def test_article_names_the_source_the_engine_never_read(monkeypatch):
 
     def extracted(withheld, **method):
         monkeypatch.setattr(run, "load", lambda _: dataclasses.replace(evidence(source), withheld=withheld))
-        return run.extract(None, run.ExtractRequest(schema=SCHEMA, options={"strategy": "article", **method}),
+        return run.extract(None, run.ExtractRequest(schema=SCHEMA, options={**run.historical_options("article"), **method}),
                            Router(CountingChat(lambda system, user, schema: {"site": "Hill"}),
                                   CountingChat(lambda system, user, schema:
                                                {claim: "NONE" for claim in schema["properties"]})),
@@ -147,7 +147,7 @@ def test_article_refuses_unknown_context_and_reports_incorrect_server_counts(mon
     monkeypatch.setattr(run, "load", lambda _: evidence())
     chat = CountingChat(lambda *_: {})
     with pytest.raises(BudgetUnavailable, match="context size"):
-        run.extract(None, run.ExtractRequest(schema=SCHEMA, options={"strategy": "article"}), chat,
+        run.extract(None, run.ExtractRequest(schema=SCHEMA, options=run.historical_options("article")), chat,
             counter={role: counter for role in ("fields", "reasoning")})
     assert not chat.calls
     chat = CountingChat(lambda *_: Reply('{}', 999, 1, 'stop', 0))
@@ -269,7 +269,7 @@ def test_wide_document_fields_keep_the_root_context_and_the_historical_reader(pi
     nodes = [{"id": "title", "name": "title", "type": "string"}] + [
         {"id": f"m{i}", "name": f"m{i}", "type": "string", "description": "printed metadata " * 15,
          "valueSource": "document"} for i in range(110)]
-    options = {"strategy": "article", **({"article": {"grounding": "off"}} if pinned else {})}
+    options = {"strategy": "article", "article": {"grounding": "off"}} if pinned else run.historical_options("article")
     request = run.ExtractRequest(schema={"recordDescription": "One report", "schemaNodes": nodes}, options=options)
     source = evidence(passages(["Opening " + "word " * 1750, "Closing " + "word " * 1750]))
     def read(system, user, output):
@@ -345,7 +345,7 @@ def test_one_large_document_field_reads_its_source_in_parts_and_keeps_source_ord
         {"name": "notices", "id": "notices", "type": "array", "valueSource": "document",
          "description": "printed notices " * 1550, "children": [{"name": "note", "id": "n", "type": "string"}]},
         {"name": "archive", "id": "archive", "type": "string", "valueSource": "document"}]}
-    request = run.ExtractRequest(schema=schema, options={"strategy": "article"})
+    request = run.ExtractRequest(schema=schema, options=run.historical_options("article"))
     source = evidence(passages(["First " + "word " * 1750, "Last " + "word " * 1750]))
     counter = WordCounter()
     counter.context_tokens = 8192

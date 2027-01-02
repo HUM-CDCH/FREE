@@ -72,10 +72,12 @@ def test_engine_streams_the_request_with_usage_and_an_rgba_png():
     output = StringIO()
     with patch("kei_exp.transcription.streaming.requests.post") as post, redirect_stdout(output):
         response = post.return_value.__enter__.return_value
+        response.status_code = 200
         response.iter_lines.return_value = events("length", output)
         result = engine.predict_batch([VlmEngineInput(
             image=Image.new("RGB", (12, 8), "red"), prompt="Transcribe", max_new_tokens=100
         )])[0]
+        assert post.call_args.kwargs["allow_redirects"] is False
         payload = post.call_args.kwargs["json"]
         assert payload["stream"] and payload["stream_options"]["include_usage"]
         assert payload["max_tokens"] == 100 and result.stop_reason == "length"

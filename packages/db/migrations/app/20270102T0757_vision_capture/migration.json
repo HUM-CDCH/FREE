@@ -1,0 +1,9 @@
+{
+  "from": "sha256:0f4b46c1026f145eb891075af80302f9d3d384b4583debdc59cde14cf1c2a729",
+  "to": "sha256:0f4b46c1026f145eb891075af80302f9d3d384b4583debdc59cde14cf1c2a729",
+  "providedInvariants": [
+    "extraction-runtime.vision-capture"
+  ],
+  "createdAt": "2027-01-02T06:58:25.868Z",
+  "migrationHash": "sha256:d21ca68da678fb03f7cdeb5f66ee2adbc93873aa8f8e4e574d2012baebbde530"
+}

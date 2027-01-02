@@ -2,7 +2,12 @@ import type { EvidenceLink } from 'extraction/durable-types'
 import type { DurableExportValue } from 'extraction-result-export'
 import type { SchemaNode } from 'extraction/schema'
 
-export type ReviewEvidenceLink = EvidenceLink & { readonly occurrenceIds?: readonly string[]; readonly page?: number }
+export type ReviewEvidenceLink = EvidenceLink & { readonly occurrenceIds?: readonly string[] }
+
+export function boxAnchorPage(anchorId: string): number | null {
+  const match = /^b_p([1-9]\d*)(?:_\d+_\d+_\d+_\d+){1,64}$/.exec(anchorId)
+  return match ? Number(match[1]) : null
+}
 
 /** A field's name as the researcher reads it in Results and on a mark: `site_name` and `siteName` as "site name" (its
  *  element capitalises the first letter). The Template keeps the name as written. */
@@ -39,6 +44,46 @@ export function reviewedValueSummary(node: SchemaNode | null, value: unknown): s
   return shownValue(value)
 }
 
+type EditEvidence = { readonly anchorId: string; readonly occurrenceIds?: readonly string[] }
+
+/** An edit may outlive its model link. Only decode the selection validated on its own Snapshot. */
+function savedEditBox(correction: DurableExportValue['correction'], { anchorId, occurrenceIds }: EditEvidence, page: number) {
+  const decision = correction?.decision
+  if (decision?.action !== 'EDITED' || !occurrenceIds?.length || !Number.isSafeInteger(page)) return
+  const saved = decision.evidence?.some(item => item.anchorId === anchorId && item.occurrenceIds.length === occurrenceIds.length
+    && item.occurrenceIds.every((id, i) => id === occurrenceIds[i]))
+  if (!saved) return
+
+  // Direct anchors encode every box in hundredths of a point. Preserve indices when only one was selected.
+  const points = anchorId.split('_').slice(2).map(Number)
+  if (!points.every(Number.isSafeInteger)) return
+  const valueBoxes = []
+  for (let i = 0; i < points.length; i += 4) {
+    const [x0, y0, x1, y1] = points.slice(i, i + 4).map(n => n / 100)
+    if (x0 >= x1 || y0 >= y1) return
+    valueBoxes.push({ x0, y0, x1, y1 })
+  }
+  const ids = new Set(valueBoxes.map((_, i) => `${anchorId}_${i}`))
+  if (occurrenceIds.every(id => ids.delete(id))) return { page, valueBoxes }
+}
+
+export function correctionEvidenceLink(
+  value: Pick<DurableExportValue, 'path' | 'correction'> & { readonly links: readonly EvidenceLink[] },
+  evidence: EditEvidence,
+): ReviewEvidenceLink {
+  // A segment can print several values. Its model word marks do not describe the researcher's edit.
+  const page = boxAnchorPage(evidence.anchorId)
+  const saved = page === null ? undefined
+    : value.links.find(link => link.evidenceAnchorId === evidence.anchorId) ?? savedEditBox(value.correction, evidence, page)
+  return {
+    resultPath: value.path,
+    evidenceAnchorId: evidence.anchorId,
+    occurrenceIds: evidence.occurrenceIds,
+    ...(saved?.valueBoxes?.length ? { valueBoxes: saved.valueBoxes } : {}),
+    ...(saved?.page !== undefined ? { page: saved.page } : {}),
+  }
+}
+
 /** The whole value's Evidence: an edit uses only its own correction Evidence. */
 export function valueEvidenceLink(value: Pick<DurableExportValue, 'path' | 'editedCells' | 'correction'> & { links: readonly EvidenceLink[] }): ReviewEvidenceLink | null {
   const decision = value.correction?.decision
@@ -46,7 +91,7 @@ export function valueEvidenceLink(value: Pick<DurableExportValue, 'path' | 'edit
   const edited = new Set(value.editedCells?.map(edit => JSON.stringify(edit.path)))
   if (decision?.action !== 'EDITED') return value.links.find(link => !edited.has(JSON.stringify(link.resultPath))) ?? null
   const evidence = decision.evidence?.[0]
-  return evidence ? { resultPath: value.path, evidenceAnchorId: evidence.anchorId, occurrenceIds: evidence.occurrenceIds } : null
+  return evidence ? correctionEvidenceLink(value, evidence) : null
 }
 
 /** The model extraction's own Evidence, independent of any researcher correction or cell edits. */
@@ -66,7 +111,7 @@ export function evidenceLinkForBasis(
   if (value.processing === 'absent') {
     if (decision?.action !== 'EDITED') return null
     const evidence = decision.evidence?.[0]
-    return evidence ? { resultPath: value.path, evidenceAnchorId: evidence.anchorId, occurrenceIds: evidence.occurrenceIds } : null
+    return evidence ? correctionEvidenceLink(value, evidence) : null
   }
   if (value.processing !== undefined && value.processing !== 'saved') return null
   return valueEvidenceLink(value)

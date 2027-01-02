@@ -696,7 +696,7 @@ export class BatchStore {
       const previousOptions = structuredClone(validatedOptions)
       if (isRecord(previousOptions.unified)) delete previousOptions.unified.document_links
       const matchesRequestedInputs = (selInputs: Inputs, expectedSrcRev: string, expectedOptions: unknown): boolean => {
-        if (selInputs.projectId !== input.projectId || selInputs.sourceRevisionId !== expectedSrcRev) return false
+        if (selInputs.replayKeyVersion !== 4 || selInputs.projectId !== input.projectId || selInputs.sourceRevisionId !== expectedSrcRev) return false
         if (selInputs.schemaRevisionId !== input.schemaRevisionId) return false
         if (selInputs.strategy !== input.strategy) return false
         const storedStartPage =

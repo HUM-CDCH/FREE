@@ -2,15 +2,15 @@
 
 FREE turns source documents (PDFs of articles, catalogues, reports) into
 structured data for humanities research. You describe the fields you want as a
-schema, FREE extracts them, and every value points back to the passage it came
-from, so you can check it before you trust it.
+schema, FREE extracts them, and you can check the values against the PDF.
+If the reader cannot verify a precise location, the value remains ungrounded.
 
 It has two parts, run together with Docker Compose:
 
 - **Studio**: the web app (React + TypeScript) where you upload documents,
   build schemas, run extractions, review the results and export them.
-- **Parsing Service**: a Python service that parses PDFs (text or OCR) and runs
-  extraction on vLLM model servers. Its code calls it *kei* (package `kei_exp`,
+- **Parsing Service**: a Python service that indexes PDFs and runs
+  extraction with image-capable models. Its code calls it *kei* (package `kei_exp`,
   `KEI_*` settings).
 
 An optional local desktop application (**FREE Desktop**, under
@@ -27,7 +27,7 @@ with Tauri 2 and SQLite without Docker, PostgreSQL or DBOS.
 | Python | 3.13 | Installed through [uv](https://docs.astral.sh/uv/) |
 | uv | recent | `pnpm install` runs `uv sync` for the Parsing Service |
 | mkcert | any | Run `mkcert -install` once; local HTTPS uses it |
-| NVIDIA GPU | optional | Needed for locally hosted vLLM extraction and OCR of scanned PDFs; Docker must see it (NVIDIA Container Toolkit on Linux); the default models need about 60 GB of GPU memory |
+| NVIDIA GPU | optional | For locally hosted vLLM models. Docker needs GPU access (NVIDIA Container Toolkit on Linux). The default models need about 60 GB of GPU memory. PDF indexing and RapidOCR run on CPU. |
 
 Linux is the main target. macOS and Windows work through Docker Desktop. Plan
 for roughly 70 GB of disk with the default models: about 40 GB of model weights,
@@ -61,10 +61,12 @@ Stop it with Ctrl+C.
 
 If Docker can see an NVIDIA GPU, the launcher also runs the vLLM model servers,
 and Studio starts only once they are healthy. With the default models they need
-about 60 GB of GPU memory; on a smaller GPU, choose smaller models (see
-[Models](#models)) or set `FREE_GPU=off`. Set `FREE_GPU=required` to stop with
-an error when no GPU is available. Without model servers you can still upload
-text PDFs and build schemas. Extraction can also use your Codex or Claude Code login; scanned PDFs need an OCR server.
+about 60 GB of GPU memory before allowing for additional image processing.
+On a smaller GPU choose smaller models (see [Models](#models)) or set
+`FREE_GPU=off`. Set `FREE_GPU=required` to stop with an error when no GPU is
+available. Ordinary PDF imports, including scans, work locally on CPU.
+Extraction needs a model that accepts page images. You can also use your
+Codex or Claude Code login.
 
 `pnpm dev` reads settings from your shell, not from `.env` (only `DATABASE_URL`,
 and the `FREE_ENTRA_*` values of `pnpm dev -- --entra`, come from `.env`), so
@@ -74,26 +76,32 @@ To deploy for production (Microsoft Entra sign-in, TLS, backups), see
 
 ## Models
 
-**Text recognition** uses Surya by default for scans and for parts of digital
-PDFs that need OCR, including embedded images and unreadable text or tables.
-To serve [Granite Docling v2 2B](docs/operations/deployment.md#granite-docling-v2-ocr)
-on an NVIDIA GPU, run the following from the repository root.
+**Ordinary PDF imports** use PDFium and local RapidOCR PP-OCRv6 small
+when the text layer cannot supply verified words. The service image
+includes the CPU models. Advanced transcription can use a separate OCR
+server, with Surya as its default. To serve
+[Granite Docling v2 2B](docs/operations/deployment.md#granite-docling-v2-ocr)
+on an NVIDIA GPU for that path, run the following from the repository root.
 
 ```bash
 FREE_GPU=required KEI_OCR_MODEL=granite_docling_v2_2b pnpm dev
 ```
 
-Only one OCR model is served at a time. Changing it leaves the extraction
-servers and existing document revisions in place.
+One remote OCR model is served at a time. Changing it leaves existing
+document revisions in place.
 
-**Extraction runs on vLLM.** The Parsing Service needs an OpenAI-compatible
-vLLM server, and it also uses vLLM's `/tokenize` endpoint. With a GPU,
-`compose.gpu.yaml` starts three servers for you. You can change the extraction
-models (export them for `pnpm dev`, or put them in `.env` for production):
+**Article and Catalog share one PDF reader.** The model reads up to four
+pages at a time. FREE locates the printed words on the PDF. New single and
+batch runs use this reader automatically. Earlier extractions keep their
+original methods for replay. See [ADR 0050](docs/adr/0050-vision-first-extraction-and-box-evidence.md).
+
+By default the Parsing Service uses vLLM and its `/tokenize` endpoint.
+The GPU overlay starts three servers. Set the following in the shell
+for `pnpm dev`, or in `.env` for production.
 
 ```bash
-KEI_EXTRACT_MODEL=Qwen/Qwen3.8-27B-FP8       # instruction model
-KEI_NUEXTRACT_MODEL=numind/NuExtract3-FP8    # template field extractor
+KEI_EXTRACT_MODEL=Qwen/Qwen3.8-27B-FP8       # multimodal model for both roles
+KEI_NUEXTRACT_MODEL=numind/NuExtract3-FP8    # historical text fields and template support
 HF_TOKEN=<your-hugging-face-token>           # only for gated models
 ```
 
@@ -110,7 +118,7 @@ The GPU overlay already pins a multi-platform vLLM image including Linux ARM64.
 Use `VLLM_IMAGE` only to select another tested `repository@sha256:…` reference; validate
 any per-service image override in its deployment overlay separately.
 
-**Extraction can use Codex without a local GPU model.** Start with an available Codex model:
+**Extraction can use Codex without a local GPU model.** Choose a model with image input and low reasoning effort.
 
 ```bash
 KEI_EXTRACT_PROVIDER=codex-cli KEI_CODEX_MODEL=<available-model> FREE_GPU=off pnpm dev
@@ -118,17 +126,17 @@ KEI_EXTRACT_PROVIDER=codex-cli KEI_CODEX_MODEL=<available-model> FREE_GPU=off pn
 
 Log in through Studio as described below; the worker shares that deployment login. Both extraction roles use the
 selected model through isolated, tool-free Codex turns, keeping the existing durable extraction and review path.
-Codex has no preflight tokenizer: FREE uses an explicit conservative UTF-8 budget and checks the reported usage
-before accepting a reply. See the [Parsing Service's policy](apps/parsing_service/README.md#codex-extraction).
-OCR remains a separate service. PDFs that can be read entirely from the text layer need no OCR model.
+FREE reserves a conservative UTF-8 budget and an allowance for page images,
+then checks reported usage before accepting a reply.
+See the [Parsing Service policy](apps/parsing_service/README.md#codex-extraction).
 
-**Extraction can use Claude Code the same way.** Create a token with `claude setup-token` and give the full model ID:
+**Claude Code** works with a deployment login too. Create a token with `claude setup-token` and specify the full ID of an image-capable model.
 
 ```bash
 KEI_EXTRACT_PROVIDER=claude-code KEI_CLAUDE_MODEL=<model-id> CLAUDE_CODE_OAUTH_TOKEN=<token> FREE_GPU=off pnpm dev
 ```
 
-Each call is an isolated, tool-free `claude -p` turn under its own conservative budget
+Each call is an isolated `claude -p` turn with only the structured output tool
 ([ADR 0025](docs/adr/0025-deployment-owned-claude-code-extraction.md)). It runs on the token's account and rate
 limits: a batch of documents makes many calls.
 

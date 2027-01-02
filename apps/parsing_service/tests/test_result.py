@@ -1,4 +1,4 @@
-"""The accepted result at version 4 (canonical evidence design §3, §5): the writer's files from Surya, VLM and native
+"""The accepted result at version 5 (canonical evidence design §3, §5): the writer's files from Surya, VLM and native
 records, the generation identity, the per-page digests, completeness and the recipe fingerprint; and the reader's
 refusals. Hand-built records over the digital fixture; the ingest of the fixture spread for the book-page case."""
 import hashlib
@@ -317,7 +317,8 @@ def test_the_reader_refuses_what_it_cannot_prove(success, damage, naming, expect
     damage(success)
     with pytest.raises(ResultError) as caught:
         load_result(success, **expect)
-    silent = [text for text in naming if text not in str(caught.value)]
+    diagnostic = str(caught.value).replace("\\", "/")
+    silent = [text for text in naming if text not in diagnostic]
     assert not silent, f"refused, but the message does not say {silent}: {caught.value}"
 
 
