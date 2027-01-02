@@ -100,11 +100,19 @@ Continue to reject nonpositive confidence and low-contrast or off-page words.
   continuations can no longer insert rows, so later saved rows stay visible.
   A recoverable gap still holds back later rows. Reject repeated unfinished replies.
   Compare the effective positions of populated cells. A field inherits its
-  row's citation unless it has its own. Changing the cursor, spelling a path
+  list, row or object's citation unless it has its own. A page-only
+  restatement on the same page keeps the inherited line span. A different
+  page or an explicit offered span overrides it. Use the same rule for
+  progress, grounding, saved row scopes and repeated prefixes. Changing the cursor, spelling a path
   differently, adding redundant or unrelated citations or expressing one
   line as an equivalent range cannot advance the window. Save the number
   of offered lines per page with the continuation policy so a checkpoint
-  applies the same page and line limits as the grounder.
+  applies the same page and line limits as the grounder. The forward
+  migration `vision_line_limits` requires `replyPolicy.lineLimits` even
+  when the entire policy was omitted on a continuation. Its keys must
+  match the physical pages in `imageRefs`, including zero counts on
+  pages without numbered lines. Validate the same mapping on a
+  continuation's independent check.
   A non-final Catalog reply cannot repeat a batch of rows at the same
   positions by changing or omitting document fields. A metadata-only
   continuation can return an empty records list. An unread field, including
@@ -127,7 +135,11 @@ Continue to reject nonpositive confidence and low-contrast or off-page words.
 - Ask for all envelope keys. On complete answers tolerate omitted `refs`,
   `more`, `cursor` or `continues_prev` as an empty list, false, null or false
   respectively. Always require `data` and check its field types. A continuation
-  can omit fields already read. Reject duplicate keys and preserve number
+  and its independent check can omit fields already read. Require all
+  unread fields on the final reply and complete items on every reply.
+  In prompts and references, distinguish a literal `["a.b"]` from
+  the nested path `a.b` and use brackets for array indices.
+  Reject duplicate keys and preserve number
   tokens until precision checks finish. Merge in physical
   order even when the starting page or call completion order differs.
 - Match a declared record identity after Unicode compatibility normalization,
@@ -270,6 +282,10 @@ corrections may guide readings and continuations within the remaining
 context. PDF spans export model, usage and status metadata only, even
 when tracing captures content for text calls.
 
+For PDF calls to configured vLLM chat endpoints, add the current queue
+priority at dispatch only. The saved template and digest remain unchanged.
+Compatible HTTP and CLI transports do not receive this parameter.
+
 Publish the stable prefix in source order while later calls run. A partial
 Snapshot cannot prove completion. Pause drains admitted calls. Desktop
 Stop interrupts the active call and keeps the checkpoints already saved.
@@ -284,6 +300,14 @@ list, preserving multiplicity. If a provisional reading is one of several
 conflicting alternatives, save the disagreement without a winning value
 or its links. Keep a completed historical contribution and offer new
 incompatible readings as proposals.
+
+Studio and Desktop show the displayed Snapshot's PDF warnings in Results,
+including on an incomplete prefix. Report the affected pages for a
+continuation limit, a possible repeated prefix, missing fields or a derived
+value that failed independent verification. The CLI writes these warnings
+to standard error. When local OCR fails on a direct read, retain the
+image reading and add `ocr_failed` with its pages to the JSON issues.
+An empty successful OCR reading does not trigger this warning.
 
 ## Consequences
 

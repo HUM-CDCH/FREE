@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
 import { after, test } from 'node:test'
 import { Client } from 'pg'
-import { migrate, provisionDatabase, seedResearchPins, seedExtraction } from './postgres-fixture.js'
+import { migrate, migrateBefore, provisionDatabase, seedResearchPins, seedExtraction } from './postgres-fixture.js'
 import { ensureKeiRole, EXTRACTION_RUNTIME_ROUTINES } from './kei-role.js'
 
 const baseUrl = process.env.PROJECT_STORE_POSTGRES_URL
@@ -12,6 +12,17 @@ const baseUrl = process.env.PROJECT_STORE_POSTGRES_URL
 const migrations = new URL('../migrations/app/', import.meta.url)
 const sharedChain = readdirSync(migrations)
   .filter((name) => name > '20261005T0832_durable_after_pilot' && existsSync(new URL(`${name}/migration.json`, migrations))).sort()
+
+test('upgrading a database with vision captures applies the stricter continuation policy once', async t => {
+  if (!baseUrl) throw new Error('Set PROJECT_STORE_POSTGRES_URL to an explicit disposable free_test_* target.')
+  const step = '20270102T1454_vision_line_limits'
+  const target = await provisionDatabase(baseUrl, `free_test_vision_limits_${randomBytes(5).toString('hex')}`)
+  t.after(() => target.drop())
+  const previous = await migrateBefore(target.url, step)
+  assert.equal(previous.applied.at(-1), '20270102T0757_vision_capture')
+  assert.deepEqual((await migrate(target.url)).applied, sharedChain.filter(name => name >= step))
+  assert.deepEqual((await migrate(target.url)).applied, [])
+})
 
 test('protocol expansion preserves existing public rows and exposes only fenced worker routines', async () => {
   if (!baseUrl) throw new Error('Set PROJECT_STORE_POSTGRES_URL to an explicit disposable free_test_* target.')

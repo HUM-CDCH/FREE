@@ -444,6 +444,18 @@ uv run --no-sync python -m kei_exp.kie.extract.run path/to/run schema.json --str
   Retry reuses those calls and does not increase the limit. Change inputs
   can select a different model. A missing value on an incomplete page stays
   unprocessed. A malformed complete reply fails its durable call.
+  A list, row or object citation also applies to its children. Naming
+  the same page again preserves the inherited lines. A child may cite
+  another page or its own offered lines. A literal `["a.b"]` and nested
+  `a.b` are distinct paths. Continuations and their independent checks
+  can omit fields already answered, but must return whole list items.
+  PostgreSQL requires `lineLimits` for exactly the pages in the window.
+  The worker sends priority only to configured vLLM chat endpoints,
+  including when dispatching PDF calls.
+- The CLI writes JSON to standard output and warnings to standard error.
+  Check `issues` for `continuation_limit`, `possible_repeated_prefix`,
+  `missing_fields` and `derived_unverified`. A direct read that had to
+  rely on the image after OCR failed also reports `ocr_failed` with pages.
 - The service checks each painted glyph for visibility, isolating adjacent
   slanted characters. A graphic that leaves only narrow edges of printed
   digits invalidates the word. It checks each embedded OCR glyph for contrast,

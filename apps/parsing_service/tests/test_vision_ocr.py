@@ -71,6 +71,46 @@ def test_timeouts_are_redacted_and_not_cached(ink, monkeypatch, caplog):
     assert "TimeoutExpired" in caplog.text and "synthetic-secret" not in caplog.text
 
 
+def test_direct_cli_reports_ocr_failure_without_changing_json_or_image_success(ink, tmp_path, monkeypatch, capsys):
+    from kei_exp.kie.extract import llm, run
+    from kei_exp.kie.extract.models import Router
+    from tests.test_vision_phase0 import _make_scan_pdf
+
+    path = tmp_path / "input.pdf"
+    path.write_bytes(_make_scan_pdf())
+    schema = tmp_path / "schema.json"
+    schema.write_text(json.dumps({"recordDescription": "City", "recordScope": "document", "schemaNodes": [
+        {"id": "c", "name": "city", "type": "string"},
+    ]}), encoding="utf-8")
+
+    def complete(**kwargs):
+        assert kwargs["images"]
+        return llm.Reply('{"data":{"city":"Rome"}}', 100, 8, "stop", 0.1)
+
+    model = SimpleNamespace(model="fixture", complete=complete)
+    monkeypatch.setattr(run, "chats_for", lambda _: Router(model, model))
+    for recovered in (None, []):
+        monkeypatch.setattr(page_index, "read_page_words", lambda _: recovered)
+        assert run.main([str(path), str(schema)]) == 0
+        out, err = capsys.readouterr()
+        result = json.loads(out)
+        assert result["records"] == [{"city": "Rome"}] and result["completeness"]["processing"]
+        assert result["issues"] == ([{"code": "ocr_failed", "pages": [1]}] if recovered is None else [])
+        assert ("Local OCR failed" in err) == (recovered is None)
+        if recovered is None:
+            assert "page 1" in err and "Rome" not in err
+
+
+def test_cli_summarizes_reader_warnings_without_printing_diagnostics(capsys):
+    from kei_exp.kie.extract.run import _warn_pdf_issues
+
+    codes = ["continuation_limit", "possible_repeated_prefix", "missing_fields", "derived_unverified"]
+    _warn_pdf_issues([{"code": code, "path": ["private"], "pages": [1, 2]} for code in codes * 2 + ["private"]])
+    out, err = capsys.readouterr()
+    assert not out and "private" not in err and err.count("pages 1, 2") == 4
+    assert all(text in err for text in ["Continuation limit", "repeat earlier", "unanswered", "independent check"])
+
+
 def test_failed_scan_does_not_pin_or_cache_a_degraded_index(ink, tmp_path, monkeypatch):
     from tests.test_vision_phase0 import _make_scan_pdf
 

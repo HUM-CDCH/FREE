@@ -1,0 +1,9 @@
+{
+  "from": "sha256:0f4b46c1026f145eb891075af80302f9d3d384b4583debdc59cde14cf1c2a729",
+  "to": "sha256:0f4b46c1026f145eb891075af80302f9d3d384b4583debdc59cde14cf1c2a729",
+  "providedInvariants": [
+    "extraction-runtime.vision-line-limits"
+  ],
+  "createdAt": "2027-01-02T14:54:51.536Z",
+  "migrationHash": "sha256:46322814846c077450941bbeadb3a52a2490e9fae35405a6b7397bbeafcb00f4"
+}

@@ -375,6 +375,62 @@ def test_number_agreement_is_exact_across_json_forms_and_keeps_booleans_distinct
         assert done.completeness["processing"]
 
 
+def test_prompt_distinguishes_literal_dots_in_derived_collection_and_catalog_paths(pdf):
+    from kei_exp.kie.vision.prompt import build_extract_prompt
+
+    doc = index_pdf(pdf)
+    nodes = [
+        {"id": "t", "name": "a.b", "type": "string", "evidencePolicy": "derived"},
+        {"id": "a", "name": "a", "type": "object", "children": [
+            {"id": "b", "name": "b", "type": "string", "evidencePolicy": "derived"},
+        ]},
+    ]
+    article = Schema(recordDescription="Survey", recordScope="document", schemaNodes=nodes)
+    system, _ = build_extract_prompt(article, doc, [1, 2])
+    assert 'DERIVED FIELDS: ["a.b"], a.b' in system
+    system, _ = build_extract_prompt(article, doc, [1], collect=("a.b",))
+    assert 'COLLECT ONLY for ["a.b"].' in system and "DERIVED FIELDS: a.b" in system
+    key = {"id": "id", "name": "row.id", "type": "string", "recordIdentity": True}
+    catalog = Schema(recordDescription="Series", recordScope="records", schemaNodes=[key, *nodes])
+    system, _ = build_extract_prompt(catalog, doc, [1, 2])
+    assert 'printed identity ["row.id"]' in system
+    assert 'DERIVED FIELDS: records[0]["a.b"], records[0].a.b' in system
+
+
+def test_independent_continuation_can_omit_read_metadata_but_must_finish_each_derived_item(pdf):
+    from kei_exp.kie.vision.reply import checkpoint_text
+
+    tree = Schema(recordDescription="Trends", recordScope="document", schemaNodes=[
+        {"id": "t", "name": "trends", "type": "array", "itemType": "string", "evidencePolicy": "derived"},
+        {"id": "l", "name": "label", "valueSource": "document", "type": "string"},
+    ])
+    stages = []
+
+    def send(spec):
+        stages.append(spec.stage)
+        continuing = len(stages) > 2
+        data = {"trends": [_source("Rising", 2)]} if continuing else {"trends": [_source("Steady", 1)], "label": "Earlier"}
+        text = json.dumps({"data": data, "more": len(stages) == 1})
+
+        def checked(raw, policy=spec.reply_policy):
+            return checkpoint_text(raw, "stop", spec.stage, spec.response_schema, len(spec.pages), policy)
+
+        if spec.stage == "verification" and continuing:
+            assert checked(text, None) is None
+            assert checked(text, {"synthesis": True}) is None
+            assert checked(text, {**spec.reply_policy, "missing": [["label"]]}) is None
+            assert checked('{"data":{"trends":[{"value":"Rising"}]}}') is None
+            assert checked('{"data":{"trends":[]},"more":true}') is None
+        assert checked(text) == text
+        return ModelReply(text, finish="stop")
+
+    done = run_vision(index_pdf(pdf), tree, send)
+    assert stages == ["extract", "verification", "continue", "verification"]
+    assert done.completeness["processing"] and not done.issues
+    assert done.records == [{"trends": ["Steady", "Rising"], "label": "Earlier"}]
+    assert done.document_values == {"label": "Earlier"}
+
+
 def test_continuation_counts_read_members_even_when_all_prior_members_were_disputed(pdf):
     from kei_exp.kie.vision.reply import checkpoint_text
 

@@ -281,6 +281,17 @@ FREE's normative product and safety contract is:
    Validate the reply and typed values before grounding. Reject unsafe
    numbers and mark lossy conversions incomplete. Compute `kind: "box"`
    Evidence from the indexed words, ignoring model-drawn coordinates.
+   Inherit citations through lists, records and objects. A page-only
+   citation on the same page preserves the inherited line span for
+   continuation checks, record scopes and Evidence. Distinguish literal
+   dots in property names from nested paths throughout PDF prompts.
+   Every continuation and its independent check use the offered line
+   counts for the exact physical pages. They may omit fields already
+   read and must still supply whole list items.
+   Show continuation limits, possible repeated prefixes, missing fields
+   and unverified derived values on the affected pages in Results.
+   Direct CLI reads also warn when local OCR fails and only the image
+   remains available.
    Keep the physical page and up to 64 ordered boxes in displayed PDF
    points. Page-only references are supporting and cannot ground a value
    by themselves. Fields marked `unverified` receive no automatic link.

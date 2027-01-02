@@ -21,6 +21,33 @@ import { createCellDrafts, draftScope, type CellDrafts } from './cellDrafts'
 vi.mock('./durableExtractionApi',()=>({durableRequest:vi.fn(),readDurable:vi.fn(),readDurableHistory:vi.fn(),readDurableHistorySummary:vi.fn(),readValues:vi.fn(),durableRoot:(id:string)=>`/api/extractions/${id}/durable`}))
 afterEach(()=>{cleanup();vi.resetAllMocks()})
 
+it('shows actionable PDF warnings on the displayed snapshot even with no saved rows', async () => {
+  const issues = [
+    { code: 'continuation_limit', pages: [4, 3] },
+    { code: 'possible_repeated_prefix', pages: [7], path: ['private'] },
+    { code: 'missing_fields', pages: [2], count: 2 },
+    { code: 'derived_unverified', pages: [6, 8], message: 'private' },
+    { code: 'derived_unverified', pages: [6, -1, 'private'] },
+    { code: 'private' }, null,
+  ]
+  const page = { snapshotVersion: 1, feedbackVersion: 0, reviewCounts: { required: 0, toCheck: 0, approved: 0, edited: 0, rejected: 0 },
+    values: [], total: 0, next: null, coverage: { diagnostics: { issues } } }
+  vi.mocked(readDurable).mockResolvedValue({ state: {
+    projectId: 'project', status: 'PAUSED', controlVersion: 1, snapshotVersion: 1,
+    selection: { id: 'selection', ordinal: 1 }, pendingSelection: null, counts: { saved: 0, inFlight: 0 },
+  }, page } as never)
+  render(<Results attempt={{ extractionId: 'extraction', strategy: 'CATALOG' } as ExtractionAttempt} document={null}
+    currentSchema={null} onEvidence={() => {}}/>)
+  const warnings = (await screen.findByText('PDF reading warnings')).closest('details')!
+  expect(warnings).toHaveAttribute('open')
+  expect(within(warnings).getAllByRole('listitem')).toHaveLength(4)
+  expect(warnings).toHaveTextContent('Pages 3–4 · The reader reached the continuation limit')
+  expect(warnings).toHaveTextContent('Page 7 · A list may repeat earlier items')
+  expect(warnings).toHaveTextContent('Page 2 · 2 field readings missing')
+  expect(warnings).toHaveTextContent('Pages 6 and 8 · The independent check could not confirm a derived value')
+  expect(warnings).not.toHaveTextContent('private')
+})
+
 it('names the producing template and the current revision without changing saved values',async()=>{
   const old={schemaRevisionId:'schema-old',extractionSchemaId:'schema-family',name:'Research',revisionNumber:9,recordScope:'records' as const}
   const current={schemaRevisionId:'schema-current',revisionNumber:14,recordScope:'document' as const}

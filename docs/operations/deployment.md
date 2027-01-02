@@ -930,8 +930,11 @@ checkout and run `node scripts/free.mjs production`. On a GPU host,
 configuration changed: Compose recreates a container whose hash differs from
 its `com.docker.compose.config-hash` label, and a recreated model server loads
 its model again. Installed app-only wrappers keep model containers unchanged.
-The worker sends each extraction call's priority to the servers that
-`KEI_PRIORITY_URLS` names. A vLLM server started without
+The worker sends each vLLM extraction call's priority to the chat servers
+that `KEI_PRIORITY_URLS` names, including PDF reading, continuation and
+verification. This dispatch setting leaves saved requests unchanged.
+It does not apply to generic compatible HTTP endpoints or operator CLIs.
+A vLLM server started without
 `--scheduling-policy priority` accepts and ignores it, serving in arrival
 order: after an app-only release, recreate `nuextract_model`, then
 `extraction_model`, for calls nearest the researcher's page to go first.

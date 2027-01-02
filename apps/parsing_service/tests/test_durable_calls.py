@@ -196,6 +196,57 @@ def test_a_call_asks_with_its_priority_only_a_server_that_schedules_by_it_and_sa
     assert committed[0][0] == "fixed"  # the output is saved against the request as it was finalized
 
 
+@pytest.mark.parametrize("stage", ["extract", "continue", "verification"])
+@pytest.mark.parametrize("adapter,scheduled", [("instruct", True), ("instruct", False), ("openai-compatible", True)])
+def test_pdf_priority_only_changes_the_scheduled_vllm_transport(tmp_path, monkeypatch, stage, adapter, scheduled):
+    from kei_exp.kie.extract import captured_provider
+    from kei_exp.kie.extract.schema import Schema
+    from kei_exp.kie.vision.prompt import envelope_response_schema
+
+    schema = envelope_response_schema(Schema(recordDescription="Document", recordScope="document", schemaNodes=[
+        {"id": "l", "name": "label", "type": "string"},
+    ]))
+    template = {"model": "reader", "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]}
+    body = {"stage": stage, "system": "s", "user": "u", "schema": schema, "max_tokens": 256,
+            "httpRequest": template, "imageRefs": [{"page": 1}]}
+    if stage == "continue":
+        body["replyPolicy"] = {"missing": [], "prior": ["a" * 64], "lineLimits": {"1": 1}}
+    saved = {"digest": "fixed", "request": {
+        "composer": 2, "provider": {"model": "reader", "url": "http://model", "timeout": 5, "adapter": adapter},
+        "budget": {"context": 4096, "counted": 2000, "reserve": 256}, "body": body}}
+    before = deepcopy(saved)
+    committed, posted = [], []
+
+    class Lease:
+        state = {"source": {"runId": "source"}}
+        def __init__(self, *_): pass
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def call(self, routine, *args):
+            if routine == "read_call":
+                return {"checkpoint": None, "intent": "RUN", "input": saved}
+            if routine == "commit_output":
+                committed.append(args[1:])
+            return True
+
+    response = SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: {
+        "choices": [{"message": {"content": '{"data":{"label":"A"}}'}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 120, "completion_tokens": 20},
+    })
+    monkeypatch.setattr(worker, "Lease", Lease)
+    monkeypatch.setattr(worker, "coordinator", lambda: None)
+    monkeypatch.setattr(worker, "chat_for", lambda _: SimpleNamespace())
+    monkeypatch.setattr(worker.runs, "directory_of", lambda _: tmp_path)
+    monkeypatch.setattr(worker.config, "PRIORITY_URLS", frozenset({"http://model"} if scheduled else ()))
+    monkeypatch.setattr(captured_provider, "render_vision_images", lambda *_: [("image/png", b"page")])
+    monkeypatch.setattr(captured_provider, "_http_post", lambda url, json, **_: posted.append(json) or response)
+    assert inspect.unwrap(worker.invoke_capture)("extraction", "attempt", "capture", 2) == {"ok": True, "capture": "capture"}
+    assert saved == before and committed[0][0] == "fixed"
+    payload, = posted
+    assert payload.get("priority") == (2 if scheduled and adapter == "instruct" else None)
+    assert payload["messages"][1]["content"][1]["type"] == "image_url"
+
+
 @pytest.mark.parametrize("checkpoint", [False, True])
 @pytest.mark.parametrize("stage", ["discovery", "record", "arbitration"])
 def test_recoverable_reply_allows_the_planner_to_continue(monkeypatch, checkpoint, stage):

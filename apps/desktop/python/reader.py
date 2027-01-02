@@ -776,7 +776,10 @@ class Publication:
         if "finalizedAttempt" in coverage:
             self.values = deepcopy(self._adopted_values)
         elif "incomplete_pages" in coverage.get("diagnostics", {}):
-            self.coverage["incompletePages"] = coverage["diagnostics"]["incomplete_pages"]
+            diagnostics = coverage["diagnostics"]
+            self.coverage["incompletePages"] = diagnostics["incomplete_pages"]
+            if "issues" in diagnostics:
+                self.coverage["diagnostics"] = {"issues": diagnostics["issues"]}
         for value in values:
             self.values[value["id"]] = value
         for key in ("completedScopes", "completedDocumentFields"):
