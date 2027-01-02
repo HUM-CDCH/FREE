@@ -344,6 +344,9 @@ from PyPI without credentials or redirects. It checks the size and SHA-256
 before publishing the wheel to the cache and before each reader starts. The cache directory
 is `<profile>-models/<first 40 SHA-256 digits>/pypi--rapidocr/`. The reader
 checks the archive again and uses only three verified ONNX model files.
+Reusing scan words requires a fresh archive check. Preparing a previously
+planned image for dispatch only checks the pinned PDF and rendered image.
+The 45-second page OCR timeout starts once the reader is available.
 It never installs or imports code from the download. Missing or invalid
 files disable RapidOCR. FREE leaves earlier components untouched
 and never looks for a system installation or starts a download on its own.

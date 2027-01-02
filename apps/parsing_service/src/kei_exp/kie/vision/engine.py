@@ -193,9 +193,7 @@ def _render_refs(doc: DocumentIndex, pages: Sequence[int], options: VisionOption
         page = doc.get_page(number)
         detail = page.mode in ("scanned_or_broken", "ocr_layered") or len(page.tabular_line_ids) >= 6
         dpi = options.detail_dpi if detail else options.dpi
-        _, width, height, sha = doc.render_page(number, dpi=dpi, image_format=options.image_format)
-        refs.append(ImageRef(page=number, dpi=dpi, format=options.image_format.lower(), crop_norm=None,
-                             width_px=width, height_px=height, sha256=sha))
+        refs.append(doc.page_ref(number, dpi, options.image_format))
     return tuple(refs)
 
 

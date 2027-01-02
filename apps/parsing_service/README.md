@@ -467,11 +467,18 @@ uv run --no-sync python -m kei_exp.kie.extract.run path/to/run schema.json --str
   The filter leaves PDF bytes, page images and past revisions unchanged.
   Its fallback is RapidOCR on CPU with the locked PP-OCRv6 small weights.
   The isolated worker checks the three model digests before inference.
+  Each page has 45 seconds after admission to the process's single OCR
+  slot. Waiting for other pages adds to elapsed time. Historical crop
+  deadlines still include queue time.
   A timeout or failed OCR prevents the durable reader from caching or
   pinning a degraded index. A successful empty read can still use images.
   Import reports OCR failure on the affected page. Reimport to try it again.
   Test it offline with `uv run --no-sync python -I src/kei_exp/kie/vision/rapid.py --check`.
   Desktop uses the same reader with separately verified local weights.
+  Check consent and the archive before reusing scan words. Image-only
+  hydration does not use the OCR package. Replanning uses one descriptor
+  per page even after eviction from the 64 MiB render cache. Dispatch
+  still checks the image dimensions and digest.
   Low-contrast and invalid marks
   are discarded. Only the local grounder computes `kind: "box"` Evidence
   in displayed PDF points. Page-only links cannot ground a value.

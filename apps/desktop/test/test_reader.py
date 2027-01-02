@@ -682,7 +682,8 @@ def test_vision_resume_refuses_changed_jpeg_before_preflight_even_with_same_word
     inputs.update(replayKeyVersion=4, options={"strategy": "article", "reader": "vision-v1"})
     original, changed = (page_index.DocumentIndex(content, ocr_words=False, jpeg_quality=q) for q in (88, 89))
     assert original.index_digest == changed.index_digest
-    monkeypatch.setattr(page_index, "durable_index", lambda *_args, **_kwargs: original)
+    # Simulate the same renderer for planning and image-only hydration.
+    monkeypatch.setattr(page_index, "_load_index", lambda *_args, **_kwargs: original)
     call, = reader.step(inputs, tmp_path, {})["pending"]
     ref, = call["imageRefs"]
     assert changed.render_page(1, dpi=ref["dpi"], image_format="JPEG")[3] != ref["sha256"]
@@ -707,7 +708,7 @@ def test_vision_resume_refuses_changed_jpeg_before_preflight_even_with_same_word
     snapshot = original_run["snapshot"]
     adopted = {"adopted_snapshot": snapshot, "reprocess_value_ids": [snapshot["values"][0]["id"]]}
     switched = {**inputs, "selectionId": "next", "reasoningTarget": {**inputs["target"], "model": "other"}}
-    monkeypatch.setattr(page_index, "durable_index", lambda *_args, **_kwargs: changed)
+    monkeypatch.setattr(page_index, "_load_index", lambda *_args, **_kwargs: changed)
     with monkeypatch.context() as checks:
         checks.setattr(reader.Replay, "_vision_budget", lambda *_: pytest.fail("stale render reached preflight"))
         with pytest.raises(ValueError, match="stale_source"):

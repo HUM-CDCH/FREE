@@ -85,6 +85,39 @@ def test_durable_index_reuses_planning_renders_and_checks_pdf_content(tmp_path: 
     assert durable_index(path, ocr_words=True).source_sha256 != planned.source_sha256
 
 
+def test_replanning_uses_bounded_page_descriptors_after_render_eviction(monkeypatch):
+    from dataclasses import replace
+    from kei_exp.kie.vision import VisionOptions, engine
+    from kei_exp.kie.vision.page_index import DocumentIndex
+
+    doc = DocumentIndex(_make_simple_pdf(), ocr_words=False, render_cache_bytes=1)
+    original = doc.render_page
+    calls = []
+
+    def render(*args, **kwargs):
+        calls.append(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(doc, "render_page", render)
+    options = VisionOptions()
+    ref, = engine._render_refs(doc, (1,), options)
+    assert not doc._render_cache
+    assert engine._render_refs(doc, (1,), options) == (ref,)
+    assert len(calls) == 1
+    assert doc.verified_images([ref]) and len(calls) == 2
+    with pytest.raises(ValueError, match="digest mismatch"):
+        doc.verified_images([replace(ref, sha256="0" * 64)])
+    for changed in (replace(options, dpi=72, detail_dpi=72), replace(options, image_format="PNG"), options):
+        other, = engine._render_refs(doc, (1,), changed)
+        assert other.format == changed.image_format.lower() and other.dpi == changed.dpi
+    assert len(calls) == 6
+    doc.jpeg_quality = 75
+    changed, = engine._render_refs(doc, (1,), options)
+    assert len(calls) == 7 and changed.sha256 != ref.sha256
+    with pytest.raises(ValueError, match="digest mismatch"):
+        doc.verified_images([ref])
+
+
 @pytest.mark.parametrize("intent", ["PAUSE", "STOP"])
 def test_control_during_index_stops_between_pages_without_pinning(tmp_path, monkeypatch, intent):
     from collections import OrderedDict
