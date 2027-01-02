@@ -961,28 +961,30 @@ def _words_registered_on_ink(gray_image: np.ndarray, words: list[WordSpan], disp
     return sum(verdicts) >= value_mark.REGISTERED * len(verdicts)
 
 
-def _ocr_config() -> tuple:
-    # Validate the current Desktop consent and cache contents before either cache lookup.
-    return (os.environ.get("FREE_DESKTOP"), os.environ.get("FREE_RAPIDOCR_DIR"),
-            os.environ.get("KEI_OCR_REVISION"), local_ocr.available())
+def _ocr_settings() -> tuple:
+    # This partitions the cache. It never authorizes reuse of OCR words.
+    return os.environ.get("FREE_DESKTOP"), os.environ.get("FREE_RAPIDOCR_DIR"), os.environ.get("KEI_OCR_REVISION")
 
 
 def read_page_words(gray_image: np.ndarray, *, seconds: float = local_ocr.SECONDS) -> tuple[WordSpan, ...] | None:
-    config = _ocr_config()
-    if not config[-1]:
+    if not local_ocr.enabled():
         return ()
     height, width = gray_image.shape
     digest = hashlib.blake2b(gray_image.tobytes(), digest_size=16).digest()
-    cache_key = (config, width, height, digest)
+    cache_key = (_ocr_settings(), width, height, digest)
     with _OCR_CACHE_LOCK:
         cached = _OCR_PAGE_CACHE.get(cache_key)
         if cached is not None:
             _OCR_PAGE_CACHE.move_to_end(cache_key)
-            return cached
+    if cached is not None:
+        return cached if local_ocr.available() else ()
 
-    reading = local_ocr.read_words(gray_image, seconds=seconds)
+    # On a miss the worker already verifies the full archive after admission.
+    reading = local_ocr.read_words(gray_image, seconds=seconds, queue_in_timeout=False)
     if reading is None:
         return None
+    if not reading and not local_ocr.available():
+        return ()  # A disabled or missing archive must not cache a blank reading.
     words = []
     for text, (x0, y0, x1, y1), _ in reading:
         box = _clamp_norm_box(x0 / width, y0 / height, x1 / width, y1 / height)
@@ -1053,6 +1055,7 @@ class DocumentIndex:
         self.image_format = image_format.upper()
         self.jpeg_quality = jpeg_quality
         self._render_cache = _ByteLRUCache(render_cache_bytes)
+        self._page_refs: dict[int, tuple[int, ImageRef]] = {}
         self.pages: list[PageIndex] = []
         self.source_sha256: str = hashlib.sha256(self.pdf_bytes).hexdigest()
         self.error: str | None = None
@@ -1190,6 +1193,18 @@ class DocumentIndex:
             reading_order_text=" ".join(w.text for w in final_words), ocr_failed=ocr_failed,
         )
 
+    def page_ref(self, page_no: int, dpi: int, image_format: Literal["PNG", "JPEG"]) -> ImageRef:
+        """Retain one planning descriptor per page even after its bytes leave the LRU."""
+        cached = self._page_refs.get(page_no)
+        if cached is not None:
+            quality, ref = cached
+            if quality == self.jpeg_quality and ref.dpi == dpi and ref.format == image_format.lower():
+                return ref
+        _, width, height, sha = self.render_page(page_no, dpi=dpi, image_format=image_format)
+        ref = ImageRef(page_no, dpi, image_format.lower(), None, width, height, sha)
+        self._page_refs[page_no] = self.jpeg_quality, ref
+        return ref
+
     def verified_images(self, refs: Sequence[ImageRef]) -> list[tuple[str, bytes]]:
         """Check the exact page images in memory before any provider sees them."""
         if not 1 <= len(refs) <= 4 or len({ref.page for ref in refs}) != len(refs):
@@ -1223,7 +1238,7 @@ class DocumentIndex:
         if indexed.load_error is not None:
             raise ValueError(f"PDFium page load failed on page {page_no}: {indexed.load_error}")
 
-        key = (page_no, int(dpi), crop_norm, fmt)
+        key = (page_no, int(dpi), crop_norm, fmt, self.jpeg_quality)
         cached = self._render_cache.get(key)
         if cached is not None:
             return cached
@@ -1274,10 +1289,27 @@ _INDEX_LOCK = threading.Lock()
 
 
 def durable_index(path: Path, *, ocr_words: bool, check: Callable[[], None] | None = None) -> DocumentIndex:
-    """Reuse the planner's index and bounded renders. Cold hydration alone never requires OCR."""
+    """Validate consent and the actual archive before returning any cached word index."""
+    return _load_index(path, ocr_words=ocr_words, check=check)
+
+
+def durable_images(path: Path, refs: Sequence[ImageRef]) -> list[tuple[str, bytes]]:
+    """Hydration returns only verified pixels. It never exposes or needs OCR words."""
+    doc = _load_index(path, ocr_words=False, images_only=True)
+    if doc.error is not None:
+        raise ValueError(f"cannot hydrate vision imageRefs: {doc.error}")
+    return doc.verified_images(refs)
+
+
+def _load_index(path: Path, *, ocr_words: bool, images_only: bool = False,
+                check: Callable[[], None] | None = None) -> DocumentIndex:
     data = path.read_bytes()
-    key = (path.resolve(), hashlib.sha256(data).hexdigest(), _ocr_config())
+    source = path.resolve(), hashlib.sha256(data).hexdigest()
+    config = None if images_only else (*_ocr_settings(), local_ocr.available())
+    key = (*source, config)
     with _INDEX_LOCK:
+        if images_only:  # Pixels depend on the pinned PDF, not on the OCR settings.
+            key = next((k for k in reversed(_DURABLE_INDEXES) if k[:2] == source), key)
         cached = _DURABLE_INDEXES.get(key)
         if cached is not None and (cached.ocr_words or not ocr_words):
             _DURABLE_INDEXES.move_to_end(key)

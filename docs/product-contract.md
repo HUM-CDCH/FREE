@@ -273,7 +273,11 @@ FREE's normative product and safety contract is:
    is unset or set to `1`, `on`, `true` or `yes`. An empty string, `0` or
    any other value disables it. Without word positions the model can still
    read the page image. If enabled OCR fails, leave the durable index
-   unpinned and retryable. Resume checks the saved index digest and reuses
+   unpinned and retryable. Start each page's OCR timeout after it acquires
+   the worker slot. Check Desktop consent and the pinned archive before
+   using cached scan words. Planning can reuse an image descriptor after
+   its render is evicted. Always verify the actual image against its
+   descriptor before dispatch. Resume checks the saved index digest and reuses
    the partitions of paid windows before considering a new budget.
    Bind a paid window to the saved request and rendered image digests.
    Changes to the index, window settings, prompt or rendering must never

@@ -57,6 +57,37 @@ def test_isolated_scan_excludes_environment_and_respects_consent_before_cache(in
     assert len(calls) == 1
 
 
+def test_queued_pdf_pages_get_their_full_read_budget_without_extending_crop_deadlines(ink, monkeypatch):
+    elapsed = 0.0
+    reads = []
+
+    class Slot:
+        def acquire(self, timeout):
+            nonlocal elapsed
+            # Simulate the fourth page behind three 12-second reads.
+            elapsed += 36
+            return timeout == -1 or timeout >= 36
+
+        def release(self):
+            pass
+
+    def run(*args, **kwargs):
+        nonlocal elapsed
+        reads.append(kwargs["timeout"])
+        if kwargs["timeout"] < 12:
+            raise subprocess.TimeoutExpired("ocr", kwargs["timeout"])
+        elapsed += 12
+        return SimpleNamespace(stdout=b'[["valid",0,0,10,10,1,0.9]]')
+
+    monkeypatch.setattr(local_ocr, "_SLOT", Slot())
+    monkeypatch.setattr(local_ocr, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(local_ocr.subprocess, "run", run)
+    assert [w.text for w in page_index.read_page_words(ink)] == ["valid"]
+    assert elapsed == 48 and reads == [45]
+    assert local_ocr.read_words(ink, seconds=45) is None
+    assert reads == [45, 9]
+
+
 def test_timeouts_are_redacted_and_not_cached(ink, monkeypatch, caplog):
     calls = []
 
@@ -253,6 +284,40 @@ def _pack(tmp_path, monkeypatch, files):
 @pytest.fixture
 def pack(tmp_path, monkeypatch):
     return _pack(tmp_path, monkeypatch, {name: b"synthetic" for name, _ in rapid._MODELS.values()})
+
+
+def test_desktop_checks_pack_once_per_page_use_and_never_for_image_only_hydration(ink, pack, tmp_path, monkeypatch):
+    from kei_exp.kie.extract.captured_provider import render_vision_images
+    from tests.test_vision_phase0 import _make_scan_pdf
+
+    checks = []
+    verify = local_ocr._desktop_archive
+    monkeypatch.setattr(local_ocr, "_desktop_archive", lambda: checks.append(1) or verify())
+    monkeypatch.setattr(local_ocr.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        stdout=b'[["word",0,0,10,10,1,0.95]]'))
+    assert [w.text for w in page_index.read_page_words(ink)] == ["word"]
+    assert len(checks) == 1
+    assert [w.text for w in page_index.read_page_words(ink)] == ["word"]
+    assert len(checks) == 2
+    path = tmp_path / "input.pdf"
+    path.write_bytes(_make_scan_pdf())
+    monkeypatch.setattr(page_index, "_DURABLE_INDEXES", OrderedDict())
+    monkeypatch.setattr(page_index.DocumentIndex, "_render_grayscale", lambda *a, **k: ink)
+    doc = page_index.durable_index(path, ocr_words=True)
+    assert doc.pages[0].word_source == "ocr"
+    image, width, height, sha = doc.render_page(1, dpi=72, image_format="JPEG")
+    ref = dict(page=1, dpi=72, format="jpeg", crop_norm=None, width_px=width, height_px=height, sha256=sha)
+    checks.clear()
+    pack.unlink()
+    for warm in (True, False):
+        if not warm:
+            page_index._DURABLE_INDEXES.clear()
+        assert render_vision_images([ref], path) == [("image/jpeg", image)]
+        with pytest.raises(ValueError, match="digest mismatch"):
+            render_vision_images([{**ref, "sha256": "0" * 64}], path)
+        assert checks == []
+    assert not page_index.read_page_words(ink)
+    assert page_index.durable_index(path, ocr_words=True).pages[0].word_source == "none"
 
 
 def test_desktop_rechecks_consent_and_the_download_before_cache(ink, pack, tmp_path, monkeypatch):

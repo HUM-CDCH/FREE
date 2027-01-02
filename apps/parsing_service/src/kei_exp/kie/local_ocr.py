@@ -46,9 +46,16 @@ def service_disabled() -> bool:
     return True
 
 
+def enabled() -> bool:
+    """Cheap opt-out check only. Cached desktop words still require a verified archive."""
+    if os.environ.get("FREE_DESKTOP") == "1":
+        return os.environ.get("FREE_SCAN_MARKS") == "1"
+    return not service_disabled()
+
+
 def _desktop_archive() -> bytes | None:
     """Verify consent and the actual bytes, including before a cached reading is used."""
-    if os.environ.get("FREE_DESKTOP") != "1" or os.environ.get("FREE_SCAN_MARKS") != "1":
+    if os.environ.get("FREE_DESKTOP") != "1" or not enabled():
         return None
     directory = Path(os.environ.get("FREE_RAPIDOCR_DIR", ""))
     if not directory.is_absolute() or ".." in directory.parts or directory.drive.startswith("\\\\"):
@@ -80,7 +87,7 @@ def _reparse(info: os.stat_result) -> bool:
 def available(*, desktop: bool = False) -> bool:
     if desktop or os.environ.get("FREE_DESKTOP") == "1":
         return _desktop_archive() is not None
-    return not service_disabled()
+    return enabled()
 
 
 @contextmanager
@@ -123,9 +130,10 @@ def _words(output: bytes, pixels: np.ndarray) -> list[Word]:
 
 def read_words(
     gray_image: np.ndarray | Image.Image, *, seconds: float = SECONDS, desktop: bool = False,
+    queue_in_timeout: bool = True,
 ) -> list[Word] | None:
-    """Return no words if disabled or blank. A transient failure must never pin an empty index."""
-    deadline = time.monotonic() + seconds
+    """Whole pages get a per-read budget. Historical crop rounds have a fixed end time."""
+    deadline = time.monotonic() + seconds if queue_in_timeout else None
     is_desktop = desktop or os.environ.get("FREE_DESKTOP") == "1"
     if not is_desktop and service_disabled():
         return []
@@ -134,9 +142,14 @@ def read_words(
         return []
     if max(pixels.shape) > 20 * min(pixels.shape) or np.ptp(pixels) < MIN_CONTRAST:
         return []
-    if not _SLOT.acquire(timeout=max(0.0, deadline - time.monotonic())):
+    wait = -1 if deadline is None else max(0.0, deadline - time.monotonic())
+    if not _SLOT.acquire(timeout=wait):
         return None
     try:
+        if deadline is None:
+            deadline = time.monotonic() + seconds
+            if not is_desktop and service_disabled():
+                return []
         archive = _desktop_archive() if is_desktop else None
         if is_desktop and archive is None:
             return []

@@ -75,7 +75,11 @@ Desktop uses the same isolated RapidOCR reader for page indexes and
 historical block crops. Its installer excludes the weights. Download a
 pinned wheel from PyPI only with explicit confirmation, check the archive
 before each use and read only the three named ONNX files. Never execute
-code from the download. The parent removes its private model copies after
+code from the download. On a page cache miss, verify the archive after
+admission to the OCR slot. Recheck the archive and consent before using
+cached words or a cached word index. Rendering verified images alone
+requires neither the archive nor access to cached words.
+The parent removes its private model copies after
 the process exits, including on timeout. A missing or damaged archive
 disables local word recovery. No system OCR installation is consulted.
 A successful empty index still permits an image reading. A transient OCR
@@ -247,6 +251,10 @@ Persist only page, render settings, dimensions and SHA-256 for each image.
 Rehydrate in memory and verify the dimensions and digest before sending.
 The planner and transport share a two-document process cache keyed by
 path and content digest. Each index bounds its render cache to 64 MiB.
+Keep at most one full-page image descriptor per page for repeated
+planning after eviction. A change to DPI, format or JPEG quality requires
+a new descriptor. Before dispatch, obtain the actual bytes and compare
+their dimensions and digest to the pin, rendering again on a cache miss.
 Cold hydration needs no OCR.
 
 Pin one digest of the ordered words, geometry and window settings for
@@ -314,6 +322,9 @@ An empty successful OCR reading does not trigger this warning.
 The service no longer needs a remote OCR server for ordinary imports. The
 local CPU reader costs time and memory on scans. One process per page
 bounds its lifetime. Only one such process runs per worker process at once.
+The 45-second page budget starts when the reader acquires the slot and
+includes preparation of the model files. Queue time can increase total
+elapsed time. Historical block crops keep their overall deadlines.
 The service checks the control intent observed by its lease between pages.
 During indexing Desktop signals progress with JSON whitespace on its private
 pipe. Long scans keep the pipe active while the per-read timeout stays bounded.

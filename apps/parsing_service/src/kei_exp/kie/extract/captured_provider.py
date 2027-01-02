@@ -25,13 +25,10 @@ def _http_post(url, **options):
 
 def render_vision_images(image_refs: list[dict], pdf_path: Path) -> list[tuple[str, bytes]]:
     """Render the same verified images for the durable worker and Desktop."""
-    from kei_exp.kie.vision.page_index import durable_index
+    from kei_exp.kie.vision.page_index import durable_images
     from kei_exp.kie.vision.protocol import ImageRef
 
-    doc = durable_index(pdf_path, ocr_words=False)
-    if doc.error is not None:
-        raise ValueError(f"cannot hydrate vision imageRefs: {doc.error}")
-    return doc.verified_images([ImageRef(**ref) for ref in image_refs])
+    return durable_images(pdf_path, [ImageRef(**ref) for ref in image_refs])
 
 
 def hydrate_vision_http_request(body: dict, pdf_path: Path, *, adapter: str = "instruct") -> dict:
