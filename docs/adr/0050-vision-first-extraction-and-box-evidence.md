@@ -174,12 +174,25 @@ column headings.
 Without a named ID column, require two distinct printed record anchors.
 If digit strings compete with quantities, accept only one contiguous column
 containing every candidate ID exactly once. Otherwise withhold the disputed
-boxes, even from a row with a single matching quantity. A rejected row can
-lead to another identified row, never to an unrelated note.
+boxes, even from a row with a single matching quantity. A disputed ID
+cannot fall back to an unassigned row or footnote when a citation is
+missing. A rejected row can lead to another identified row.
 Quoted labels can distinguish rows without IDs if unique both
 in the replies and on the page. Require a matching heading or at least
-two rows aligned in that column. These checks only constrain highlights.
-They never create or join records. A printed ID takes priority. On a cited
+two rows aligned in that column. A missing label cannot disqualify a
+unique match in another column. When a reply omits an ID in a table with
+established ID anchors, a repeated label needs corroboration. Require all
+the other quoted scalar readings to match distinct cells on a single
+unassigned row, with at least one other reading and no competing reply.
+Without an identity field, require at least three distinct matching
+cells including a text label for this additional check.
+An identified row takes precedence over a shifted citation pointing at
+an omitted row. A quantity outside a verified ID column cannot disqualify
+an anonymous label. Within the same window a single identified row that
+prints the cell can repair a missing or displaced page citation. Preserve
+an explicit cell citation on a continuation page unless it points to
+another identified row. These checks only constrain highlights.
+They never create or join records or change a saved record scope. On a cited
 Catalog row match list positions in print order when every literal in the
 list matches the words below one matching column header. Keep the header
 across adjacent rows only while the words and numeric columns stay aligned.

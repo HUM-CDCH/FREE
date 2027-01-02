@@ -414,6 +414,15 @@ uv run --no-sync python -m kei_exp.kie.extract.run path/to/run schema.json --str
   reprints. Instructions in a field description apply to each window.
   For one row per printed key across the PDF, use Catalog and mark its
   top-level key with `recordIdentity`.
+- Catalog looks for a printed cell on its identified row before considering
+  nearby unassigned rows. A single such row in the window can correct a
+  missing or shifted page reference. A repeated label alone cannot resolve
+  an omitted ID. With no identity field, a text label and at least two
+  other matching cells can identify one otherwise unassigned row. Ambiguous
+  numeric ID columns never authorize a fallback to an unrelated row.
+  An explicit reference to a continuation cell can still
+  point to a different page. Saved record scopes retain the model's first
+  citation or the original window fallback.
 - Each independent window carries one to four rendered pages and an
   untrusted line index when available. Each page offers whole lines up to a
   5,500-character budget, counting line labels and newlines. The image

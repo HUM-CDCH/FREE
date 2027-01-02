@@ -680,6 +680,7 @@ def _number_column(lines, cells):
 def _labelled_rows(rows, fields, printed):
     """Only unique aligned text cells can distinguish rows without printed identifiers."""
     owners = defaultdict(set)
+    unmatched = set()
     for field in fields:
         labels = defaultdict(list)
         for key, row in rows:
@@ -699,12 +700,47 @@ def _labelled_rows(rows, fields, printed):
         for key, line, *_ in column:
             owners[line].add(key)
         # Another distinct label in the same column can belong to an omitted row.
+        missing = any(not row.get(field) for _, row in rows)
         for label, places in printed.items():
             if label not in labels and len(places) == 1:
                 line, x0, x1, name = places[0]
                 if (not name or name == field) and x0 < right and left < x1:
-                    owners[line].add(None)
-    return owners
+                    if missing:
+                        unmatched.add(line)
+                    else:
+                        owners[line].add(None)
+    return owners, unmatched
+
+
+def _corroborated_rows(rows, labels, fields, printed, table, owners, minimum):
+    """A repeated label alone cannot distinguish rows whose ID the reply omitted.
+
+    Require all the other quoted scalar cells on one unassigned table row,
+    a distinct cell for each field, and no competing reply for that row.
+    """
+    assigned = {key for keys in owners.values() for key in keys}
+    choices, claims = {}, Counter()
+    for key, row in rows:
+        if key[0] != "anonymous" or key in assigned:
+            continue
+        values = {name: row[name] for name in fields if row.get(name) is not None}
+        labels_in_print = [printed.get(identity_key(values[name]), ()) for name in labels if name in values]
+        if len(values) < minimum or not labels_in_print:
+            continue
+        matches = []
+        # Start with the least frequent text. Only check lines that print it.
+        for line, *_ in min(labels_in_print, key=len):
+            if line in owners or line not in table:
+                continue
+            cells = table[line]
+            pairs = [(field, i) for field, value in values.items() for i, (text, _, name) in enumerate(cells)
+                     if (not name or name == field) and printed_matches(value, text)]
+            if len(pairs) == len(values) == len(dict(pairs)) == len({i for _, i in pairs}):
+                matches.append(line)
+        claims.update(matches)
+        if len(matches) == 1:
+            choices[matches[0]] = {key}
+    return {line: keys for line, keys in choices.items() if claims[line] == 1}
 
 
 class BoxGrounder:
@@ -719,6 +755,8 @@ class BoxGrounder:
         self._identity: str | None = None
         self._columns: dict[tuple[int, int], tuple[str | None, set[str]]] = {}
         self._row_owners: dict[int, dict[int, set[tuple]]] = {}
+        self._owned_lines: dict[tuple[int, tuple], list[VisualLine]] = defaultdict(list)
+        self._ambiguous_ids: set[tuple[int, tuple]] = set()
 
     def _row_key(self, row, reply, index):
         # Local to this read. Never use a label to join records or as a durable identity.
@@ -747,13 +785,15 @@ class BoxGrounder:
             anonymous = {key for key in keys if key[0] == "anonymous"}
             candidates, printed, owners = defaultdict(set), defaultdict(list), {}
             unnumbered = set()
-            numbers = {}
+            numbers, table = {}, {}
             lines = self.doc.get_page(page).lines
             for line, cells, explicit in _table_rows(lines, schema):
                 if not cells:  # Headers never supply a record value.
                     owners[line] = set()
                     continue
                 fields = {name for _, _, name in cells if name}
+                if anonymous and not explicit:
+                    table[line] = cells
                 if explicit and self._identity not in fields:
                     unnumbered.add(line)
                 for text, cell, name in cells:
@@ -786,24 +826,47 @@ class BoxGrounder:
                     owners[line] = set()
             # A quantity can look like an ID, including on the very same row.
             number_rows = {line for line, _, _ in numbers.values()}
+            quantity_only = set()
             if len(number_rows) < len(numbers):
                 # Even a single match can be a quantity in an omitted row.
                 for line in number_rows:
                     owners[line] = set()
-                for line, key, cell in _number_column(lines, numbers):
+                column = _number_column(lines, numbers)
+                if column:
+                    quantity_only = number_rows - {line for line, _, _ in column}
+                else:
+                    # The only row left over may be one the reply omitted.
+                    self._ambiguous_ids.update((page, key) for _, key, _ in numbers.values())
+                for line, key, cell in column:
                     owners[line] = {key}
                     fields = self._columns[page, cell[0].word_id][1]
                     fields.add(self._identity)
                     for word in cell:
                         self._columns[page, word.word_id] = (self._identity, fields)
             if anonymous:
-                for line, matches in _labelled_rows(rows, labels, printed).items():
-                    if len(matches) == 1 and line not in candidates:
+                labelled, unmatched = _labelled_rows(rows, labels, printed)
+                for line, matches in labelled.items():
+                    if line in quantity_only and len(matches) == 1 and matches <= anonymous:
+                        # The confirmed ID column rules out the apparent ID in a quantity cell.
+                        owners[line] = matches
+                    elif len(matches) == 1 and line not in candidates:
                         owners.setdefault(line, matches - {None})
+                if table and (not identity or len(anchors) >= 2):
+                    quoted = [n.name for n in schema.record_nodes
+                              if n.type in ("string", "verbatim-string", "integer", "number")
+                              and not n.allowed_values and n.evidence_policy in (None, "quoted")]
+                    owners.update(_corroborated_rows(rows, labels, quoted, printed, table, owners,
+                                                     minimum=2 if identity else 3))
+                # Only exclude unclaimed labels after checking the other columns.
+                for line in unmatched:
+                    owners.setdefault(line, set())
             for line in unnumbered:
                 owners[line] = owners.get(line, anonymous) & anonymous
             if owners:
                 self._row_owners[page] = owners
+                for line, matches in owners.items():
+                    if len(matches) == 1:
+                        self._owned_lines[page, next(iter(matches))].append(lines[line - 1])
 
     def _matches_column(self, page, hit, field):
         for word in hit.word_ids:
@@ -840,15 +903,29 @@ class BoxGrounder:
             if value is None or policy == "unverified" or (skip_derived and policy == "derived"):
                 return
             page = ref.page if ref else default
+            record_key = record_keys[path[1]] if record_keys and path[0] == "records" else None
+            field_type = (field_types or {}).get(names)
+            span = ref.line_span if ref else None
+            # Recover a missing or displaced row citation only from a single
+            # identified printing in this window. A continued cell may cite
+            # its own page, and the saved record scope still uses the reply.
+            if record_key and allowed and len(allowed) > 1 and cell is None:
+                locations = [(p, line) for p in allowed for line in self._owned_lines.get((p, record_key), ())]
+                row_ref = not ref or ref.path in ("records", f"records[{path[1]}]")
+                other_row = span and span[0] == span[1] and self._row_owners.get(page, {}).get(span[0])
+                if len(locations) == 1 and locations[0][0] != page and (row_ref or other_row):
+                    target, row = locations[0]
+                    hits = _candidates(self.doc.get_page(target), value, field_type, [row])
+                    if any(self._matches_column(target, hit, path[2]) for hit in hits):
+                        page, span = target, None
             if page is None or not 1 <= page <= self.doc.num_pages:
                 return
             lines = siblings.setdefault(page, [])
-            record_key = record_keys[path[1]] if record_keys and path[0] == "records" else None
             link, line = self._ground_scalar(
                 value=value, tokens=path, field_name=names[-1] if names else "value",
-                page_geom=self.doc.get_page(page), exact_range=ref.line_span if ref else None,
+                page_geom=self.doc.get_page(page), exact_range=span,
                 sibling_lines=lines, previous=last_line.get((array, page), 0), owner_record_path=f"{self._reply}:{owner}",
-                field_type=(field_types or {}).get(names), field_policy=policy,
+                field_type=field_type, field_policy=policy,
                 allowed_pages=allowed, ties=ties, cell=cell, record_key=record_key,
             )
             links.append(link)
@@ -1009,8 +1086,10 @@ class BoxGrounder:
             # Reject other records before searching. A gap still breaks a multi-line phrase.
             if record_key is not None and (owners := self._row_owners.get(page_no)):
                 # A rejected row may be corrected by another identified row, never by a footnote.
-                conflict = (exact_range and exact_range[0] == exact_range[1] and exact_range[0] in owners
-                            and record_key not in owners[exact_range[0]])
+                conflict = (page_no, record_key) in self._ambiguous_ids or (
+                    exact_range and exact_range[0] == exact_range[1] and exact_range[0] in owners
+                    and record_key not in owners[exact_range[0]]
+                )
                 lines = [row for row in lines if (not conflict and row.line_id not in owners)
                          or record_key in owners.get(row.line_id, ())]
             hits = _candidates(page_geom, value, field_type, lines, exact_range)
@@ -1018,10 +1097,15 @@ class BoxGrounder:
                 hits = [hit for hit in hits if self._matches_column(page_no, hit, tokens[2])]
             return hits
 
-        lines = self._select_candidate_lines(page_geom, exact_range, sibling_lines)
-        candidates = find(lines)
-        if not candidates and len(lines) < len(page_geom.lines):
-            candidates = find(page_geom.lines)
+        # A citation can land on an omitted row outside the known IDs. Look
+        # for the value on the record's own row before trusting proximity.
+        owned = self._owned_lines.get((page_no, record_key))
+        candidates = find(owned) if owned else []
+        if not candidates:
+            lines = self._select_candidate_lines(page_geom, exact_range, sibling_lines)
+            candidates = find(lines)
+            if not candidates and len(lines) < len(page_geom.lines):
+                candidates = find(page_geom.lines)
 
         def ranked(page: PageIndex, hits: list[_MatchCandidate], require_anchor: bool):
             local = page.page == page_no

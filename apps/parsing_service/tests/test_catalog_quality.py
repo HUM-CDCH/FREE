@@ -98,6 +98,19 @@ def test_one_to_one_pairing_preserves_the_best_whole_copy():
     assert identity({"record_id": "A-01"}) != identity({"record_id": "A01"})
 
 
+def test_unnumbered_pairing_normalizes_titles_without_relaxing_value_scores():
+    rows = [cases.row(None, "Straße A-01", 1910)]
+    case = cases.Case(b"", None, rows, 1)
+    alternate = cases.row(None, "  ＳＴＲＡＳＳＥ   a-01 ", 1910)
+    counts = score(case, [alternate], {})
+    assert counts["paired"] == 1 and counts["matched"] == 1 and not counts["exact_records"]
+    assert identity({"title": "   "}) is None
+    assert identity({"title": "Strasse A01"}) != identity(rows[0])
+    assert identity({"record_id": "Strasse A-01"}) != identity(rows[0])
+    with pytest.raises(ValueError, match="ambiguous gold identity"):
+        score(replace(case, records=[*rows, alternate]), [], {})
+
+
 def test_nonblank_symbol_ids_remain_distinct():
     rows = [cases.row(key, "Amber", 1910) for key in ("#", "*")]
     case = cases.table(rows, [list(enumerate(rows))])
@@ -401,6 +414,85 @@ def test_unlabelled_numeric_identifiers_never_fall_back_to_a_footer(ambiguous):
     assert all(link["page"] == 1 for link in done.links)
 
 
+@pytest.mark.parametrize("refs", [[], [["records[0]", 1, 5], ["records[1]", 1, 5]]])
+def test_printed_id_beats_an_omitted_row_even_without_a_matching_id_heading(refs):
+    rows = [cases.row(1, "Agate", 1904), cases.row(2, "Opal", 1911),
+            cases.row(3, "Quartz", 1904), cases.row(4, "Agate", 1904)]
+    case = cases.table(rows, [list(enumerate(rows))], header="Pos.         Title              Year")
+    case.schema.identity_node.type = "integer"
+    case.replies = [((1,), "extract", cases.envelope(rows[:2], refs))]
+    done = run.extract(case)
+    counts = score(case, done.records, {}, done)
+    assert counts["grounded"] == 6 and not counts["wrong_box"]
+
+
+@pytest.mark.parametrize("refs", [
+    [],
+    [["records[0]", 2, 2], ["records[1]", 1, 2]],
+    [[f"records[{i}].{field}", 2 - i, 2] for i in range(2) for field in ("title", "year", "record_id")],
+])
+def test_unique_printed_id_recovers_missing_or_swapped_pages_within_a_window(refs):
+    rows = [cases.row("A1", "Jade", 1904), cases.row("B1", "Jade", 1904)]
+    case = cases.table(rows, [[(0, rows[0])], [(1, rows[1])]])
+    case.window_size = 2
+    case.replies = [((1, 2), "extract", cases.envelope(rows, refs))]
+    done = run.extract(case)
+    counts = score(case, done.records, {}, done)
+    assert counts["grounded"] == 6 and not counts["wrong_page"] and not counts["wrong_box"]
+    assert done.record_scopes[0]["page"] == (2 if refs else 1)
+
+
+def test_missing_citation_does_not_choose_between_repeated_ids_on_different_pages():
+    row = cases.row("A1", "Jade", 1904)
+    case = cases.table([row], [[(0, row)], [(0, row)]])
+    case.window_size = 2
+    case.replies = [((1, 2), "extract", cases.envelope([row], []))]
+    assert not run.extract(case).links
+
+
+def test_missing_label_cannot_veto_a_unique_name_in_another_column():
+    rows = [cases.row("K1", "Quartz", 1900), cases.row("K2", "Quartz", 1910),
+            cases.row("K3", "Agate", 1920), cases.row("K4", "Jade", 1910)]
+    case = cases.table(rows, [list(enumerate(rows))])
+    case.schema.identity_node.record_identity = None
+    predicted = [rows[0], dict(rows[1], record_id=None), rows[2], dict(rows[3], record_id=None)]
+    case.replies = [((1,), "extract", cases.envelope(predicted, []))]
+    done = run.extract(case)
+    for link in done.links:
+        _, i, field = link["path"]
+        if link.get("boxes_pt"):
+            _, y0, _, y1 = case.locations[i, field][0][1]
+            assert y0 < sum(link["boxes_pt"][0][1::2]) / 2 < y1
+    assert any(link["text"] == "Jade" for link in done.links)
+
+
+def test_anonymous_row_with_a_quantity_equal_to_an_id_does_not_borrow_omitted_values():
+    rows = [cases.row("1", "Plate", 4), cases.row("2", "Spring", 10), cases.row("3", "Washer", 4),
+            cases.row("4", "Clamp", 12), cases.row("5", "Plate", 4)]
+    case = cases.table(rows, [list(enumerate(rows))], header="Pos.         Description        Qty")
+    predicted = [*rows[:2], dict(rows[2], record_id=None), rows[3]]
+    case.replies = [((1,), "extract", cases.envelope(predicted, []))]
+    done = run.extract(case)
+    year = next(link for link in done.links if link["path"] == ["records", 2, "year"])
+    assert done.records == predicted
+    _, y0, _, y1 = case.locations[2, "year"][0][1]
+    assert y0 < sum(year["boxes_pt"][0][1::2]) / 2 < y1
+
+
+def test_repeated_anonymous_labels_require_corroborating_cells_on_the_same_row():
+    rows = [cases.row("A", "Amber", 1904), cases.row("B", "Opal", 1905),
+            cases.row("C", "Agate", 1906), cases.row("D", "Agate", 1907)]
+    case = cases.table(rows, [list(enumerate(rows))], header="Pos.         Description        Qty")
+    predicted = [*rows[:2], dict(rows[2], record_id=None), dict(rows[3], record_id=None)]
+    case.replies = [((1,), "extract", cases.envelope(predicted, [["records[2]", 1, 5], ["records[3]", 1, 4]]))]
+    done = run.extract(case)
+    assert done.records == predicted and len(done.links) == 10
+    for link in done.links:
+        _, i, field = link["path"]
+        _, y0, _, y1 = case.locations[i, field][0][1]
+        assert y0 < sum(link["boxes_pt"][0][1::2]) / 2 < y1
+
+
 def test_an_omitted_row_with_one_matching_quantity_cannot_resolve_competing_id_columns():
     rows = [cases.row("1", "Bolt", 4), cases.row("2", "Nut", 3), cases.row("3", "Seal", 1)]
     case = cases.table(rows, [list(enumerate(rows))], header="Pos.         Description        Qty")
@@ -410,6 +502,29 @@ def test_an_omitted_row_with_one_matching_quantity_cannot_resolve_competing_id_c
     done = run.extract(case)
     assert done.records == predicted and len(done.links) == 6
     assert all(link["page"] == 1 and not link.get("boxes_pt") for link in done.links)
+
+
+def test_missing_references_do_not_turn_an_unrelated_row_into_a_numeric_id_match():
+    rows = [cases.row(1, "Amber", 3), cases.row(2, "Quartz", 6), cases.row(3, "Jade", 1),
+            cases.row(4, "Quartz", 5), cases.row(5, "Agate", 2), cases.row(6, "Agate", 4)]
+    case = cases.table(rows, [list(enumerate(rows))], header="Pos.         Description        Qty")
+    case.schema.identity_node.type = "integer"
+    predicted = [rows[i] for i in (2, 3, 5)]
+    case.replies = [((1,), "extract", cases.envelope(predicted, []))]
+    done = run.extract(case)
+    assert done.records == predicted and len(done.links) == 9
+    # Both numeric columns contain 3, 4 and 6. The uncited Agate at 5 is not a fallback.
+    assert all(not link.get("boxes_pt") for link in done.links)
+
+
+def test_anonymous_reply_can_be_corroborated_by_three_distinct_cells_without_headings():
+    rows = [cases.row("A", "Jade", 1904), cases.row("B", "Opal", 1904), cases.row("C", "Agate", 1904)]
+    case = cases.table(rows, [list(enumerate(rows))], header="Pos.         Description        Qty")
+    case.schema.identity_node.record_identity = None
+    case.replies = [((1,), "extract", cases.envelope([rows[2]], [["records[0]", 1, 2]]))]
+    done = run.extract(case)
+    counts = score(case, done.records, {}, done)
+    assert counts["grounded"] == 3 and not counts["wrong_box"]
 
 
 @pytest.mark.parametrize("kind", ["object", "array"])

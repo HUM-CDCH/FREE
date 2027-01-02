@@ -83,8 +83,11 @@ errors in smaller catalogs.
 Gold records have unique keys within each document. Text keys use NFKC, case folding and
 collapsed spaces, preserving punctuation even in an ID made up entirely of
 symbols. Numeric keys compare as numbers and remain
-distinct from text. Only rows with no ID may match by a title
-unique among unnumbered gold rows. Ambiguous gold fails the run. Each gold record pairs
+distinct from text. Only rows with no ID may match by a nonblank text title.
+Normalize the title with the same NFKC, case folding and space rules as a
+text ID. The normalized title must be unique among unnumbered gold rows.
+The title cell itself still uses the stricter value comparison below.
+Ambiguous gold fails the run. Each gold record pairs
 with one whole prediction at most. Among matching copies, choose the most matching
 populated cells, then the fewest populated cells, then the first output. Extra copies
 count as duplicates, even if they contain complementary readings.
