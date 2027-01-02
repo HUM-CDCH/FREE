@@ -82,6 +82,13 @@ template limits above still apply.
 
 ## Schema Suggestion and editing
 
+When editing a list, select **Keep each distinct item once in Article results**
+to combine repeated whole items across the PDF. This saves `uniqueItems: true`
+on the list. All fields must agree. Leave it unchecked to preserve separate
+occurrences. Changing this setting preserves saved readings and edits.
+Reprocess a saved list to apply the new rule. Catalog uses the top-level
+Record ID to join records and always preserves the items in each list.
+
 Schema Suggestion cuts the source Markdown into gap-free windows of at most
 48,000 characters and suggests a schema per window through the Schema
 Suggestion Route. Only the windows get the researcher's instruction: read again

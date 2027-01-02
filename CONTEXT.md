@@ -57,7 +57,7 @@ How FREE applies an Extraction Schema to Source Context: Article or Catalog. The
 _Avoid_: document type, extraction mode, profile
 
 **Article Extraction Strategy**:
-An Extraction Strategy with one document-level object (Record Scope `document`), which may contain arrays. The [PDF reader](docs/adr/0050-vision-first-extraction-and-box-evidence.md) combines readings in page order. Scalar readings it cannot reconcile stay a Value Disagreement. Derived answers require independently checked premises. Earlier text methods retain their original semantics on replay.
+An Extraction Strategy with one document-level object (Record Scope `document`), which may contain arrays. The [PDF reader](docs/adr/0050-vision-first-extraction-and-box-evidence.md) combines readings in page order. Lists preserve occurrences unless the list explicitly declares `uniqueItems: true` to combine equivalent whole items. Scalar readings it cannot reconcile stay a Value Disagreement. Derived answers require independently checked premises. Earlier text methods retain their original semantics on replay.
 _Avoid_: article mode, narrative mode, direct extraction
 
 **Catalog Extraction Strategy**:

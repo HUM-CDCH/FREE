@@ -113,6 +113,17 @@ Continue to reject nonpositive confidence and low-contrast or off-page words.
   claims that failed verification. Warn when a final list may have
   repeated an earlier chunk in full or as a prefix. Preserve multiplicity
   because identical values can represent separate occurrences.
+- An Article list can declare `uniqueItems: true`. Only then combine
+  equivalent whole items across the PDF, including within a single window.
+  Apply nested rules first. Compare every field using the same typed
+  equality as other readings, including order and repetitions in lists.
+  Keep the first spelling and position and remap all distinct Evidence,
+  even through nested indices. A lossy numeric conversion cannot establish
+  equality. Never infer uniqueness from names or instructions. The rule
+  applies to new readings. It preserves correction compatibility and
+  adopted occurrences until explicit reprocessing. Completing a provisional
+  reading adds distinct anchors even on an already cited item. Catalog
+  uses its own record identity rule and preserves list multiplicity.
 - Ask for all envelope keys. On complete answers tolerate omitted `refs`,
   `more`, `cursor` or `continues_prev` as an empty list, false, null or false
   respectively. Always require `data` and check its field types. A continuation

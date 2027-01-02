@@ -335,13 +335,15 @@ def test_composer2_capture_policy_and_truncated_checkpoint(database, coordinatio
 
 def test_publish_final_vision_article_and_catalog_real_postgres(database, coordination_database, tmp_path: Path) -> None:
     # 1. Article: grounded box + ungrounded abstention + cross-window Value Disagreement.
-    (tmp_path / "input.pdf").write_bytes(_make_pdf(["Total: 100", "Total: 200"]))
+    (tmp_path / "input.pdf").write_bytes(_make_pdf(["Total: 100 Amber", "Total: 200 Amber"]))
     art_tree = {
         "recordDescription": "Article doc",
         "recordScope": "document",
         "schemaNodes": [
             {"id": "f_total", "name": "total", "type": "number"},
             {"id": "f_ghost", "name": "ghost", "type": "string"},
+            {"id": "f_all", "name": "all", "type": "array", "itemType": "string"},
+            {"id": "f_once", "name": "once", "type": "array", "itemType": "string", "uniqueItems": True},
         ],
     }
     provider = {
@@ -366,11 +368,12 @@ def test_publish_final_vision_article_and_catalog_real_postgres(database, coordi
             provider=provider,
         )
 
-    art_replies = iter(
-        [
-            llm.Reply(text='{"data": {"total": 100, "ghost": "Invented"}, "refs": [["total", 1, 1, 1], ["ghost", 1, 1, 1]]}', input_tokens=30, output_tokens=20, finish="stop", seconds=0.1),
-            llm.Reply(text='{"data": {"total": 200, "ghost": "Invented"}, "refs": [["total", 2, 1, 1], ["ghost", 2, 1, 1]]}', input_tokens=30, output_tokens=20, finish="stop", seconds=0.1),
-        ]
+    art_replies = (
+        llm.Reply(text=json.dumps({
+            "data": {"total": total, "ghost": "Invented", "all": ["Amber"], "once": ["Amber"]},
+            "refs": [[name, page, 1, 1] for name in ("total", "ghost", "all", "once")],
+        }), input_tokens=30, output_tokens=20, finish="stop", seconds=0.1)
+        for page, total in enumerate((100, 200), 1)
     )
 
     class _ArtChat:
@@ -398,6 +401,13 @@ def test_publish_final_vision_article_and_catalog_real_postgres(database, coordi
             assert by_fid["f_total"]["grounding"] == "ungrounded"
             assert len(by_fid["f_total"]["disagreement"]) == 1
             assert by_fid["f_ghost"]["grounding"] == "ungrounded"
+            # Both printings survive publication, even when they share one item.
+            for name, indices in (("all", [0, 1]), ("once", [0, 0])):
+                value = by_fid["f_" + name]
+                assert value["modelValue"] == ["Amber"] * len(set(indices))
+                assert [(e["producer"]["page"], e["producer"]["path"]) for e in value["evidence"]] == [
+                    (page, ["records", 0, name, i]) for page, i in enumerate(indices, 1)
+                ]
             # Forged disagreement attached to non-null value must be rejected by valid_disagreement().
             bad_val = {
                 **by_fid["f_ghost"],

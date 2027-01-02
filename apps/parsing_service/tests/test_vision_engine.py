@@ -2444,6 +2444,84 @@ def test_final_list_repeating_a_prefix_warns_but_preserves_genuine_occurrences()
                                    if first == last else [])
 
 
+def test_article_list_uniqueness_is_explicit_and_compares_complete_items_across_windows():
+    doc = index_pdf(_make_multipage_pdf([["Rome", "Alpha", "7"], ["Paris"], ["ROME", "Alpha", "8", "Oslo"]]),
+                    ocr_words=False)
+    fields = [
+        {"id": "name", "name": "code", "type": "string"},
+        {"id": "units", "name": "units", "type": "array", "itemType": "integer", "uniqueItems": True},
+    ]
+    for unique in (False, True):
+        rule = {"uniqueItems": True} if unique else {}
+        schema = Schema(recordDescription="Cities", recordScope="document", schemaNodes=[
+            {"id": "list", "name": "cities", "type": "array", "itemType": "string",
+             "description": "Only unique cities", **rule},
+            {"id": "obs", "name": "rows", "type": "array", "children": fields, **rule},
+            {"id": "raw", "name": "printed", "type": "array", "itemType": "verbatim-string",
+             "valueSource": "document", **rule},
+        ])
+
+        def answer(spec):
+            page, = spec.pages
+            names = {1: ["Rome"], 2: ["Paris"], 3: ["ROME", "Oslo"]}[page]
+            rows = {1: [{"code": "Alpha", "units": [7, 7]}], 2: [],
+                    3: [{"code": "Alpha", "units": [7]}, {"code": "Alpha", "units": [8]}]}[page]
+            refs = [[key, page] for key in ("cities", "rows", "printed")]
+            return ModelReply(json.dumps({"data": {"cities": names, "rows": rows, "printed": names}, "refs": refs}))
+
+        done = run_vision(doc, schema, answer, VisionOptions(max_pages_per_window=1), start_page=3)
+        assert done.completeness["processing"]
+        record, = done.records
+        assert record["cities"] == (["Rome", "Paris", "Oslo"] if unique else ["Rome", "Paris", "ROME", "Oslo"])
+        assert done.document_values["printed"] == ["Rome", "Paris", "ROME", "Oslo"]
+        assert [item["units"] for item in record["rows"]] == ([[7], [8]] if unique else [[7], [7], [8]])
+        cities = [(link["path"][-1], link["page"]) for link in done.links if "cities" in link["path"]]
+        assert cities == ([(0, 1), (1, 2), (0, 3), (2, 3)] if unique else [(0, 1), (1, 2), (2, 3), (3, 3)])
+        last = next(link for link in done.links if link["text"] == "8")
+        assert last["path"] == ["records", 0, "rows", 1 if unique else 2, "units", 0]
+        assert sum(link["text"] == "7" for link in done.links) == 1
+
+
+def test_unique_article_items_preserve_lossy_readings_and_remap_nested_document_links():
+    schema = Schema(recordDescription="Readings", recordScope="document", schemaNodes=[
+        {"id": "l", "name": "rows", "type": "array", "uniqueItems": True, "valueSource": "document", "children": [
+            {"id": "n", "name": "amount", "type": "number"},
+            {"id": "c", "name": "codes", "type": "array", "itemType": "string", "uniqueItems": True},
+        ]}
+    ])
+    doc = index_pdf(_make_multipage_pdf([["Alpha"], ["Beta", "Gamma"]]), ocr_words=False)
+
+    def answer(spec):
+        page, = spec.pages
+        rows = ('[{"amount":1.00000000000000001,"codes":["Alpha"]},'
+                '{"amount":1.00000000000000002,"codes":["Alpha"]},'
+                '{"amount":null,"codes":["Alpha"]}]' if page == 1 else
+                '[{"amount":null,"codes":["Alpha"]},{"amount":null,"codes":["Beta","Beta","Gamma"]}]')
+        return ModelReply('{"data":{"rows":' + rows + '},"refs":[["rows",' + str(page) + ']]}')
+
+    done = run_vision(doc, schema, answer, VisionOptions(max_pages_per_window=1))
+    assert done.incomplete_pages == [1]
+    assert [row["codes"] for row in done.document_values["rows"]] == [["Alpha"]] * 3 + [["Beta", "Gamma"]]
+    gamma = next(link for link in done.links if link["text"] == "Gamma")
+    assert gamma["path"] == ["document_values", "rows", 3, "codes", 1]
+
+
+def test_article_uniqueness_requires_a_true_array_flag_and_never_changes_catalog():
+    import pytest
+
+    node = {"id": "c", "name": "cities", "type": "array", "itemType": "string"}
+    for invalid in [dict(node, uniqueItems=value) for value in (None, False, 1, "true")] + [
+        {"id": "c", "name": "code", "type": "string", "uniqueItems": True}
+    ]:
+        with pytest.raises(ValueError, match="uniqueItems"):
+            Schema(recordDescription="Cities", schemaNodes=[invalid])
+
+    schema = Schema(recordDescription="Rows", recordScope="records", schemaNodes=[dict(node, uniqueItems=True)])
+    doc = index_pdf(_make_multipage_pdf([["Rome", "Rome"]]), ocr_words=False)
+    done = run_vision(doc, schema, lambda _: ModelReply('{"data":{"records":[{"cities":["Rome","Rome"]}]}}'))
+    assert done.records == [{"cities": ["Rome", "Rome"]}]
+
+
 def test_repeated_truncated_article_does_not_duplicate_a_list():
     doc = index_pdf(_make_multipage_pdf([["Red", "Red"]]), ocr_words=False)
     schema = Schema(recordDescription="Colors", recordScope="document",

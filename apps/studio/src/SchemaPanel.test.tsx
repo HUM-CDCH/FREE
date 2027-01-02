@@ -2254,6 +2254,25 @@ it('disables all authoring entry points during a pending proposal and enables th
     expect(screen.getByRole('menuitem', { name })).toBeEnabled()
 })
 
+it('allows explicit Article list uniqueness and clears it when the field stops being a list', () => {
+  const list = { id: 'c', name: 'cities', type: 'array', itemType: 'string' } as const
+  const setup = renderPanel({ panelNodes: [list] })
+  const edit = () => fireEvent.click(screen.getByRole('button', { name: 'Edit cities' }))
+  const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  const option = () => screen.getByRole('checkbox', { name: /Keep each distinct item once/ })
+  edit()
+  expect(option()).not.toBeChecked()
+  fireEvent.click(option())
+  save()
+  expect(setup.schema.snapshot().draft!.schemaNodes).toEqual([{ ...list, uniqueItems: true }])
+  expect(screen.getByText('Unique Article items')).toBeInTheDocument()
+  edit()
+  expect(option()).toBeChecked()
+  fireEvent.change(screen.getByLabelText('Field type'), { target: { value: 'string' } })
+  save()
+  expect(setup.schema.snapshot().draft!.schemaNodes).toEqual([{ id: 'c', name: 'cities', type: 'string' }])
+})
+
 it('toggles recordIdentity for eligible top-level fields, moves it exclusively across fields, and displays the Record ID badge', () => {
   const setup = renderPanel({ panelNodes: [
     { id: 'rid', name: 'record_id', type: 'verbatim-string', recordIdentity: true },

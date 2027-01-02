@@ -286,7 +286,14 @@ FREE's normative product and safety contract is:
    by themselves. Fields marked `unverified` receive no automatic link.
    A typed edit can keep the selected occurrence of a box anchor. The
    Catalog support check abstains on direct boxes.
-   Merge readings in page order. Preserve unresolved scalar conflicts as
+   Merge readings in page order. Article lists keep separate occurrences
+   unless that list declares `uniqueItems: true`. This combines equivalent
+   whole items, retaining the first spelling and position and the Evidence
+   from every occurrence, including on completion of a provisional read.
+   Changing this option preserves adopted occurrences and edits. To apply
+   the rule to a saved list, explicitly reprocess it. A description never
+   declares a key. Catalog keeps list multiplicity regardless of this option.
+   Preserve unresolved scalar conflicts as
    Value Disagreements. A missing value on an incomplete read stays
    unprocessed unless it has a Value Disagreement. A partial PDF prefix
    remains provisional across input changes. A full reread can complete
@@ -724,6 +731,7 @@ execution, Python
 [`Schema`](../apps/parsing_service/src/kei_exp/kie/extract/schema.py) requires
 at least one field, unique sibling names, and the same `valueSource` /
 `recordIdentity` placement and type constraints, and builds strict call schemas.
+Both validators allow `uniqueItems` only on arrays, either true or omitted.
 [`durableValueSchema`](../packages/extraction/src/durable-contract.ts)
 validates the saved value envelope, including identities, the producing schema
 node, grounding and processing state, disagreement structure, check judgments,

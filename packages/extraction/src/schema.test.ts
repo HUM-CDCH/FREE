@@ -5,6 +5,16 @@ import { RECORD_IDENTITY_FIELD_TYPES, parseBatchSuggestionDefinition, parseSchem
 const definition = (schemaNodes: SchemaNode[]) => ({ recordDescription: 'One record.', schemaNodes })
 const scalar = (name: string): SchemaNode => ({ id: name, name, type: 'string' })
 
+test('only an array can explicitly request unique Article items', () => {
+  const list = { id: 'list', name: 'cities', type: 'array', itemType: 'string', uniqueItems: true } as const
+  assert.deepEqual(parseSchemaDefinition(definition([list])), definition([list]))
+  const nested: SchemaNode = { id: 'group', name: 'group', type: 'array', children: [list], uniqueItems: true }
+  assert.deepEqual(parseSchemaDefinition(definition([nested])), definition([nested]))
+  for (const uniqueItems of [false, null, 1, 'true'])
+    assert.throws(() => parseSchemaDefinition({ ...definition([]), schemaNodes: [{ ...list, uniqueItems }] }))
+  assert.throws(() => parseSchemaDefinition(definition([{ ...scalar('name'), uniqueItems: true }])))
+})
+
 test('calculations require a derived numeric record field and preserve their declared operation', () => {
   const valid = { id: 'net', name: 'net', type: 'number', evidencePolicy: 'derived', calculation: 'difference' } as const
   assert.deepEqual(parseSchemaDefinition(definition([valid])).schemaNodes, [valid])

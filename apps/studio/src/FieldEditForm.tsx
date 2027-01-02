@@ -14,6 +14,7 @@ export type FieldEditing = {
   itemType?: ScalarFieldType | null
   allowedValues?: string[]
   recordIdentity?: true
+  uniqueItems?: true
   description?: string
   newField?: boolean
   newValue?: string
@@ -139,6 +140,17 @@ export default function FieldEditForm({ editing, error, focus = 'name', canBeRec
             <Button onClick={addValue}>Add</Button>
           </div>
         </div>
+      )}
+      {editing.type === 'array' && (
+        <label className="flex cursor-pointer items-center gap-2 text-compact text-ink">
+          <input
+            type="checkbox"
+            className="shrink-0 accent-accent"
+            checked={editing.uniqueItems === true}
+            onChange={event => onChange({ ...editing, uniqueItems: event.target.checked ? true : undefined })}
+          />
+          <span>Keep each distinct item once in Article results. Compare all fields of each item.</span>
+        </label>
       )}
       {canBeRecordIdentity && (
         <label className="flex cursor-pointer items-center gap-2 text-compact text-ink">

@@ -207,6 +207,9 @@ function templateDeltaDetail(row: ComparedFieldRow): string | null {
     if ((change.before.description ?? '') !== (change.after.description ?? '')) {
       notes.push('Instructions edited')
     }
+    if (change.details.includes('uniqueItems')) {
+      notes.push(change.after.uniqueItems ? 'Unique Article items' : 'Keep repeated Article items')
+    }
     if (change.details.includes('recordIdentity')) {
       notes.push(change.after.recordIdentity ? 'Marked as record identifier' : 'No longer record identifier')
     }

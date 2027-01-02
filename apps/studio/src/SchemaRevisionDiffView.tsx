@@ -307,6 +307,7 @@ function fieldChangeNotes(change: SchemaRevisionFieldChange): string[] {
   }
   if (details.includes('allowedValues')) notes.push('allowed values edited')
   if (details.includes('recordIdentity')) notes.push(after?.recordIdentity ? 'Record ID added' : 'Record ID removed')
+  if (details.includes('uniqueItems')) notes.push(after?.uniqueItems ? 'Unique Article items' : 'Keep repeated Article items')
   if (details.includes('evidencePolicy')) {
     notes.push(`evidence policy ${before?.evidencePolicy ?? 'default'} → ${after?.evidencePolicy ?? 'default'}`)
   }

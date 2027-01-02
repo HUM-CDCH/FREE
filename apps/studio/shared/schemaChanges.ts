@@ -284,6 +284,7 @@ function summarizeSchemaChangesFromList(
     policyChanged: 0,
     calculationChanged: 0,
     identityChanged: 0,
+    uniquenessChanged: 0,
     moved: 0,
   }
   for (const change of changes) {
@@ -304,6 +305,7 @@ function summarizeSchemaChangesFromList(
     if (change.details.includes('evidencePolicy')) counts.policyChanged++
     if (change.details.includes('calculation')) counts.calculationChanged++
     if (change.details.includes('recordIdentity')) counts.identityChanged++
+    if (change.details.includes('uniqueItems')) counts.uniquenessChanged++
     if (change.details.includes('reparented') || change.details.includes('moved')) counts.moved++
   }
   const parts = [
@@ -322,6 +324,7 @@ function summarizeSchemaChangesFromList(
     [counts.policyChanged, `evidence ${counts.policyChanged === 1 ? 'policy' : 'policies'} updated`],
     [counts.calculationChanged, 'calculation updated'],
     [counts.identityChanged, 'record identity updated'],
+    [counts.uniquenessChanged, 'list uniqueness updated'],
     [counts.moved, 'moved'],
   ] as const
   return [
@@ -719,6 +722,7 @@ function changeNodeType(node: SchemaNode, edit: FieldEdit): SchemaNode {
     ...(node.evidencePolicy && { evidencePolicy: node.evidencePolicy }),
     ...(node.calculation && (edit.type === 'integer' || edit.type === 'number') && { calculation: node.calculation }),
     ...(node.recordIdentity && isRecordIdentityFieldType(edit.type) && { recordIdentity: true as const }),
+    ...(node.uniqueItems && edit.type === 'array' && { uniqueItems: true as const }),
   }
 
   if (edit.type === 'object') {
@@ -783,6 +787,7 @@ export type SchemaFieldChangeDetail =
   | 'evidencePolicy'
   | 'calculation'
   | 'recordIdentity'
+  | 'uniqueItems'
   | 'reparented'
   | 'moved'
 
@@ -881,6 +886,7 @@ export function diffSchemaRevisions(
         if (prior.node.evidencePolicy !== node.evidencePolicy) details.push('evidencePolicy')
         if (prior.node.calculation !== node.calculation) details.push('calculation')
         if (Boolean(prior.node.recordIdentity) !== Boolean(node.recordIdentity)) details.push('recordIdentity')
+        if (prior.node.uniqueItems !== node.uniqueItems) details.push('uniqueItems')
         const canonBeforeParent = prior.parentId ? (beforeIdToAfterId.get(prior.parentId) ?? prior.parentId) : null
         if (canonBeforeParent !== parentId) {
           details.push('reparented')
@@ -1175,6 +1181,7 @@ function sameOwnState(left: SchemaNode, right: SchemaNode): boolean {
     left.evidencePolicy === right.evidencePolicy &&
     left.calculation === right.calculation &&
     Boolean(left.recordIdentity) === Boolean(right.recordIdentity) &&
+    left.uniqueItems === right.uniqueItems &&
     JSON.stringify(left.allowedValues) === JSON.stringify(right.allowedValues) &&
     (left.children === undefined) === (right.children === undefined)
   )

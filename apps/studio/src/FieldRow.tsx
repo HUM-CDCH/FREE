@@ -122,6 +122,11 @@ function RevisionDiffPills({ change }: { change: SchemaRevisionFieldChange }) {
           {change.after?.recordIdentity ? 'Record ID added' : 'Record ID removed'}
         </Pill>
       )}
+      {details.includes('uniqueItems') && (
+        <Pill tone="stale" size="compact" className="shrink-0">
+          {change.after?.uniqueItems ? 'Unique Article items' : 'Keep repeated Article items'}
+        </Pill>
+      )}
       {details.includes('evidencePolicy') && (
         <Pill tone="stale" size="compact" className="shrink-0"
           title={`Evidence policy: ${change.before?.evidencePolicy ?? 'default'} → ${change.after?.evidencePolicy ?? 'default'}`}>
@@ -323,6 +328,9 @@ export default function FieldRow({ node, isGroup, expanded, onToggleExpanded, ch
               title={`Type: ${typeWords}${readOnly ? '' : ' — click to edit'}`} disabled={editDisabled || readOnly} onClick={onEdit}>
               <Pill tone="neutral" size="compact" className={PILL_FIT}><span className="truncate">{typeWords}</span></Pill>
             </button>
+          )}
+          {!isDiff && node.uniqueItems && (
+            <Pill tone="accent" size="compact" className="shrink-0">Unique Article items</Pill>
           )}
           {node.recordIdentity && (
             isDiff || readOnly ? (

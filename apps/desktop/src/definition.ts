@@ -125,7 +125,7 @@ function parseUuid(value: unknown): string {
 /**
  * WIP draft validation aligned with Studio's `parseSchemaDefinition` / `savedSchemaDefinitionSchema`.
  * Preserves all schema metadata (`recordScope`, `recordIdentity`, `valueSource`, `evidencePolicy`,
- * `calculation`, `allowedValues`, `description`, `descriptionSource`, `itemType`) and permits WIP
+ * `calculation`, `allowedValues`, `description`, `descriptionSource`, `itemType`, `uniqueItems`) and permits WIP
  * states such as empty `schemaNodes`, empty object/array groups, `recordScope: null`, and transient
  * duplicate sibling names while editing.
  */
